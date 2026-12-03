@@ -74,6 +74,13 @@ class TaskCardOut(BaseModel):
     # конфликтное обновление (чужая правка между чтением и записью): раньше
     # поле не сериализовалось вовсе (exclude=True) — тост фронта не работал
     changed_by_other: bool | None = Field(default=None, alias="changedByOther")
+    # внешние оракулы и диалог (миграция 0021): вопросы агента (открытые сверху),
+    # открытые неизвестности, последняя пачка проверок, утверждения последнего отчёта
+    questions: list[dict] = []
+    unknowns: list[dict] = []
+    checks: list[dict] = []
+    claims: list[dict] = []
+    allowed_commands: list[str] = Field(default_factory=list, alias="allowedCommands")
 
 
 class TaskListOut(BaseModel):

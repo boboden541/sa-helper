@@ -73,10 +73,12 @@ async def release_reservation(
     outcome: str = "success",
     detail: str | None = None,
     reason_code: str | None = None,
+    commit: bool = True,
 ) -> None:
     """Завершает КОНКРЕТНЫЙ прогон; резерв задачи снимается, только когда
     активных прогонов у задачи не осталось (parallel: соседний прогон
-    продолжает жить).
+    продолжает жить). commit=False — вызывающий коммитит сам (отчёт агента
+    применяется одной транзакцией, 0021).
 
     Совместимость: старые вызовы передавали outcome третьим аргументом
     (release_reservation(s, task_id, "failed", "причина")) — не-UUID в run_id
@@ -101,7 +103,8 @@ async def release_reservation(
             .where(Task.id == task_id)
             .values(reserved_by=None, reserved_at=None, heartbeat_at=None)
         )
-        await session.commit()
+        if commit:
+            await session.commit()
         return
     await session.execute(
         sa.update(TaskRun)
@@ -123,4 +126,5 @@ async def release_reservation(
             .where(Task.id == task_id)
             .values(reserved_by=None, reserved_at=None, heartbeat_at=None)
         )
-    await session.commit()
+    if commit:
+        await session.commit()

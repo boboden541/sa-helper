@@ -27,6 +27,9 @@ CHECKLIST_NOT_CREATED = "checklist_not_created"
 CHECKLIST_NOT_CLOSED = "checklist_not_closed"
 CHECKLIST_FAILED = "checklist_failed"
 ARTIFACT_MISSING = "artifact_missing"
+CHECK_FAILED = "check_failed"  # программные проверки (сборка/тесты) не пройдены
+EVIDENCE_MISMATCH = "evidence_mismatch"  # ссылки-доказательства не резолвятся
+UNKNOWNS_OPEN = "unknowns_open"  # открытые неизвестности высокой важности
 
 
 @dataclass(frozen=True)
@@ -56,6 +59,11 @@ class GateData:
     # план не заверен текущей версией эталона: (ref_version, stamp) —
     # версионирование эталона, решение владельца 03.11.2026. None — план свеж
     plan_stale: tuple[int, int] | None = None
+    # внешние оракулы (миграция 0021): последняя пачка программных проверок,
+    # утверждения последнего отчёта с битыми ссылками, открытые неизвестности
+    failed_checks: tuple[tuple[str, str], ...] = ()  # (check, title)
+    mismatched_claims: int = 0
+    open_unknowns: int = 0
 
 
 @dataclass(frozen=True)
@@ -153,6 +161,34 @@ def check_edge(
             code=PSI_FAILED,
         )
 
+    # --- внешние оракулы: работу агента проверяет программа, не его отчёт ---
+    if subject.kind == "agent" and _is_forward(graph, current, target):
+        if gates.failed_checks:
+            names = ", ".join(title for _check, title in gates.failed_checks[:5])
+            return Decision(
+                False,
+                "программные проверки не пройдены: "
+                f"{names} — исправь и запусти harness_check перед переходом",
+                code=CHECK_FAILED,
+            )
+        if gates.mismatched_claims:
+            plural = "утверждения" if gates.mismatched_claims % 10 in (2, 3, 4) else "утверждений"
+            return Decision(
+                False,
+                f"доказательства не подтвердились: {gates.mismatched_claims} {plural} "
+                "ссылаются на несуществующие файлы, строки или цитаты — "
+                "приведи верные ссылки (file:line) в claims отчёта",
+                code=EVIDENCE_MISMATCH,
+            )
+    if target == "done" and gates.open_unknowns:
+        return Decision(
+            False,
+            f"открыты неизвестности высокой важности: {gates.open_unknowns} — "
+            "закрой их доказательствами (unknowns отчёта со status=resolved) "
+            "или снимет человек в карточке",
+            code=UNKNOWNS_OPEN,
+        )
+
     if edge.cond_checklist:
         decision = _check_gates(graph, edge, current, target, gates)
         if decision is not None:
@@ -181,6 +217,14 @@ STAGE_ORDER = {
     "done": 6,
 }
 ESCAPE_STATUSES = frozenset({"blocked", "canceled"})
+
+
+def _is_forward(graph: FlowGraph, current: str, target: str) -> bool:
+    """Вперёд по порядку стадий версии flow (escape-статусы и возвраты — не вперёд)."""
+    dst = graph.status(target)
+    if dst is None or dst.is_blocking:
+        return False
+    return graph.stage_position(target) > graph.stage_position(current)
 
 
 def _check_gates(

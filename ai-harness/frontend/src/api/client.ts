@@ -1,5 +1,57 @@
 // Типизированный клиент REST API (СТ §4.1.2, Приложение В)
 
+export interface TaskQuestion {
+  id: string
+  kind: string              // question | command
+  question: string
+  choices: string[]
+  status: string            // open | answered | expired | cancelled
+  answer: string | null
+  allow: boolean | null
+  always: boolean | null
+  answeredBy?: string | null
+  createdAt: string
+  answeredAt?: string | null
+  expiresAt?: string | null
+}
+
+export interface TaskUnknown {
+  id: string
+  question: string
+  severity: string          // low | medium | high | critical
+  status: string            // open | investigating | blocked | resolved
+  probes: string[]
+  evidenceFor: string[]
+  evidenceAgainst: string[]
+  resolution: string | null
+  createdAt: string
+  updatedAt?: string | null
+}
+
+export interface TaskCheck {
+  id: string
+  batchId: string
+  origin: string            // daemon | agent
+  check: string
+  title: string
+  passed: boolean
+  unknowns: string[]
+  claims: { title?: string; passed?: boolean; detail?: string }[]
+  detail: string | null
+  durationMs: number | null
+  createdAt: string
+}
+
+export interface TaskClaim {
+  id: string
+  text: string
+  confidence: string        // observed | derived | inferred
+  status: string            // verified | mismatch | unverified
+  evidence: (string | { path?: string; line?: number; quote?: string })[]
+  verification: { ref: string; ok: boolean; detail: string }[]
+  createdAt: string
+}
+
 export interface TaskCard {
   code: string
   title: string
@@ -25,6 +77,12 @@ export interface TaskCard {
   blockedReason?: string | null
   createdAt?: string
   updatedAt?: string
+  // верификация и диалог (0021): вопросы агента, неизвестности, проверки, доказательства
+  questions?: TaskQuestion[]
+  unknowns?: TaskUnknown[]
+  checks?: TaskCheck[]
+  claims?: TaskClaim[]
+  allowedCommands?: string[]
 }
 
 export interface GateInfo { allowed: string[]; denied: { to: string; reason: string }[] }
@@ -131,6 +189,18 @@ export const api = {
     request<{ version: number }>(`/api/v1/tasks/${code}/artifacts/${kind}`, { method: 'POST', body: JSON.stringify({ bodyMd }) }),
   patchTags: (code: string, tags: string[]) =>
     request<TaskCard>(`/api/v1/tasks/${code}`, { method: 'PATCH', body: JSON.stringify({ tags }) }),
+  answerQuestion: (code: string, id: string, payload: { answer: string; allow?: boolean | null; always?: boolean }) =>
+    request<{ ok: boolean; question: TaskQuestion }>(`/api/v1/tasks/${code}/questions/${id}/answer`, {
+      method: 'POST', body: JSON.stringify(payload),
+    }),
+  resolveUnknown: (code: string, id: string, resolution: string) =>
+    request<{ ok: boolean; unknown: TaskUnknown }>(`/api/v1/tasks/${code}/unknowns/${id}/resolve`, {
+      method: 'POST', body: JSON.stringify({ resolution }),
+    }),
+  forgetAllowedCommand: (code: string, command: string) =>
+    request<{ ok: boolean; removed: boolean }>(`/api/v1/tasks/${code}/allowed-commands`, {
+      method: 'DELETE', body: JSON.stringify({ command }),
+    }),
   validateFlow: (typeKey: string) =>
     request<{ errors: string[]; warnings: string[]; ok: boolean }>(`/api/v1/flows/${typeKey}/validate`),
   pipelinePause: (paused: boolean, reason?: string) =>

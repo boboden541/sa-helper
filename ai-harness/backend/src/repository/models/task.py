@@ -72,6 +72,10 @@ class Task(Base):
     # валидация тестового стенда (ФТ-FNR14-05)
     stand_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     stand_health_status: Mapped[str | None] = mapped_column(String(16))
+    # стагнация: отпечаток прогресса (HEAD + содержимое незакоммиченных файлов
+    # воркtree) и число подряд идущих прогонов без единого изменения состояния
+    stall_count: Mapped[int] = mapped_column(SmallInteger, default=0, server_default="0")
+    progress_fingerprint: Mapped[str | None] = mapped_column(String(64))
 
 
 class Checklist(Base):

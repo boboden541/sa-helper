@@ -26,6 +26,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from daemon.runner.harness_tools import COMMAND_POLICY_NOTE, attach_harness, harness_tools_note
+
 EventFn = Callable[..., Awaitable[None]]
 
 # Старый SDK без поля env у опций: ANTHROPIC_* ставятся в os.environ всего
@@ -33,6 +35,10 @@ EventFn = Callable[..., Awaitable[None]]
 # с чужим токеном/моделью. Такие прогоны сериализуются локом; современный
 # путь (options.env) работает без локи — параллелизм сохраняется.
 _ENV_LOCK = asyncio.Lock()
+
+# лимит SDK на вызов MCP-инструмента, когда прогон умеет спрашивать человека
+# (по умолчанию у CLI он короче ожидания ответа — вопрос обрывался бы таймаутом)
+ASK_TOOL_TIMEOUT = "2h"
 
 
 @dataclass
@@ -55,6 +61,13 @@ class RunRequest:
     resume_session_id: str | None = None  # продолжить прошлую сессию (лимит ходов/таймаут)
     soft_turns: int | None = None  # мягкий лимит ходов: смена сессии до деградации контекста
     on_event: EventFn | None = None  # async (kind, text=None, data=None)
+    # инструменты прогона «harness» (in-process MCP) и политика команд (0021):
+    # ask_person(question, choices) -> dict, self_check() -> dict,
+    # command_ask(command) -> dict; None — инструмент недоступен в этом прогоне
+    ask_person: Callable[..., Awaitable[dict]] | None = None
+    self_check: Callable[[], Awaitable[dict]] | None = None
+    command_policy: dict | None = None
+    command_ask: Callable[[str], Awaitable[dict]] | None = None
 
     async def emit(self, kind: str, text: str | None = None, data: dict | None = None) -> None:
         if self.on_event is None:
@@ -80,6 +93,10 @@ class RunReport:
     # машиночитаемый код исхода (миграция 0013): timeout_start/work, turns_limit,
     # soft_turns, no_report — планировщик решает по коду, не подстроками текста
     outcome_code: str | None = None
+    # утверждения с доказательствами и открытые неизвестности (0021): демон
+    # проверяет ссылки программой и хранит результат; гейты читают его
+    claims: list[dict] = field(default_factory=list)
+    unknowns: list[dict] = field(default_factory=list)
 
 
 REPORT_CONTRACT = """
@@ -97,7 +114,20 @@ REPORT_CONTRACT = """
  "artifact_kind": "dev_report|review_report|qa_report",
  "proposed_transition": {"to": "ключ статуса", "reason": "почему"},
  "questions": ["вопросы человеку"],
- "comments": ["короткие комментарии к задаче от первого лица (что сделано, что нашёл)"]}
+ "comments": ["короткие комментарии к задаче от первого лица (что сделано, что нашёл)"],
+ "claims": [{"text": "ключевое утверждение отчёта",
+             "confidence": "observed|derived|inferred",
+             "evidence": ["путь/к/файлу:строка", {"path": "файл", "line": 12, "quote": "текст"}]}],
+ "unknowns": [{"question": "что не удалось выяснить", "severity": "low|medium|high|critical",
+                "status": "open|resolved", "resolution": "чем закрыто (для resolved)"}]}
+ДОКАЗАТЕЛЬСТВА (проверяет программа): каждый ключевой факт — в claims со ссылкой
+вида путь:строка относительно корня репозитория. observed — только если видел в
+коде сам; derived — вывел из увиденного; inferred — предположение. Ссылки
+резолвятся автоматически: несуществующий файл, строка вне файла или цитата,
+которой нет, БЛОКИРУЮТ переход — не выдумывай ссылки. Утверждение без ссылки —
+не проверено и не считается фактом.
+НЕИЗВЕСТНОСТИ: что не удалось выяснить — в unknowns с severity; открытые
+high/critical не дают закрыть задачу; закрыл — status=resolved с resolution.
 Правила: работай только в текущем каталоге (worktree задачи); коммить осмысленно;
 не выполняй merge и не переключай ветки; не выходи в интернет.
 ЧЕКЛИСТ — КРИТИЧНО. Это источник истины о прогрессе задачи: прогоны сменяют
@@ -261,6 +291,8 @@ def _parse_report_lenient(text: str) -> RunReport | None:
         proposed_transition=transition,
         comments=comment_list[:5],
         raw=text[-4000:],
+        # битый JSON: утверждения с доказательствами и неизвестности теряем —
+        # непроверенные claims лучше выдуманных при мягком разборе
     )
 
 
@@ -276,6 +308,36 @@ def _comments_list(raw_comments) -> list:
     if isinstance(raw_comments, str):
         return [raw_comments]
     return list(raw_comments or [])
+
+
+def _claims_list(raw_claims) -> list[dict]:
+    """claims отчёта: словари с непустым text; evidence — список строк/словарей."""
+    out: list[dict] = []
+    if isinstance(raw_claims, dict):
+        raw_claims = [raw_claims]
+    if not isinstance(raw_claims, list):
+        return out
+    for c in raw_claims[:60]:
+        if isinstance(c, str):
+            c = {"text": c}
+        if not isinstance(c, dict):
+            continue
+        text = str(c.get("text") or "").strip()
+        if not text:
+            continue
+        evidence = c.get("evidence") or []
+        if isinstance(evidence, (str, dict)):
+            evidence = [evidence]
+        if not isinstance(evidence, list):
+            evidence = []
+        out.append(
+            {
+                "text": text[:2000],
+                "confidence": str(c.get("confidence") or "inferred").strip().lower(),
+                "evidence": evidence[:20],
+            }
+        )
+    return out
 
 
 def _report_from(raw: dict, text: str) -> RunReport:
@@ -295,6 +357,8 @@ def _report_from(raw: dict, text: str) -> RunReport:
         and isinstance(r.get("task_code"), str)
         and r.get("kind") in ("do_after", "blocked_by")
     ]
+    from domain.verification.citations import parse_unknowns
+
     return RunReport(
         status=raw["status"],
         summary_md=str(raw.get("summary_md", "")),
@@ -308,6 +372,8 @@ def _report_from(raw: dict, text: str) -> RunReport:
             c for c in _comments_list(raw.get("comments", [])) if isinstance(c, str) and c.strip()
         ],
         raw=text[-4000:],
+        claims=_claims_list(raw.get("claims")),
+        unknowns=parse_unknowns(raw.get("unknowns")),
     )
 
 
@@ -335,6 +401,11 @@ def _build_prompt(req: RunRequest) -> str:
     elif req.skills_md:
         parts.append("# Подключённые скиллы (реестр инструментов)\n" + "\n\n".join(req.skills_md))
     parts.append(REPORT_CONTRACT)
+    note = harness_tools_note(req)
+    if note:
+        parts.append(note)
+    if req.command_policy and req.command_policy.get("mode") != "off":
+        parts.append(COMMAND_POLICY_NOTE)
     return "\n\n".join(parts)
 
 
@@ -551,7 +622,12 @@ class ClaudeCodeRunner:
                 "system", text=f"папка инструментов подключена ({mode}): {req.agent_dir} → .claude"
             )
         options = opts_cls(**_options_kwargs(req, fields))
+        attach_harness(self._sdk, req, options, fields)
         env = _sdk_env(req.provider)
+        if req.ask_person is not None:
+            # инструмент ask_person ждёт человека минутами: лимит на вызов MCP-инструмента
+            # не должен обрывать ожидание (craft-anything поднимает его для длинных сборок)
+            env = {**env, "MCP_TOOL_TIMEOUT": env.get("MCP_TOOL_TIMEOUT") or ASK_TOOL_TIMEOUT}
         if env and "env" in fields:
             # современный путь: окружение живёт ТОЛЬКО в опциях этого SDK-вызова,
             # os.environ процесса не трогается — параллельные прогоны с разными

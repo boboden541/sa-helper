@@ -1,0 +1,284 @@
+"""Программные проверки задачи: проект описывает их в .harness/checks.json,
+демон запускает после каждого прогона (и агент — инструментом harness_check).
+
+Идея заимствована у craft-anything: работу агента проверяет программа, а не его
+отчёт. Проверка «пройдена» только если процесс завершился с кодом 0 и ничего
+не осталось неизвестным (таймаут, нечитаемый конфиг — неизвестное, не успех).
+
+Формат .harness/checks.json (в корне целевого репозитория проекта):
+    {"checks": [
+      {"id": "build", "title": "Сборка", "cmd": "npm run build", "timeout_sec": 600},
+      {"id": "tests", "title": "Тесты", "cmd": "pytest -q", "cwd": "backend",
+       "statuses": ["in_progress", "in_testing"]}
+    ]}
+    Необязательные: cwd (относительно корня репозитория), timeout_sec (по
+    умолчанию daemon.check_timeout_seconds), statuses — ключи статусов, где
+    проверка запускается; без них — статусы классов work и acceptance, а в flow
+    без классов — статусы с чеклист-гейтом (работа, ревью, тестирование).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+DEFAULT_KINDS = ("work", "acceptance")
+CHECKS_FILE = ".harness/checks.json"
+MAX_CHECKS = 20
+MAX_CMD_LEN = 2000
+OUTPUT_TAIL = 1500
+CONFIG_CHECK = "checks-config"
+
+
+class CheckConfigError(Exception):
+    """Файл проверок есть, но не читается — это неизвестность, а не успех."""
+
+
+@dataclass(frozen=True)
+class CheckDef:
+    id: str
+    title: str
+    cmd: str
+    cwd: str | None = None
+    timeout_sec: int = 600
+    statuses: tuple[str, ...] = ()
+    kinds: tuple[str, ...] = ()
+    env: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class CheckOutcome:
+    check: str
+    title: str
+    passed: bool
+    detail: str = ""
+    unknowns: list[str] = field(default_factory=list)
+    claims: list[dict] = field(default_factory=list)
+    duration_ms: int | None = None
+
+
+def load_checks(project_root: Path) -> list[CheckDef]:
+    """Список проверок проекта; [] — файла нет (проверки не настроены).
+    CheckConfigError — файл есть, но не разбирается."""
+    path = Path(project_root) / CHECKS_FILE
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as err:
+        raise CheckConfigError(f"{CHECKS_FILE} не читается: {err}") from err
+    items = data.get("checks") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        raise CheckConfigError(f"{CHECKS_FILE}: ожидается список checks")
+    out: list[CheckDef] = []
+    seen: set[str] = set()
+    for raw in items[:MAX_CHECKS]:
+        if not isinstance(raw, dict):
+            continue
+        cid = str(raw.get("id") or "").strip()
+        cmd = str(raw.get("cmd") or raw.get("command") or "").strip()
+        if not cid or not cmd or cid in seen:
+            continue
+        seen.add(cid)
+        statuses = raw.get("statuses") or []
+        kinds = raw.get("kinds") or []
+        try:
+            timeout = int(raw.get("timeout_sec") or 600)
+        except (TypeError, ValueError):
+            timeout = 600
+        out.append(
+            CheckDef(
+                id=cid[:32],
+                title=str(raw.get("title") or cid)[:200],
+                cmd=cmd[:MAX_CMD_LEN],
+                cwd=(str(raw["cwd"]).strip()[:500] or None) if raw.get("cwd") else None,
+                timeout_sec=max(1, min(timeout, 24 * 3600)),
+                statuses=tuple(str(s) for s in statuses if s)[:40]
+                if isinstance(statuses, list)
+                else (),
+                kinds=tuple(str(k) for k in kinds if k)[:20] if isinstance(kinds, list) else (),
+                env={str(k): str(v) for k, v in (raw.get("env") or {}).items()}
+                if isinstance(raw.get("env"), dict)
+                else {},
+            )
+        )
+    return out
+
+
+def select_checks(
+    defs: list[CheckDef],
+    status_key: str,
+    status_kind: str | None,
+    default_timeout: int = 600,
+    has_gate: bool = False,
+) -> list[tuple[CheckDef, int]]:
+    """Проверки, применимые к статусу прогона: явные statuses, иначе классы
+    стадии (по умолчанию work/acceptance; у flow без классов — статусы с
+    чеклист-гейтом: работа, ревью, тестирование). Возвращает пары (определение,
+    таймаут): у определения без timeout_sec — общий лимит демона."""
+    chosen: list[tuple[CheckDef, int]] = []
+    for d in defs:
+        if d.statuses:
+            applies = status_key in d.statuses
+        elif d.kinds:
+            applies = bool(status_kind) and status_kind in d.kinds
+        elif status_kind is None:
+            applies = has_gate
+        else:
+            applies = status_kind in DEFAULT_KINDS
+        if applies:
+            chosen.append((d, d.timeout_sec if d.timeout_sec != 600 else default_timeout))
+    return chosen
+
+
+async def run_check(defn: CheckDef, cwd: Path, timeout_sec: int | None = None) -> CheckOutcome:
+    """Запускает одну проверку в cwd (или defn.cwd под ним) с таймаутом.
+    Код 0 — пройдено; иначе — не пройдено с хвостом вывода; таймаут/запуск
+    невозможен — неизвестность (не засчитывается ни как успех, ни как провал)."""
+    import time
+
+    limit = int(timeout_sec or defn.timeout_sec or 600)
+    workdir = Path(cwd)
+    if defn.cwd:
+        workdir = workdir / defn.cwd
+    if not workdir.is_dir():
+        return CheckOutcome(
+            check=defn.id,
+            title=defn.title,
+            passed=False,
+            unknowns=[f"каталог проверки не существует: {workdir}"],
+        )
+    shell = ["/bin/sh", "-c", defn.cmd] if sys.platform != "win32" else ["cmd", "/c", defn.cmd]
+    started = time.monotonic()
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *shell,
+            cwd=str(workdir),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            env={**_base_env(), **defn.env},
+        )
+    except OSError as err:
+        return CheckOutcome(
+            check=defn.id,
+            title=defn.title,
+            passed=False,
+            unknowns=[f"не удалось запустить: {err}"],
+        )
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=limit)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return CheckOutcome(
+            check=defn.id,
+            title=defn.title,
+            passed=False,
+            unknowns=[f"превышено время проверки ({limit} с) — процесс остановлен"],
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
+    text = out.decode("utf-8", errors="replace").strip()
+    tail = text[-OUTPUT_TAIL:] if len(text) > OUTPUT_TAIL else text
+    passed = proc.returncode == 0
+    return CheckOutcome(
+        check=defn.id,
+        title=defn.title,
+        passed=passed,
+        detail=(f"exit {proc.returncode}\n{tail}" if not passed else tail[-400:]),
+        duration_ms=int((time.monotonic() - started) * 1000),
+    )
+
+
+def _base_env() -> dict[str, str]:
+    import os
+
+    env = dict(os.environ)
+    env.setdefault("CI", "1")  # без интерактивных вопросов и цвета в выводе
+    env.setdefault("FORCE_COLOR", "0")
+    return env
+
+
+async def run_checks(
+    defs: list[CheckDef],
+    cwd: Path,
+    status_key: str,
+    status_kind: str | None,
+    default_timeout: int,
+    has_gate: bool = False,
+) -> list[CheckOutcome]:
+    """Все применимые проверки по очереди; каждая — свой таймаут."""
+    out: list[CheckOutcome] = []
+    for defn, timeout in select_checks(defs, status_key, status_kind, default_timeout, has_gate):
+        out.append(await run_check(defn, cwd, timeout))
+    return out
+
+
+def config_error_outcome(err: CheckConfigError) -> CheckOutcome:
+    return CheckOutcome(
+        check=CONFIG_CHECK, title="Файл проверок", passed=False, unknowns=[str(err)]
+    )
+
+
+_GIT_FLAGS = ["-c", "core.quotepath=false"]
+
+
+async def _git(args: list[str], cwd: Path) -> tuple[int, str]:
+    proc = await asyncio.create_subprocess_exec(
+        "git",
+        *_GIT_FLAGS,
+        *args,
+        cwd=str(cwd),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, _err = await asyncio.wait_for(proc.communicate(), timeout=120)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return 1, ""
+    return proc.returncode or 0, out.decode("utf-8", errors="replace")
+
+
+async def worktree_fingerprint(cwd: Path | None) -> str | None:
+    """Отпечаток прогресса: HEAD + содержимое изменённых/неследимых файлов.
+    None — каталог не git-репозиторий (стагнация считается только по изменениям
+    состояния задачи)."""
+    if not cwd:
+        return None
+    root = Path(cwd)
+    if not root.is_dir():
+        return None
+    code, head = await _git(["rev-parse", "HEAD"], cwd=root)
+    code_s, status = await _git(["status", "--porcelain", "-z", "--untracked-files=all"], cwd=root)
+    if code_s != 0:
+        return None
+    h = hashlib.sha256()
+    h.update(head.strip().encode("utf-8", errors="replace"))
+    if code != 0:
+        h.update(b"no-commits")
+    skip_next = False
+    for entry in status.split("\0"):
+        if skip_next:  # porcelain -z: за R/C-записью следует исходный путь
+            skip_next = False
+            continue
+        if not entry:
+            continue
+        xy, path_text = entry[:2], entry[3:]
+        if xy[:1] in ("R", "C"):
+            skip_next = True
+        h.update(xy.encode("utf-8", errors="replace"))
+        h.update(path_text.encode("utf-8", errors="replace"))
+        target = root / path_text
+        if "D" in xy:  # удалённый файл — содержимого нет
+            continue
+        try:
+            if target.is_file() and target.stat().st_size <= 20_000_000:
+                h.update(hashlib.sha256(target.read_bytes()).digest())
+        except OSError:
+            continue
+    return h.hexdigest()

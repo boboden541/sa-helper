@@ -82,7 +82,8 @@ _TRUNCATE = (
     "TRUNCATE task, task_tag, tag, chronicle, chronicle_payload, notification, "
     "task_run, task_run_log, task_relation, checklist, checklist_item, task_comment, "
     "task_assignee, task_artifact, task_branch, psi_document, psi_run, psi_run_item, "
-    "eve_intent, assignment, dead_mnemonic RESTART IDENTITY CASCADE"
+    "eve_intent, assignment, dead_mnemonic, "
+    "task_check, task_claim, task_question, unknown RESTART IDENTITY CASCADE"
 )
 
 

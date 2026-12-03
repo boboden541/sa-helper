@@ -19,6 +19,8 @@ import { ChronicleBlock } from './parts/ChronicleBlock'
 import { ArtifactBlock } from './parts/ArtifactBlock'
 import { CommentsBlock } from './parts/CommentsBlock'
 import { RelationsBlock } from './parts/RelationsBlock'
+import { QuestionsBlock } from './parts/QuestionsBlock'
+import { ChecksBlock } from './parts/ChecksBlock'
 import type { ChronicleItem, LiveRun } from './parts/common'
 
 function useTaskCode(): string | null {
@@ -139,6 +141,8 @@ function TaskBody({ code, page }: { code: string; page?: boolean }) {
       try {
         const d = JSON.parse((e as MessageEvent).data) as { kind: string; text: string | null }
         if (d.text && d.kind !== 'prompt') setLastLog((d.text ?? '').slice(0, 140))
+        // вопрос агента / согласие / проверка — карточка должна обновиться сразу
+        if (['question', 'answer', 'policy', 'check'].includes(d.kind)) reload()
       } catch { /* ignore */ }
     })
     es.addEventListener('chronicle', (e) => {
@@ -167,6 +171,8 @@ function TaskBody({ code, page }: { code: string; page?: boolean }) {
   const flow = (
     <>
       <DescBlock code={code} card={card} reload={reload} />
+      <ChecksBlock code={code} checks={card.checks ?? []} claims={card.claims ?? []}
+        unknowns={card.unknowns ?? []} reload={reload} />
       {typeVisible.developer && <ChecklistBlock code={code} kind="developer" title="Smart чек-лист разработчика" />}
       {typeVisible.reviewer && <ChecklistBlock code={code} kind="reviewer" title="Чек-лист ревьюера" />}
       {typeVisible.tester && <ChecklistBlock code={code} kind="tester" title="Чек-лист тестировщика" />}
@@ -198,6 +204,8 @@ function TaskBody({ code, page }: { code: string; page?: boolean }) {
           <div className="body">{card.blockedReason || 'Работа заблокирована'}</div>
         </div>
       )}
+      <QuestionsBlock code={code} questions={card.questions ?? []}
+        allowedCommands={card.allowedCommands ?? []} reload={reload} />
 
       {page ? (
         <div className="tp-grid">

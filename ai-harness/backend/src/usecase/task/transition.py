@@ -74,6 +74,7 @@ async def apply_transition(
     rule_code: str | None = None,
     _allow_cascade: bool = True,
     comment: str = "",
+    commit: bool = True,
 ) -> Task:
     """Валидный переход по flow. Отказ по гейту → TransitionDenied (applied=False);
     отказ по правам агента → 403 + событие «запрет» (ФТ-ah-27); недопустимое ребро → 400."""
@@ -100,6 +101,7 @@ async def apply_transition(
     prev_key = task.status_key
     task.status_key = to
     task.retry_count = 0  # счётчик попыток сбрасывается при входе в статус (ФТ-ah-33)
+    task.stall_count = 0  # смена статуса — прогресс по определению (0021)
     task.updated_at = dt.datetime.now(dt.timezone.utc)
     if to == "blocked" and rule_code:
         task.blocked_rule = rule_code[:16]  # источник блокера — гейт M2 зеркала
@@ -133,7 +135,8 @@ async def apply_transition(
     task_for_hook = task
     task_for_hook.status_key = to
     await on_transition(session, task_for_hook, to)
-    await session.commit()
+    if commit:
+        await session.commit()
 
     # каскад терминального статуса по связям (решение владельца 26.10.2026):
     # при отмене/закрытии задачи связанные с ней задачи получают тот же статус
@@ -156,6 +159,7 @@ async def apply_blocked(
     *,
     subject_kind: str,
     rule_code: str,
+    commit: bool = True,
 ) -> Task:
     """Единственная точка автоблокировки: сначала легальное ребро
     <статус>→blocked движком (с правами субъекта и уведомлениями), при его
@@ -187,7 +191,13 @@ async def apply_blocked(
         if decision.allowed:
             task.blocked_reason = reason[:500]
             return await apply_transition(
-                session, actor, task.code, "blocked", subject_kind=subject_kind, rule_code=rule_code
+                session,
+                actor,
+                task.code,
+                "blocked",
+                subject_kind=subject_kind,
+                rule_code=rule_code,
+                commit=commit,
             )
     task.status_key = "blocked"
     task.blocked_rule = rule_code[:16] if rule_code else None
@@ -312,6 +322,7 @@ async def apply_force(session: AsyncSession, actor: User, code: str, to: str, re
     prev_label = graph.statuses[prev_key].label
     task.status_key = to
     task.retry_count = 0
+    task.stall_count = 0
     task.updated_at = dt.datetime.now(dt.timezone.utc)
     if prev_key == "blocked":
         # форс-выход из blocked: тот же контракт, что у apply_transition —

@@ -1,0 +1,434 @@
+"""Внешние оракулы после прогона: программные проверки, проверка доказательств,
+реестр неизвестностей, детектор стагнации (миграция 0021).
+
+Вынесено в отдельный миксин (VerificationMixin подключается в Daemon): run.py
+вызывает _after_run сразу после раннера и до применения отчёта. Всё, что здесь
+записывается, читают гейты движка (usecase/task/gates.py) и контекст агента.
+"""
+
+from __future__ import annotations
+
+import uuid
+from pathlib import Path
+
+import sqlalchemy as sa
+from domain.verification.citations import (
+    STATUS_MISMATCH,
+    STATUS_UNVERIFIED,
+    STATUS_VERIFIED,
+    verify_claims,
+)
+from repository.models import TaskCheck, TaskClaim, Unknown
+
+from daemon.checks import (
+    CheckConfigError,
+    CheckOutcome,
+    config_error_outcome,
+    load_checks,
+    run_checks,
+    worktree_fingerprint,
+)
+from daemon.questions import open_question
+from daemon.scheduler.helpers import _chronicle
+
+
+async def _status_meta(session, task) -> tuple[str | None, bool]:
+    """(класс стадии, есть ли у статуса чеклист-гейт) — для выбора проверок."""
+    try:
+        from domain.flow.behaviors import status_def
+
+        sdef = await status_def(session, task)
+        return (sdef.kind if sdef else None), bool(sdef and sdef.checklist_gate)
+    except Exception:  # noqa: BLE001 — нет графа: проверки по классам не выбираются
+        return None, False
+
+
+class VerificationMixin:
+    async def _task_cwd(self, session, task) -> tuple[str | None, str | None]:
+        """(каталог прогона в координатах контейнера, корень репозитория проекта)."""
+        from infrastructure.paths import host_to_container, task_repo_root
+        from repository.models import Project
+
+        project = await session.get(Project, task.project_id)
+        if not project or not project.path:
+            return None, None
+        root = host_to_container(task_repo_root(project.path, task.repo_path))
+        return root, root
+
+    async def _task_worktree_cwd(self, session, task, worktree) -> str | None:
+        """cwd прогона: worktree задачи, иначе корень репозитория."""
+        if worktree:
+            return str(worktree)
+        root, _ = await self._task_cwd(session, task)
+        return root
+
+    async def _run_project_checks(
+        self,
+        project_root: str | None,
+        cwd: str | None,
+        status_key: str,
+        status_kind: str | None,
+        cfg,
+        has_gate: bool = False,
+    ) -> list[CheckOutcome]:
+        """Проверки из .harness/checks.json корня проекта, запущенные в cwd прогона.
+        Нет файла — пусто (гейт не мешает); файл нечитаем — неизвестность."""
+        if not project_root or not cwd:
+            return []
+        try:
+            defs = load_checks(Path(project_root))
+        except CheckConfigError as err:
+            return [config_error_outcome(err)]
+        if not defs:
+            return []
+        timeout = int(cfg.get("daemon.check_timeout_seconds") or 600)
+        return await run_checks(defs, Path(cwd), status_key, status_kind, timeout, has_gate)
+
+    async def _record_checks(
+        self, session, task_id, run_id, outcomes: list[CheckOutcome], origin: str
+    ) -> list[TaskCheck]:
+        batch = uuid.uuid4()
+        rows = [
+            TaskCheck(
+                task_id=task_id,
+                run_id=run_id,
+                batch_id=batch,
+                origin=origin,
+                check=o.check,
+                title=o.title,
+                passed=o.passed,
+                detail=(o.detail or "")[:4000] or None,
+                unknowns=o.unknowns or None,
+                claims=o.claims or None,
+                duration_ms=o.duration_ms,
+            )
+            for o in outcomes
+        ]
+        session.add_all(rows)
+        return rows
+
+    async def _record_claims(self, session, task, run_id, report, cwd: str | None) -> dict:
+        """Проверка доказательств отчёта программой (резолвер file:line)."""
+        if not report.claims:
+            return {}
+        verifications = verify_claims(report.claims, Path(cwd)) if cwd else []
+        counts = {STATUS_VERIFIED: 0, STATUS_MISMATCH: 0, STATUS_UNVERIFIED: 0}
+        if not verifications and report.claims:
+            # каталога нет — проверить нельзя; честно: непроверено
+            for raw in report.claims:
+                counts[STATUS_UNVERIFIED] += 1
+                session.add(
+                    TaskClaim(
+                        task_id=task.id,
+                        run_id=run_id,
+                        text=str(raw.get("text") or "")[:2000],
+                        confidence=str(raw.get("confidence") or "inferred"),
+                        evidence=raw.get("evidence") or [],
+                        verification=[],
+                        status=STATUS_UNVERIFIED,
+                    )
+                )
+        for v in verifications:
+            counts[v.status] += 1
+            session.add(
+                TaskClaim(
+                    task_id=task.id,
+                    run_id=run_id,
+                    text=v.text,
+                    confidence=v.confidence,
+                    evidence=list(v.evidence),
+                    verification=[{"ref": c.ref, "ok": c.ok, "detail": c.detail} for c in v.checks],
+                    status=v.status,
+                )
+            )
+        if counts[STATUS_MISMATCH]:
+            session.add(
+                _chronicle(
+                    task.id,
+                    "agent",
+                    f"Доказательства: {counts[STATUS_MISMATCH]} утверждений с битыми ссылками "
+                    f"(подтверждено {counts[STATUS_VERIFIED]}, без ссылок "
+                    f"{counts[STATUS_UNVERIFIED]}) — переход вперёд заблокирован",
+                )
+            )
+        elif counts[STATUS_VERIFIED]:
+            session.add(
+                _chronicle(
+                    task.id,
+                    "agent",
+                    f"Доказательства подтверждены программой: {counts[STATUS_VERIFIED]} "
+                    "утверждений",
+                )
+            )
+        return counts
+
+    async def _record_unknowns(self, session, task, run_id, report) -> int:
+        """Реестр неизвестностей: upsert по нормализованному тексту вопроса."""
+        if not report.unknowns:
+            return 0
+        changed = 0
+        items = report.unknowns
+        if any(not isinstance(i, dict) or "question_hash" not in i for i in items):
+            # отчёт собран вручную (тест/легаси-раннер): нормализуем как контракт
+            from domain.verification.citations import parse_unknowns
+
+            items = parse_unknowns(items)
+        for item in items:
+            existing = (
+                await session.execute(
+                    sa.select(Unknown).where(
+                        Unknown.task_id == task.id, Unknown.question_hash == item["question_hash"]
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                session.add(
+                    Unknown(
+                        task_id=task.id,
+                        run_id=run_id,
+                        question=item["question"],
+                        question_hash=item["question_hash"],
+                        severity=item["severity"],
+                        status=item["status"],
+                        probes=item["probes"],
+                        evidence_for=item["evidence_for"],
+                        evidence_against=item["evidence_against"],
+                        resolution=item["resolution"],
+                    )
+                )
+                changed += 1
+            else:
+                existing.run_id = run_id
+                existing.severity = item["severity"]
+                existing.probes = item["probes"]
+                existing.evidence_for = item["evidence_for"]
+                existing.evidence_against = item["evidence_against"]
+                if item["status"] == "resolved" and item["resolution"]:
+                    existing.status = "resolved"
+                    existing.resolution = item["resolution"]
+                    changed += 1
+        if changed:
+            open_high = (
+                await session.execute(
+                    sa.select(sa.func.count())
+                    .select_from(Unknown)
+                    .where(
+                        Unknown.task_id == task.id,
+                        Unknown.status != "resolved",
+                        Unknown.severity.in_(("high", "critical")),
+                    )
+                )
+            ).scalar_one()
+            session.add(
+                _chronicle(
+                    task.id,
+                    "agent",
+                    f"Неизвестности: {changed} записей обновлено; открытых высокой "
+                    f"важности — {open_high} (закрывают done, пока их не снимут)",
+                )
+            )
+        return changed
+
+    async def _record_stall(self, session, task, fingerprint: str | None, report, outcomes) -> bool:
+        """True — прогон не изменил ни код, ни состояние задачи (стагнация)."""
+        state_changed = bool(
+            report.checklist_updates
+            or report.artifact_md
+            or report.relations_updates
+            or (report.status == "success" and report.proposed_transition)
+        )
+        code_changed = bool(fingerprint) and fingerprint != (task.progress_fingerprint or "")
+        if fingerprint:
+            task.progress_fingerprint = fingerprint
+        if state_changed or code_changed:
+            task.stall_count = 0
+            return False
+        task.stall_count = (task.stall_count or 0) + 1
+        return True
+
+    async def _maybe_block_stalled(self, session, task, cfg, commit: bool = False) -> bool:
+        """N прогонов подряд без изменений — блокировка «нет прогресса»."""
+        limit = max(1, int(cfg.get("daemon.stall_runs") or 2))
+        if (task.stall_count or 0) < limit:
+            return False
+        from usecase.task.transition import apply_blocked
+
+        await apply_blocked(
+            session,
+            task,
+            None,
+            "Требуется участие человека: "
+            f"{task.stall_count} прогонов подряд без единого изменения — ни кода, ни "
+            "чеклиста, ни отчёта. Проверьте постановку и доступность провайдера.",
+            subject_kind="auto",
+            rule_code="NO_PROGRESS",
+            commit=commit,
+        )
+        return True
+
+    async def _after_run(
+        self, task, agent, report, run_id, cwd: str | None, status_key: str, cfg
+    ) -> None:
+        """После раннера, до применения отчёта: проверки → доказательства →
+        неизвестности → стагнация. Короткая сессия, один коммит; сбой любой
+        части пишется в хронику и не роняет применение отчёта."""
+        maker = self._maker
+        try:
+            async with maker() as s:
+                project_root, _ = await self._task_cwd(s, task)
+                kind, has_gate = await _status_meta(s, task)
+            outcomes = await self._run_project_checks(
+                project_root, cwd, status_key, kind, cfg, has_gate
+            )
+            fp = await worktree_fingerprint(Path(cwd) if cwd else None)
+            async with maker() as s:
+                fresh = (
+                    await s.execute(sa.select(type(task)).where(type(task).id == task.id))
+                ).scalar_one()
+                await self._record_checks(s, fresh.id, run_id, outcomes, origin="daemon")
+                if outcomes:
+                    passed_n = sum(1 for o in outcomes if o.passed and not o.unknowns)
+                    failed = [o.title for o in outcomes if not (o.passed and not o.unknowns)]
+                    if failed:
+                        session_msg = (
+                            f"Проверки: пройдено {passed_n}/{len(outcomes)}; не пройдено: "
+                            + ", ".join(failed[:6])
+                        )
+                    else:
+                        session_msg = f"Проверки: пройдено {len(outcomes)}/{len(outcomes)}"
+                    s.add(_chronicle(fresh.id, "agent", session_msg))
+                await self._record_claims(s, fresh, run_id, report, cwd)
+                await self._record_unknowns(s, fresh, run_id, report)
+                await self._record_stall(s, fresh, fp, report, outcomes)
+                await s.commit()
+        except Exception:  # noqa: BLE001 — оракулы не должны ронять отчёт
+            import logging
+
+            logging.getLogger("daemon").warning(
+                "оракулы после прогона не записаны: %s", task.code, exc_info=True
+            )
+
+    # --- фабрики инструментов прогона (ask_person / harness_check / политика) ---
+
+    def _ask_person_factory(self, task, agent_id, run_id, cfg):
+        """ask_person(question, choices) для раннера: вопрос в карточку, ожидание."""
+        wait = float(cfg.get("daemon.question_wait_minutes") or 15)
+
+        async def ask_person(question: str, choices: list[str] | None = None) -> dict:
+            return await open_question(
+                self._maker,
+                task_id=task.id,
+                run_id=run_id,
+                agent_id=agent_id,
+                question=question,
+                choices=choices,
+                wait_minutes=wait,
+                task_code=task.code,
+            )
+
+        return ask_person
+
+    def _command_ask_factory(self, task, agent_id, run_id, cfg):
+        """command_ask(command) для хука политики: согласие на рискованную команду."""
+        wait = float(cfg.get("daemon.question_wait_minutes") or 15)
+
+        async def command_ask(command: str) -> dict:
+            res = await open_question(
+                self._maker,
+                task_id=task.id,
+                run_id=run_id,
+                agent_id=agent_id,
+                question=f"Агент запрашивает разрешение выполнить команду:\n{command[:1500]}",
+                choices=["Разрешить", "Разрешить всегда (эта команда)", "Запретить"],
+                wait_minutes=wait,
+                kind="command",
+                task_code=task.code,
+            )
+            if res.get("answered") and res.get("answer"):
+                text = str(res["answer"]).strip().lower()
+                allow = text.startswith("разрешить")
+                always = "всегда" in text
+                if allow and always:
+                    await self._remember_command(task, command)
+                return {"allow": allow, "always": always, "answer": res["answer"]}
+            return {"allow": False, "always": False, "answer": res.get("answer")}
+
+        return command_ask
+
+    async def _remember_command(self, task, command: str) -> None:
+        from usecase.settings.command_policy import remember_command
+
+        async with self._maker() as s:
+            await remember_command(s, task.project_id, command)
+            await s.commit()
+
+    async def _allowed_commands(self, session, project_id) -> list[str]:
+        from usecase.settings.command_policy import allowed_commands
+
+        return await allowed_commands(session, project_id)
+
+    def _self_check_factory(
+        self,
+        task,
+        run_id,
+        project_root: str | None,
+        cwd: str | None,
+        status_key: str,
+        status_kind: str | None,
+        cfg,
+        has_gate: bool = False,
+    ):
+        """harness_check() для раннера: те же проверки, что у демона, с записью
+        результата (origin=agent) — агент исправляет до отчёта."""
+        maker = self._maker
+
+        async def self_check() -> dict:
+            outcomes = await self._run_project_checks(
+                project_root, cwd, status_key, status_kind, cfg, has_gate
+            )
+            async with maker() as s:
+                await self._record_checks(s, task.id, run_id, outcomes, origin="agent")
+                await s.commit()
+            return _checks_payload(outcomes)
+
+        return self_check
+
+    async def _command_policy_for(self, session, task, cfg) -> dict:
+        from daemon.command_policy import policy_from_settings
+
+        return policy_from_settings(cfg, await self._allowed_commands(session, task.project_id))
+
+
+def _checks_payload(outcomes: list[CheckOutcome]) -> dict:
+    """Ответ harness_check агенту: машинный JSON + короткая сводка."""
+    failed = [o for o in outcomes if not (o.passed and not o.unknowns)]
+    lines = []
+    for o in outcomes:
+        mark = "✅" if (o.passed and not o.unknowns) else "❌"
+        lines.append(f"{mark} {o.title}")
+        if o.unknowns:
+            lines.append(f"   неизвестно: {'; '.join(o.unknowns)[:300]}")
+        if not o.passed and o.detail:
+            lines.append(
+                "   " + o.detail.strip().splitlines()[-1][:200] if o.detail.strip() else ""
+            )
+    summary = (
+        f"Проверки: пройдено {len(outcomes) - len(failed)}/{len(outcomes)}"
+        if outcomes
+        else "Проверки не настроены (.harness/checks.json)"
+    )
+    return {
+        "checks": [
+            {
+                "id": o.check,
+                "title": o.title,
+                "passed": o.passed and not o.unknowns,
+                "unknowns": o.unknowns,
+                "detail": (o.detail or "")[-600:],
+            }
+            for o in outcomes
+        ],
+        "passed": not failed,
+        "summary": summary,
+        "report": "\n".join(line for line in lines if line.strip()),
+    }

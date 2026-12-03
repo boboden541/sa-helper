@@ -92,10 +92,80 @@ async def load_gate_data(session: AsyncSession, task: Task) -> GateData:
         if dev is not None and dev < task.ref_version:
             plan_stale = (task.ref_version, dev)
 
+    failed_checks, mismatched, open_unknowns = await load_oracle_gate_data(session, task)
+
     return GateData(
         checklists=checklists,
         open_blockers=tuple((code, title) for code, title in blockers),
         artifacts={k: True for k in artifact_kinds},
         psi_failed=psi_failed,
         plan_stale=plan_stale,
+        failed_checks=failed_checks,
+        mismatched_claims=mismatched,
+        open_unknowns=open_unknowns,
     )
+
+
+async def load_oracle_gate_data(session: AsyncSession, task: Task) -> tuple[tuple, int, int]:
+    """Данные внешних оракулов (миграция 0021): последняя пачка программных
+    проверок (строки одной batch_id — новые перекрывают старые), утверждения
+    последнего отчёта с битыми ссылками, открытые неизвестности high/critical.
+    Пусто — гейты не мешают (проект без checks.json и отчёты без claims)."""
+    from repository.models import TaskCheck, TaskClaim, Unknown
+
+    latest_batch = (
+        await session.execute(
+            sa.select(TaskCheck.batch_id)
+            .where(TaskCheck.task_id == task.id)
+            .order_by(TaskCheck.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    failed: list[tuple[str, str]] = []
+    if latest_batch is not None:
+        rows = (
+            await session.execute(
+                sa.select(TaskCheck.check, TaskCheck.title, TaskCheck.passed, TaskCheck.unknowns)
+                .where(TaskCheck.task_id == task.id, TaskCheck.batch_id == latest_batch)
+                .order_by(TaskCheck.created_at)
+            )
+        ).all()
+        for check, title, passed, unknowns in rows:
+            # неизвестное никогда не засчитывается как успех
+            if not passed or (unknowns or []):
+                failed.append((check, title or check))
+
+    latest_claim_run = (
+        await session.execute(
+            sa.select(TaskClaim.run_id)
+            .where(TaskClaim.task_id == task.id)
+            .order_by(TaskClaim.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    # гейт читает утверждения ПОСЛЕДНЕГО отчёта, где они были (новый отчёт без
+    # claims старые не отменяет — их мог закрыть только новый отчёт с claims)
+    mismatched = (
+        await session.execute(
+            sa.select(sa.func.count())
+            .select_from(TaskClaim)
+            .where(
+                TaskClaim.task_id == task.id,
+                TaskClaim.run_id.is_not_distinct_from(latest_claim_run),
+                TaskClaim.status == "mismatch",
+            )
+        )
+    ).scalar_one()
+
+    open_unknowns = (
+        await session.execute(
+            sa.select(sa.func.count())
+            .select_from(Unknown)
+            .where(
+                Unknown.task_id == task.id,
+                Unknown.status != "resolved",
+                Unknown.severity.in_(("high", "critical")),
+            )
+        )
+    ).scalar_one()
+    return tuple(failed), int(mismatched or 0), int(open_unknowns or 0)

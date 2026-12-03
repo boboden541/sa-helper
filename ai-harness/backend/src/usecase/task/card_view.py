@@ -96,7 +96,17 @@ async def build_task_card(session: AsyncSession, code: str, actor: User) -> Task
         ).scalars()
     }
 
+    from api.controllers.journal.verification import card_verification
+
+    from usecase.settings.command_policy import allowed_commands
+
+    verification = await card_verification(session, task)
     return TaskCardOut(
+        questions=verification["questions"],
+        unknowns=verification["unknowns"],
+        checks=verification["checks"],
+        claims=verification["claims"],
+        allowed_commands=await allowed_commands(session, task.project_id),
         code=task.code,
         title=task.title,
         priority=task.priority,

@@ -17,6 +17,7 @@ from api.controllers.journal import (
     psi,
     runs,
     streams,
+    verification,
 )
 
 router = APIRouter(prefix="/api/v1", tags=["journal"])
@@ -27,3 +28,4 @@ router.include_router(runs.router)
 router.include_router(streams.router)
 router.include_router(checklists.router)
 router.include_router(artifacts.router)
+router.include_router(verification.router)

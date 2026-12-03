@@ -35,6 +35,7 @@ from repository.models.task import (
     TaskRunLog,
     TaskTag,
 )
+from repository.models.verification import TaskCheck, TaskClaim, TaskQuestion, Unknown
 
 __all__ = [
     "Base",
@@ -75,4 +76,8 @@ __all__ = [
     "TaskRunLog",
     "Tag",
     "TaskTag",
+    "TaskCheck",
+    "TaskClaim",
+    "TaskQuestion",
+    "Unknown",
 ]

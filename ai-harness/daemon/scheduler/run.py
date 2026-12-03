@@ -256,6 +256,18 @@ class RunMixin:
                     # имена — для скилл-первого запуска: первый скилл вызовом
                     req_kwargs["skills"] = tuple(skill_names)
                 req = RunRequest(**req_kwargs)
+                # внешние оракулы и диалог (0021): инструменты прогона и политика команд
+                run_cwd = str(worktree) if worktree else (host_to_container(root) if root else None)
+                req.ask_person = self._ask_person_factory(task, agent_id, run_id, cfg)
+                req.command_ask = self._command_ask_factory(task, agent_id, run_id, cfg)
+                req.command_policy = await self._command_policy_for(session, task, cfg)
+                project_root, _ = await self._task_cwd(session, task)
+                from daemon.scheduler.verification import _status_meta
+
+                kind, has_gate = await _status_meta(session, task)
+                req.self_check = self._self_check_factory(
+                    task, run_id, project_root, run_cwd, status_key, kind, cfg, has_gate
+                )
         except Exception as err:  # noqa: BLE001 — демон не должен падать
             log.exception("run failed: %s", task_code)
             from domain.model.validators import DomainError
@@ -325,6 +337,9 @@ class RunMixin:
         # агент работает: долгая idle-in-transaction замораживала тики демона
         try:
             report = await self.runner.run(req)
+            # внешние оракулы (0021): проверки проекта, доказательства, неизвестности,
+            # стагнация — до применения отчёта, чтобы гейты видели их в том же решении
+            await self._after_run(task, agent, report, run_id, run_cwd, status_key, cfg)
             from daemon.runner.circuit import record_failure, record_success
 
             if run_id:
@@ -384,9 +399,11 @@ class RunMixin:
                 await self._apply_report(session, task, agent, report, cfg, run_id)
         except Exception as err:  # noqa: BLE001 — демон не должен падать
             log.exception("run failed: %s", task_code)
+            from daemon.questions import close_open_questions
             from daemon.scheduler.helpers import write_handoff_comment
 
             async with self._maker() as s2:
+                await close_open_questions(s2, run_id)
                 # провайдер недоступен (DNS/сеть/API) — вина среды, не агента:
                 # попытку не сжигаем (ФТ-ah-35 «задачи ждут, не блокируются»),
                 # отказ пишем в предохранитель — пауза защитит весь конвейер

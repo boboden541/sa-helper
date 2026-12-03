@@ -419,6 +419,13 @@ async def build_context_md(session: AsyncSession, task: Task) -> str:
             + "\n".join(lines)
         )
 
+    # внешние оракулы (0021): проверки, битые ссылки, неизвестности, ответы человека
+    from usecase.task.verification_bundle import verification_block
+
+    oracles = await verification_block(session, task)
+    if oracles:
+        parts.append(oracles)
+
     # Допустимые переходы из текущего статуса: агент предлагает только их,
     # не догадывается о ключах статусов (инцидент AH-130: агент выдумал
     # «testing» вместо qa_ready — движок честно отказал, попытка сгорела)

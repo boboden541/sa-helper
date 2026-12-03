@@ -28,6 +28,14 @@ _DEFAULTS = {
     # сквозной прогон ПСИ длиннее обычной разработки
     "daemon.acceptance_budget_minutes": "60",
     "daemon.max_parallel": "4",
+    # внешние оракулы (миграция 0021): общий таймаут одной проверки проекта
+    # (.harness/checks.json), число прогонов без изменений до блокировки
+    # «нет прогресса», ожидание ответа человека на вопрос/согласие посреди
+    # прогона, режим политики Bash-команд (enforce | off)
+    "daemon.check_timeout_seconds": "600",
+    "daemon.stall_runs": "2",
+    "daemon.question_wait_minutes": "15",
+    "daemon.command_policy": "enforce",
     # глобальная папка инструментов (одна на все проекты) — приоритет ниже,
     # чем свой agent_dir агента; ключ пишет backend (usecase/settings/tools.py)
     "agents.tools_dir": "",

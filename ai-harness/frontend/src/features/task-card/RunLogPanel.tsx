@@ -31,10 +31,13 @@ interface LogLine { seq: number; kind: string; text: string | null; data?: { [k:
 const KIND_LABEL: Record<string, string> = {
   prompt: 'промт', thinking: 'агент', tool: 'инструмент', tool_result: 'результат',
   system: 'система', report: 'отчёт',
+  // верификация и диалог (0021)
+  question: 'вопрос', answer: 'ответ', policy: 'политика', check: 'проверка',
 }
 const KIND_COLOR: Record<string, string> = {
   prompt: '#c07d1e', thinking: '#3d63d2', tool: '#7d4fd1',
   tool_result: '#8792a3', system: '#8792a3', report: '#25935b',
+  question: '#c2601a', answer: '#25935b', policy: '#c0392b', check: '#7d4fd1',
 }
 
 function Line({ l }: { l: LogLine }) {

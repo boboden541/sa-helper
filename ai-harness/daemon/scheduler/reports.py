@@ -19,10 +19,18 @@ class ReportMixin:
     async def _apply_report(
         self, session, task, agent, report, cfg, run_id: str | None = None
     ) -> None:
+        """Отчёт агента применяется ОДНОЙ транзакцией (0021): хроника, артефакт,
+        связи, чеклист, переход/блокировка и освобождение резерва либо commitятся
+        вместе, либо не применяются вовсе. Раньше каждый кусок коммитился сам —
+        сбой посередине оставлял «чеклист закрыт, переход не сделан»."""
         from repository.models import Chronicle, Task
         from usecase.task.transition import TransitionDenied, apply_transition
 
+        from daemon.questions import close_open_questions
+
         task = (await session.execute(sa.select(Task).where(Task.code == task.code))).scalar_one()
+        # прогон закончился: его открытые вопросы закрываются (человек не отвечает в пустоту)
+        await close_open_questions(session, run_id)
         # гвард параллельного режима: задача ушла со статуса прогона (человек,
         # сосед-агент, зеркало) — отчёт чужого статуса не применяется
         run_meta = self._runs.get(str(run_id)) or {}
@@ -34,6 +42,7 @@ class ReportMixin:
                 "interrupted",
                 "задача ушла со статуса — прогон остановлен",
                 reason_code="stale_status",
+                commit=False,
             )
             await session.commit()
             return
@@ -87,21 +96,15 @@ class ReportMixin:
             # плановая смена сессии: не дефект и не вина агента — попытку не
             # сжигаем (иначе задача блокируется после 3 «смен», VITRINA-1,
             # 02.11.2026), исход interrupted даёт максимальную паузу до
-            # следующей смены; чеклист/артефакт/связи уже применены выше
+            # следующей смены; чеклист/артефакт/связи применены выше
             session.add(
                 _chronicle(
                     task.id, "agent", "Смена сессии (мягкий лимит ходов) — прогресс сохранён"
                 )
             )
-            await release_reservation(
-                session,
-                task.id,
-                run_id,
-                "interrupted",
-                report.summary_md[:200],
-                reason_code="soft_turns",
+            await self._finish_staying(
+                session, task, cfg, run_id, "interrupted", report.summary_md[:200], "soft_turns"
             )
-            await session.commit()
             return
 
         if report.status == "success" and not report.proposed_transition:
@@ -112,6 +115,8 @@ class ReportMixin:
                     task.id, "agent", "Отчёт без предложенного перехода — повторный запуск отложен"
                 )
             )
+            await self._finish_staying(session, task, cfg, run_id, "success", None, None)
+            return
         if report.status == "success" and report.proposed_transition:
             to = report.proposed_transition.get("to")
             try:
@@ -130,24 +135,25 @@ class ReportMixin:
                     graph, task.status_key, to, subject, await load_gate_data(session, task)
                 )
                 if not decision.allowed:
-                    raise TransitionDenied(decision.reason)
+                    raise TransitionDenied(decision.reason, code=decision.code)
                 if to == "done" and task.task_type_id:
                     await self._merge_before_done(session, task)
                 # ФТ-FNR15-07: агентский переход комментирует система —
                 # выжимка отчёта в хронику перехода (след «что сделано»)
                 task = await apply_transition(
-                    session, agent, task.code, to, comment=report.summary_md[:500]
+                    session, agent, task.code, to, comment=report.summary_md[:500], commit=False
                 )
             except TransitionDenied as denied:
                 task.retry_count += 1
                 session.add(_chronicle(task.id, "engine", f"Переход отклонён: {denied.reason}"))
-                await release_reservation(
+                await self._finish_staying(
                     session,
-                    task.id,
+                    task,
+                    cfg,
                     run_id,
                     "failed",
                     denied.reason,
-                    reason_code=denied.code or "denied_gate",
+                    denied.code or "denied_gate",
                 )
                 return
         elif report.status == "blocked":
@@ -160,8 +166,9 @@ class ReportMixin:
                 blocked_reason_from_summary(report.summary_md),
                 subject_kind="agent",
                 rule_code="AGENT_REPORT",
+                commit=False,
             )
-            await release_reservation(session, task.id, run_id, "blocked")
+            await release_reservation(session, task.id, run_id, "blocked", commit=False)
             await session.commit()
             return
         else:
@@ -178,6 +185,7 @@ class ReportMixin:
                     "failed",
                     report.summary_md[:500],
                     reason_code="provider_unreachable",
+                    commit=False,
                 )
                 await session.commit()
                 return
@@ -186,21 +194,35 @@ class ReportMixin:
             # прогоны задачи — в параллельной матрице гасил строку живого соседа
             # и снимал резерв до его завершения (анализ 06.11.2026). А
             # reason_code="no_transition" — честный код для bypass-запроса.
-            await release_reservation(
-                session,
-                task.id,
-                run_id,
-                "failed",
-                report.summary_md[:500],
-                reason_code="no_transition",
+            await self._finish_staying(
+                session, task, cfg, run_id, "failed", report.summary_md[:500], "no_transition"
             )
-            await session.commit()
             return
 
-        # прогоны выше всегда return: строка достижима только после
-        # УСПЕШНО применённого перехода (раньше комментарий обещал
-        # «success без перехода» — тот кейс падает в else выше)
-        await release_reservation(session, task.id, run_id, "success")
+        # строка достижима только после УСПЕШНО применённого перехода
+        await release_reservation(session, task.id, run_id, "success", commit=False)
+        await session.commit()
+
+    async def _finish_staying(
+        self,
+        session,
+        task,
+        cfg,
+        run_id,
+        outcome: str,
+        detail: str | None,
+        reason_code: str | None,
+    ) -> None:
+        """Задача остаётся на статусе: освобождаем резерв и тем же коммитом
+        проверяем стагнацию (N прогонов подряд без изменений → blocked)."""
+        stalled = await self._maybe_block_stalled(session, task, cfg)
+        if stalled:
+            outcome = "blocked"
+            detail = task.blocked_reason
+            reason_code = "NO_PROGRESS"
+        await release_reservation(
+            session, task.id, run_id, outcome, detail, reason_code=reason_code, commit=False
+        )
         await session.commit()
 
     async def _apply_checklist_updates(self, session, task, report) -> None:
@@ -283,7 +305,6 @@ class ReportMixin:
                 {"c": str(chk[0]), "p": pos, "x": upd["text"], "s": new_status},
             )
             applied += 1
-        await session.commit()
         if applied:
             session.add(
                 _chronicle(task.id, "agent", f"Чеклист обновлён агентом ({applied} пункт(ов))")
@@ -329,7 +350,6 @@ class ReportMixin:
             session.add(TaskRelation(from_task=task.id, to_task=other.id, kind=kind))
             applied += 1
         if applied:
-            await session.commit()
             session.add(_chronicle(task.id, "agent", f"Связи обновлены агентом ({applied} шт.)"))
         return applied
 

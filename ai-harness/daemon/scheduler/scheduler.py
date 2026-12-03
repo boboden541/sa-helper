@@ -28,6 +28,7 @@ from daemon.scheduler.reports import ReportMixin
 from daemon.scheduler.run import RunMixin
 from daemon.scheduler.support import SupportMixin
 from daemon.scheduler.ticks import TicksMixin
+from daemon.scheduler.verification import VerificationMixin
 
 __all__ = [
     "Daemon",
@@ -40,7 +41,7 @@ __all__ = [
 ]
 
 
-class Daemon(TicksMixin, LaunchMixin, RunMixin, SupportMixin, ReportMixin):
+class Daemon(TicksMixin, LaunchMixin, RunMixin, SupportMixin, ReportMixin, VerificationMixin):
     def __init__(self, sessionmaker, runner) -> None:
         self._maker = sessionmaker
         self.runner = runner

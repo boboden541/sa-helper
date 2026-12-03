@@ -10,3 +10,6 @@ __pycache__/
 frontend/tsconfig.tsbuildinfo
 frontend/test-results/
 frontend/playwright-report/
+
+# Дампы БД (scripts/backup.sh) — данные проекта, в репозиторий не попадают
+backups/
