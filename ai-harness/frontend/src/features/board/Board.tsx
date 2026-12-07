@@ -1,25 +1,35 @@
 // Доска — DOM design_mockup/app.js:726-854. DnD на dnd-kit (pointer-based):
 // карточка тянется с курсором, разрешённые колонки подсвечиваются (.cell.ok/.over),
 // запрет решается при применении с человекочитаемым toast (ФТ-ah-16).
-// Раскладка по колонкам — по реестру «тип+статус → alias-колонка» (/all-statuses),
-// а не по жёсткому словарю меток: правка доски и colmap не должны прятать задачи.
+//
+// Какие колонки показать, решает цепочка «тип задачи → статусная модель →
+// статус → колонка» (boardModel.ts): фильтр типов множественный, колонки
+// выбранных типов объединяются без дублей и никогда не сжимаются. Внутри
+// колонки карточки сгруппированы по статусу. Полосы — как в исходной доске:
+// каждая история — своя полоса с шевроном (задачи истории сворачиваются под
+// него), задачи вне истории — общая полоса «Без истории» без шеврона.
 
-import { DndContext, PointerSensor, useSensor, useSensors,
+import { DndContext, PointerSensor, pointerWithin, useSensor, useSensors,
   useDraggable, useDroppable,
   type DragEndEvent, type DragStartEvent } from '@dnd-kit/core'
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import type { MouseEvent as ReactMouseEvent } from 'react'
 import { api, type TaskCard } from '../../api/client'
 import { currentLive, subscribeLive } from '../../shared/live'
+import type { LiveTask } from '../../shared/live'
 import { ALIAS_OF } from '../../shared/refs'
 import { PrioBadge, StChip } from '../../shared/chips'
 import { pushUndo } from '../../shared/undo'
 import { toast } from '../../shared/toast'
+import { reloadStatuses, statusId, useStatusIndex } from '../../shared/statusRegistry'
 import { ColmapPanel } from './ColmapPanel'
 import { TaskCardView } from './TaskCard'
 import { STATUS_COLORS } from './dndColors'
-import type { LiveTask } from '../../shared/live'
-
-interface Column { id: string; label: string; color: string; position: number }
+import {
+  FALLBACK_COLOR, type Column, type StatusGroup,
+  columnOfStatus, columnsForTypes, groupByStatus, isClosed, isTerminal,
+  sortedColumns, typeOrderOf,
+} from './boardModel'
 
 // Фолбэк на дефолтные метки — только пока реестр /all-statuses не догрузился.
 const KEY_BY_LABEL: Record<string, string> = {
@@ -28,16 +38,47 @@ const KEY_BY_LABEL: Record<string, string> = {
   'Заблокировано': 'blocked', 'Отменено': 'canceled',
 }
 
+const RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 }
+
+interface CardLook { statusLabel?: string; statusColor?: string }
+
+function sortCards(a: TaskCard, b: TaskCard): number {
+  const sa = (RANK[a.priority] ?? 9) * 10 + (a.type === 'bug' ? 4 : 0)
+  const sb = (RANK[b.priority] ?? 9) * 10 + (b.type === 'bug' ? 4 : 0)
+  return sa !== sb ? sb - sa : a.code.localeCompare(b.code)
+}
+
+function plural(n: number): string {
+  const mod10 = n % 10
+  const mod100 = n % 100
+  if (mod10 === 1 && mod100 !== 11) return 'задача'
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return 'задачи'
+  return 'задач'
+}
+
 function useLiveMap(): Record<string, LiveTask> {
   return useSyncExternalStore(subscribeLive, currentLive)
 }
 
-function DraggableCard({ task, merged, onOpen, onOpenPage }: {
-  task: TaskCard
-  merged: boolean
-  onOpen: () => void
-  onOpenPage: () => void
+function openTask(code: string, page = false): void {
+  window.location.hash = `#${code}${page ? '/page' : ''}`
+}
+
+function Chev({ open, label, onClick }: {
+  open: boolean
+  label: string
+  onClick?: (e: ReactMouseEvent) => void
 }) {
+  return (
+    <button type="button" className="chev" aria-label={label} onClick={onClick}>
+      <svg width="12" height="12" viewBox="0 0 12 12" style={{ transform: open ? 'none' : 'rotate(-90deg)' }}>
+        <path d="M2.5 4l3.5 4 3.5-4" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    </button>
+  )
+}
+
+function DraggableCard({ task, merged, look }: { task: TaskCard; merged: boolean; look: CardLook }) {
   const live = useLiveMap()[task.code]
   const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({ id: task.code })
   const style = transform
@@ -47,58 +88,110 @@ function DraggableCard({ task, merged, onOpen, onOpenPage }: {
     <div ref={setNodeRef} style={style} {...listeners} {...attributes}
       className={isDragging ? 'card-dragging-src' : ''}>
       <TaskCardView task={task} merged={merged} live={live}
-        onOpen={onOpen} onOpenPage={onOpenPage} />
+        statusLabel={look.statusLabel} statusColor={look.statusColor}
+        onOpen={() => openTask(task.code)} onOpenPage={() => openTask(task.code, true)} />
     </div>
   )
 }
 
-function Cell({ laneId, column, bucket, allowed, dragging }: {
+function Cell({ laneId, column, allowed, dragging, groups, showChip, lookOf }: {
   laneId: string
   column: Column
-  bucket: TaskCard[]
   allowed: boolean
   dragging: boolean
+  groups: StatusGroup<TaskCard>[]
+  showChip: boolean
+  lookOf: (t: TaskCard) => CardLook
 }) {
-  const { setNodeRef, isOver } = useDroppable({ id: `${laneId}|${column.id}`, data: { colId: column.id, label: column.label } })
+  const { setNodeRef, isOver } = useDroppable({
+    id: `${laneId}|${column.id}`, data: { colId: column.id, label: column.label },
+  })
+  const filled = groups.some((g) => g.cards.length > 0)
   return (
-    <div ref={setNodeRef} className={`cell ${allowed && dragging ? 'ok' : ''} ${isOver && allowed && dragging ? 'over' : ''}`}
-      style={{ ['--colc' as string]: bucket.length || dragging ? column.color : 'transparent' }}
-      data-drop={column.label}>
-      {bucket.map((t) => (
-        <DraggableCard key={t.code} task={t} merged={t.statusKey === 'review_ready' || t.statusKey === 'in_review' || t.statusKey === 'qa_ready' || t.statusKey === 'in_testing'}
-          onOpen={() => { window.location.hash = `#${t.code}` }}
-          onOpenPage={() => { window.location.hash = `#${t.code}/page` }} />
-      ))}
+    <div ref={setNodeRef}
+      className={`cell ${allowed && dragging ? 'ok' : ''} ${isOver && allowed && dragging ? 'over' : ''}`}
+      style={{ ['--colc' as string]: filled || dragging ? column.color : 'transparent' }}
+      data-drop={column.label} data-col={column.id}>
+      {groups.map((g) => g.cards.length > 0 ? (
+        <div key={g.id} className="grp">
+          {showChip ? (
+            <div className="grp-h">
+              <span className="sdot" style={{ background: g.color }} />
+              {g.label}
+              <span className="n num">{g.cards.length}</span>
+            </div>
+          ) : null}
+          {g.cards.map((t) => (
+            <DraggableCard key={t.code} task={t} merged={showChip} look={lookOf(t)} />
+          ))}
+        </div>
+      ) : null)}
     </div>
   )
 }
 
-export function Board({ tasks, reload, boardEdit }: { tasks: TaskCard[]; reload: () => void; boardEdit: boolean }) {
+export function Board({ tasks, reload, boardEdit, typeFilters = [] }: {
+  tasks: TaskCard[]
+  reload: () => void
+  boardEdit: boolean
+  typeFilters?: string[]
+}) {
   const [columns, setColumns] = useState<Column[]>([])
+  const { types, idx } = useStatusIndex()
   const editMode = boardEdit
   const [colMapFor, setColMapFor] = useState<string | null>(null)
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
   const [allowedCols, setAllowedCols] = useState<Record<string, boolean> | null>(null)
   const [dragCode, setDragCode] = useState<string | null>(null)
   const [hint, setHint] = useState<string | null>(null)
-  const [statusCol, setStatusCol] = useState<Record<string, string>>({})
-  const [terminalKeys, setTerminalKeys] = useState<Record<string, boolean>>({})
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 4 } }))
 
-  useEffect(reloadColumns, [])
+  useEffect(() => { void reloadStatuses(); reloadColumns() }, [])
 
-  // «тип|статус» → alias-колонка; статус без колонки на доске не виден (§14).
+  const haveRegistry = Object.keys(idx).length > 0
+  // колонки выбранных типов (в правке доски — все): пустые не сжимаются
+  const shown = useMemo<Column[]>(() => {
+    if (editMode || !haveRegistry) return sortedColumns(columns)
+    return columnsForTypes(columns, types, typeFilters)
+  }, [editMode, haveRegistry, columns, types, typeFilters])
+  const shownIds = useMemo(() => new Set(shown.map((c) => c.id)), [shown])
+  // колонка без единого привязанного статуса в правке помечается подсказкой
+  const mapped = useMemo(
+    () => new Set(Object.values(idx).map((m) => m.aliasColumnId).filter(Boolean)),
+    [idx],
+  )
+
+  // «тип|статус» → колонка; статус без колонки на доске не виден (§14).
   const colIdOfStatus = (type: string, statusKey: string): string => {
-    if (Object.keys(statusCol).length > 0) return statusCol[`${type}|${statusKey}`] ?? ''
+    if (haveRegistry) return columnOfStatus(idx, type, statusKey)
     const alias = ALIAS_OF[statusKey] ?? statusKey
     return columns.find((c) => (KEY_BY_LABEL[c.label] ?? '') === alias)?.id ?? ''
   }
 
-  // Завершённое на доске не показывается: «финиш» = терминальный статус
-  // модели задачи (галочка «терм.» в редакторе flow). Список показывает всё.
-  const isDone = (t: TaskCard): boolean => Boolean(terminalKeys[`${t.type}|${t.statusKey}`])
+  const colorOfStatus = (type: string, statusKey: string): string =>
+    STATUS_COLORS[statusKey]
+    ?? columns.find((c) => c.id === idx[statusId(type, statusKey)]?.aliasColumnId)?.color
+    ?? FALLBACK_COLOR
 
-  const stories = tasks.filter((t) => t.type === 'story' && !isDone(t))
+  // Завершённое на доске не показывается: «финиш» = терминальный статус
+  // модели задачи. Список показывает всё.
+  const isDone = (t: TaskCard): boolean => isTerminal(idx, t)
+
+  const visible = tasks.filter((t) => {
+    const id = colIdOfStatus(t.type, t.statusKey)
+    return !isDone(t) && id !== '' && shownIds.has(id)
+  })
+  const counts: Record<string, number> = {}
+  const labelsByCol: Record<string, Set<string>> = {}
+  for (const t of visible) {
+    const id = colIdOfStatus(t.type, t.statusKey)
+    counts[id] = (counts[id] ?? 0) + 1
+    const label = idx[statusId(t.type, t.statusKey)]?.label ?? t.statusKey
+    ;(labelsByCol[id] ??= new Set<string>()).add(label)
+  }
+  // в колонке больше одного статуса → карточкам нужен чип этапа и подзаголовки
+  const multiStatus: Record<string, boolean> = {}
+  for (const [id, labels] of Object.entries(labelsByCol)) multiStatus[id] = labels.size > 1
 
   const onDragStart = (e: DragStartEvent) => {
     const code = String(e.active.id)
@@ -125,39 +218,47 @@ export function Board({ tasks, reload, boardEdit }: { tasks: TaskCard[]; reload:
     }).catch(() => {})
   }
 
+  // при перетаскивании раскладка не меняется, а колонка определяется
+  // положением курсора (pointerWithin), не пересечением карточки с колонкой
+  const endDrag = () => {
+    document.body.classList.remove('is-dragging')
+    setAllowedCols(null); setDragCode(null); setHint(null)
+  }
+
   const onDragEnd = (e: DragEndEvent) => {
     const code = String(e.active.id)
     const d = e.over?.data.current as { colId?: string; label?: string } | undefined
-    document.body.classList.remove('is-dragging')
-    setAllowedCols(null); setDragCode(null); setHint(null)
+    endDrag()
     if (!d?.colId) return
     void applyDrop(code, d.colId, d.label ?? '', colIdOfStatus, reload)
   }
 
-  const onDragCancel = () => {
-    document.body.classList.remove('is-dragging')
-    setAllowedCols(null); setDragCode(null); setHint(null)
-  }
+  const typeOrder = typeOrderOf(types)
+  const cardLook = (t: TaskCard): CardLook => ({
+    statusLabel: idx[statusId(t.type, t.statusKey)]?.label,
+    statusColor: colorOfStatus(t.type, t.statusKey),
+  })
 
-  const cellsHtml = (laneId: string, items: TaskCard[]) => columns.map((col) => {
-    const bucket = [...items.filter((t) => colIdOfStatus(t.type, t.statusKey) === col.id && !isDone(t))].sort((a, b) => {
-      const rank: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 }
-      const sa = (rank[a.priority] ?? 9) * 10 + (a.type === 'bug' ? 4 : 0)
-      const sb = (rank[b.priority] ?? 9) * 10 + (b.type === 'bug' ? 4 : 0)
-      return sa !== sb ? sb - sa : a.code.localeCompare(b.code)
-    })
-    const allowed = Boolean(allowedCols?.[col.id])
+  const cellsFor = (laneId: string, items: TaskCard[]) => shown.map((col) => {
+    const bucket = items.filter((t) => colIdOfStatus(t.type, t.statusKey) === col.id).sort(sortCards)
+    const multi = Boolean(multiStatus[col.id])
+    const groups: StatusGroup<TaskCard>[] = multi
+      ? groupByStatus(bucket, idx, typeOrder, (t) => colorOfStatus(t.type, t.statusKey))
+      : [{ id: col.id, label: col.label, color: col.color, cards: bucket }]
     return (
-      <Cell key={`${laneId}|${col.id}`} laneId={laneId} column={col} bucket={bucket}
-        allowed={allowed} dragging={Boolean(dragCode)} />
+      <Cell key={`${laneId}|${col.id}`} laneId={laneId} column={col}
+        allowed={Boolean(allowedCols?.[col.id])}
+        dragging={Boolean(dragCode)} groups={groups} showChip={multi}
+        lookOf={cardLook} />
     )
   })
 
-  const colHeads = columns.map((col) => {
-    const count = tasks.filter((t) => !isDone(t) && colIdOfStatus(t.type, t.statusKey) === col.id).length
+  const colHeads = shown.map((col) => {
+    const count = counts[col.id] ?? 0
     if (editMode) {
       return (
-        <div key={col.id} className="col-head edit" style={{ ['--st' as string]: col.color }}>
+        <div key={col.id} className="col-head edit" style={{ ['--st' as string]: col.color }}
+          title={mapped.has(col.id) ? undefined : 'К колонке не привязан ни один статус — на доске она не показывается'}>
           <button className="cdot clickable" title="Цвет колонки"
             onClick={(e) => {
               const btn = e.currentTarget
@@ -213,58 +314,74 @@ export function Board({ tasks, reload, boardEdit }: { tasks: TaskCard[]; reload:
     }}>＋ колонка</div>
   ) : null
 
-  const storyBand = (story: TaskCard, closedKids: number, kidCount: number) => (
-    <div className="lane-band clickable" title="История движется автоматически по правилам M1–M6"
-      style={{ ['--st' as string]: STATUS_COLORS[story.statusKey] ?? '#8792a3' }}
-      onClick={() => { window.location.hash = `#${story.code}` }}>
-      <button className="chev" aria-label={collapsed[story.code] ? 'Развернуть историю' : 'Свернуть историю'}
-        onClick={(e) => { e.stopPropagation(); setCollapsed((c) => ({ ...c, [story.code]: !c[story.code] })) }}>
-        <svg width="12" height="12" viewBox="0 0 12 12" style={{ transform: collapsed[story.code] ? 'rotate(-90deg)' : 'none' }}><path d="M2.5 4l3.5 4 3.5-4" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"/></svg>
-      </button>
-      <span className="code">{story.code}</span>
-      <span className="t">{story.title}</span>
-      <StChip st={story.statusKey} />
-      <span className="kidscnt num">{closedKids}/{kidCount} {plural(kidCount)}</span>
-      <span className="fill" />
-      <PrioBadge p={story.priority} />
-    </div>
-  )
+  const storyBand = (story: TaskCard, closedKids: number, kidCount: number) => {
+    const key = `lane:${story.code}`
+    const open = !collapsed[key]
+    return (
+      <div className="lane-band clickable" title="История движется автоматически по правилам M1–M6"
+        style={{ ['--st' as string]: colorOfStatus(story.type, story.statusKey) }}
+        onClick={() => openTask(story.code)}>
+        <Chev open={open} label={open ? 'Свернуть историю' : 'Развернуть историю'}
+          onClick={(e) => { e.stopPropagation(); setCollapsed((c) => ({ ...c, [key]: open })) }} />
+        <span className="code">{story.code}</span>
+        <span className="t">{story.title}</span>
+        <StChip st={story.statusKey} label={idx[statusId(story.type, story.statusKey)]?.label}
+          color={colorOfStatus(story.type, story.statusKey)} />
+        <span className="kidscnt num">{closedKids}/{kidCount} {plural(kidCount)}</span>
+        <span className="fill" />
+        <PrioBadge p={story.priority} />
+      </div>
+    )
+  }
+
+  const storyLane = (story: TaskCard) => {
+    const kids = tasks.filter((t) => t.storyCode === story.code)
+    const closedKids = kids.filter((k) => isClosed(idx, k)).length
+    // карточка самой истории живёт в её лейне: раньше история была
+    // только полосой-заголовком — перетащить её по статусам flow
+    // было нечем (жалоба владельца 03.11.2026, AH-138)
+    const open = !collapsed[`lane:${story.code}`]
+    return (
+      <div key={story.code} className="lane">
+        {storyBand(story, closedKids, kids.length)}
+        {open && <div className="lane-cells">{cellsFor(story.code, [story, ...kids])}</div>}
+      </div>
+    )
+  }
+
+  // Каждая незавершённая история — своя полоса: карточка истории и её задачи,
+  // шеврон сворачивает их разом.
+  const stories = visible.filter((t) => t.type === 'story')
 
   // Задача без истории ИЛИ с историей, которой нет в выдаче (в т.ч. завершённой),
-  // — в полосу «Без истории». Завершённые задачи на доске не показываются.
-  const loose = tasks.filter((t) => t.type !== 'story' && !isDone(t) &&
-    (!t.storyCode || !stories.some((s) => s.code === t.storyCode)))
+  // — в общей полосе «Без истории». Завершённые задачи на доске не показываются.
+  const storyCodes = new Set(stories.map((s) => s.code))
+  const loose = visible.filter((t) => t.type !== 'story' && !(t.storyCode && storyCodes.has(t.storyCode)))
 
   return (
     <>
       {dragCode && hint && <div className="draghint">{hint}</div>}
       <section className="board-scroll" aria-label="Kanban-доска">
-        <DndContext sensors={sensors} onDragStart={onDragStart} onDragEnd={onDragEnd} onDragCancel={onDragCancel}>
-          <div className={`board-grid ${editMode ? 'editing' : ''}`}>
+        {tasks.length === 0 && (
+          <div className="board-empty">По текущему фильтру задач нет — измените фильтр типов или создайте задачу.</div>
+        )}
+        <DndContext sensors={sensors} collisionDetection={pointerWithin}
+          onDragStart={onDragStart} onDragEnd={onDragEnd} onDragCancel={endDrag}>
+          <div className={`board-grid ${editMode ? 'editing' : ''}`}
+            style={{ gridTemplateColumns: `repeat(${shown.length}, 276px)` }}>
             {colHeads}
             {addColumnGhost}
-            {stories.map((story) => {
-              const kids = tasks.filter((t) => t.storyCode === story.code)
-              const closedKids = kids.filter((k) => ['done', 'canceled'].includes(k.statusKey)).length
-              // карточка самой истории живёт в её лейне: раньше история была
-              // только полосой-заголовком — перетащить её по статусам flow
-              // было нечем (жалоба владельца 03.11.2026, AH-138)
-              return (
-                <div key={story.code} className="lane">
-                  {storyBand(story, closedKids, kids.length)}
-                  {!collapsed[story.code] && <div className="lane-cells">{cellsHtml(story.code, [story, ...kids])}</div>}
-                </div>
-              )
-            })}
+            {stories.map(storyLane)}
             {loose.length > 0 && (
               <div className="lane">
                 <div className="lane-band" style={{ ['--st' as string]: '#8792a3' }}>
+                  {/* невидимый шеврон держит отступ, как у полос историй; задачи вне истории не сворачиваются */}
                   <span className="chev" style={{ visibility: 'hidden' }} />
                   <span className="t" style={{ color: 'var(--text3)' }}>Без истории</span>
                   <span className="kidscnt num">{loose.length} {plural(loose.length)}</span>
                   <span className="fill" />
                 </div>
-                <div className="lane-cells">{cellsHtml('loose', loose)}</div>
+                <div className="lane-cells">{cellsFor('loose', loose)}</div>
               </div>
             )}
           </div>
@@ -273,7 +390,7 @@ export function Board({ tasks, reload, boardEdit }: { tasks: TaskCard[]; reload:
       {colMapFor && (
         <ColmapPanel columnLabel={colMapFor} columns={columns}
           onClose={() => setColMapFor(null)}
-          onAssigned={() => { reloadColumns(); reload() }} />
+          onAssigned={() => { void reloadStatuses(); reloadColumns(); reload() }} />
       )}
     </>
   )
@@ -281,27 +398,7 @@ export function Board({ tasks, reload, boardEdit }: { tasks: TaskCard[]; reload:
   function reloadColumns() {
     void api.aliasColumns().then((cols) =>
       setColumns([...cols].sort((a, b) => a.position - b.position)))
-    void fetch('/api/v1/all-statuses').then((r) => r.json()).then((d) => {
-      const m: Record<string, string> = {}
-      const term: Record<string, boolean> = {}
-      for (const t of (Array.isArray(d) ? d : [])) {
-        for (const s of (t.statuses ?? [])) {
-          m[`${t.type}|${s.key}`] = s.aliasColumnId ?? ''
-          term[`${t.type}|${s.key}`] = Boolean(s.terminal)
-        }
-      }
-      setStatusCol(m)
-      setTerminalKeys(term)
-    }).catch(() => {})
   }
-}
-
-function plural(n: number): string {
-  const mod10 = n % 10
-  const mod100 = n % 100
-  if (mod10 === 1 && mod100 !== 11) return 'задача'
-  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return 'задачи'
-  return 'задач'
 }
 
 async function applyDrop(code: string, colId: string, columnLabel: string,
@@ -313,7 +410,17 @@ async function applyDrop(code: string, colId: string, columnLabel: string,
     toast(`Переход запрещён: ${denied?.reason ?? 'нет ребра в эту колонку'}`, 'bad')
     return
   }
-  const result = await api.transition(code, candidate)
+  // ручной переход требует комментария «что сделано и почему переводите»
+  // (ФТ-FNR15-07): раньше перенос с доски молча разбивался об этот отказ —
+  // теперь доска спрашивает комментарий и повторяет переход
+  const result = await api.transition(code, candidate).catch(
+    async (err: Error & { status?: number }) => {
+      if (err.status !== 400 || !/комментарий/i.test(err.message)) throw err
+      const comment = window.prompt(`${err.message}:`) ?? ''
+      if (!comment.trim()) return { applied: false, reason: 'без комментария переход не выполняется' }
+      return api.transition(code, candidate, comment)
+    },
+  )
   if (!result.applied) toast(`Переход не применён: ${result.reason}`, 'bad')
   else {
     // тост — структурированными данными: code из API больше не вклеивается в html

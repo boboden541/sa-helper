@@ -21,15 +21,36 @@ const TYPE_FILTERS = [
   ['qa_task', 'QA'], ['bug', 'Баги'], ['analyse_task', 'Анализ'],
 ] as const
 
+interface CreatePrefill { title?: string; descriptionMd?: string; type?: string; command?: string }
+
+const TYPES_KEY = 'board.typeFilters'
+// фильтр типов множественный: выбранные типы переживают перезагрузку
+function loadTypeFilters(): string[] {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(TYPES_KEY) ?? '[]')
+    return Array.isArray(value) ? value.filter((x): x is string => typeof x === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+// Команда может объявить тип задачи во frontmatter (task_type: analyse_task
+// у /fnr-new-task): тогда диалог открывается с этим типом и пустым описанием —
+// текст команды выполнит агент конвейера на первом этапе, а не человек
+function commandTaskType(content: string): string | undefined {
+  const fm = /^---\s*\n([\s\S]*?)\n---/.exec(content)
+  return fm ? /^task_type:\s*([a-z0-9_]+)\s*$/m.exec(fm[1])?.[1] : undefined
+}
+
 export function App() {
   const { view, theme, toggleTheme, applyHash, navigate, eveOpen, setEve } = useApp()
   const isTaskPage = view === 'task' && window.location.hash.endsWith('/page')
   const [tasks, setTasks] = useState<TaskCard[]>([])
   const [query, setQuery] = useState('')
-  const [typeFilter, setTypeFilter] = useState('')
+  const [typeFilters, setTypeFilters] = useState<string[]>(loadTypeFilters)
   const [notifications, setNotifications] = useState<{ id: string; code: string; message: string }[]>([])
   const [createOpen, setCreateOpen] = useState(false)
-  const [createPrefill, setCreatePrefill] = useState<{ title?: string; descriptionMd?: string } | undefined>()
+  const [createPrefill, setCreatePrefill] = useState<CreatePrefill | undefined>()
   const [cmdOpen, setCmdOpen] = useState(false)
   const [cmds, setCmds] = useState<{ name: string; description?: string | null }[]>([])
   const toggleCmds = () => {
@@ -44,7 +65,10 @@ export function App() {
   const runCommand = (name: string) => {
     setCmdOpen(false)
     void api.toolContent('command', name).then((t) => {
-      setCreatePrefill({ title: name, descriptionMd: t.content })
+      const type = commandTaskType(t.content)
+      setCreatePrefill(type
+        ? { title: '', descriptionMd: '', type, command: name }
+        : { title: name, descriptionMd: t.content })
       setCreateOpen(true)
     }).catch((err: Error) => toast(err.message, 'bad'))
   }
@@ -82,14 +106,17 @@ export function App() {
     const seq = ++reloadSeq.current
     void api.tasks({
       q: query || undefined,
-      type: typeFilter || undefined,
+      type: typeFilters, // бэкенд принимает несколько значений type
       project: project ?? undefined,
       limit: '200',
       excludeTerminal: hideTerminal ? 'true' : undefined,
     }).then((r) => { if (reloadSeq.current === seq) setTasks(r.items) }).catch(on401)
     void api.notifications().then((r) => setNotifications(r.items)).catch(on401)
   }
-  useEffect(reload, [query, typeFilter, view, project, hideTerminal])
+  useEffect(reload, [query, typeFilters, view, project, hideTerminal])
+  useEffect(() => {
+    try { localStorage.setItem(TYPES_KEY, JSON.stringify(typeFilters)) } catch { /* приватный режим */ }
+  }, [typeFilters])
   const [projCounts, setProjCounts] = useState<Record<string, number>>({})
   useEffect(() => {
     void api.projects().then((list) => {
@@ -132,10 +159,18 @@ export function App() {
   if (needLogin) return <Login onDone={() => { setNeedLogin(false); reload() }} />
 
   const filters = (
-    <div className="filters" role="group" aria-label="Фильтр по типу задачи">
-      {TYPE_FILTERS.map(([key, label]) => (
-        <button key={key} className={`chip-f ${typeFilter === key ? 'active' : ''}`}
-          onClick={() => setTypeFilter(key)}>{label}</button>
+    <div className="filters" role="group" aria-label="Фильтр по типам задач — можно выбрать несколько">
+      {TYPE_FILTERS.map(([key, label]) => key === '' ? (
+        <button key={key} className={`chip-f ${typeFilters.length === 0 ? 'active' : ''}`}
+          title="Показать задачи всех типов"
+          aria-pressed={typeFilters.length === 0}
+          onClick={() => setTypeFilters([])}>{label}</button>
+      ) : (
+        <button key={key} className={`chip-f ${typeFilters.includes(key) ? 'active' : ''}`}
+          title="Можно выбрать несколько типов — колонки выбранных типов объединяются без дублей"
+          aria-pressed={typeFilters.includes(key)}
+          onClick={() => setTypeFilters((cur) => cur.includes(key) ? cur.filter((x) => x !== key) : [...cur, key])}>
+          {label}</button>
       ))}
       <button className={`chip-f ${hideTerminal ? 'active' : ''}`}
         title="Терминальные статусы («Завершено», «Отменено») не показываются"
@@ -278,7 +313,7 @@ export function App() {
           </div>
         )}
         {(view === 'board' || (view === 'task' && !isTaskPage)) && (
-          <Board tasks={tasks} reload={reload} boardEdit={boardEdit} />
+          <Board tasks={tasks} reload={reload} boardEdit={boardEdit} typeFilters={typeFilters} />
         )}
         {view === 'list' && <ListView tasks={tasks} />}
         {view === 'task' && <TaskView />}

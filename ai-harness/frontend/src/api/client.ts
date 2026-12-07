@@ -64,6 +64,7 @@ export interface TaskCard {
   storyCode?: string | null
   psiPath?: string | null
   repoPath?: string | null
+  dossierPath?: string | null
   tags?: string[]
   agent?: { name: string } | null
   tokensUsed?: number
@@ -125,9 +126,12 @@ export const api = {
     request<{ id: string }>(`/api/v1/alias-columns/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   deleteColumn: (id: string) =>
     request<{ ok: boolean }>(`/api/v1/alias-columns/${id}`, { method: 'DELETE' }),
-  tasks: (params: Record<string, string | undefined>) => {
+  tasks: (params: Record<string, string | string[] | undefined>) => {
     const q = new URLSearchParams()
-    Object.entries(params).forEach(([k, v]) => v && q.set(k, v))
+    Object.entries(params).forEach(([k, v]) => {
+      if (Array.isArray(v)) v.forEach((x) => q.append(k, x))
+      else if (v) q.set(k, v)
+    })
     return request<{ total: number; items: TaskCard[] }>(`/api/v1/tasks?${q}`)
   },
   task: (code: string) => request<TaskCard>(`/api/v1/tasks/${code}`),

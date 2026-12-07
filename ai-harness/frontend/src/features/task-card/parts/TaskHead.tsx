@@ -47,7 +47,8 @@ export function TaskHead({ code, card, liveRun, reload }: {
             </h2>}
       </div>
       <div className="meta-row">
-        <StChip st={card.statusKey} />
+        {/* подпись статуса — из flow задачи: у этапа конвейера её нет в словаре */}
+        <StChip st={card.statusKey} label={card.gate?.labels?.[card.statusKey]} />
         <span className="pop">
           <button className="meta-item" onClick={(e) => {
             const menu = e.currentTarget.parentElement?.querySelector('.prio-menu') as HTMLElement
@@ -100,6 +101,11 @@ export function TaskHead({ code, card, liveRun, reload }: {
         <span className="meta-item"><span className="lbl">Создана</span> <time>{card.createdAt?.slice(0, 16).replace('T', ' ')}</time></span>
         <span className="meta-item"><span className="lbl">Обновлена</span> <time>{card.updatedAt?.slice(0, 16).replace('T', ' ')}</time></span>
         <span className="meta-item"><TypeChip t={card.type} /></span>
+        {card.dossierPath && (
+          <span className="meta-item" title="Каталог документов этапов (относительно корня проекта): в нём пишут агенты конвейера анализа">
+            <span className="lbl">Досье</span> <span className="mono">{card.dossierPath}</span>
+          </span>
+        )}
         {liveRun
           ? <span className="meta-item live-run" title="Агент работает прямо сейчас (живой поток)">
               <span className={`dot ${liveRun.stale ? '' : 'pulse'}`} style={{ background: liveRun.stale ? '#c07d1e' : '#25935b' }} />

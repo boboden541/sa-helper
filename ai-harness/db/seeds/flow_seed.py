@@ -21,7 +21,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 PRESETS_DIR = Path(__file__).resolve().parent / "flow_presets"
 
-# Глобальные alias-колонки доски (постановка, «Общий alias для статусов»)
+# Глобальные alias-колонки доски (постановка, «Общий alias для статусов»).
+# Первые девять — общие для всех типов; блок «Анализа» — отдельная колонка на
+# этап конвейера системных требований (FNR Pipeline): при фильтре по типу
+# «Анализ» конвейер виден по этапам, у остальных типов этих колонок нет.
 ALIAS_COLUMNS = [
     # (ключ в YAML, label, color, position)
     ("pending", "На рассмотрении", "#9aa0a6", 1),
@@ -36,11 +39,19 @@ ALIAS_COLUMNS = [
     ("done", "Готово", "#1e8e3e", 7),
     ("canceled", "Отменено", "#5f6368", 8),
     ("blocked", "Заблокировано", "#d93025", 9),
+    ("statement", "Постановка задачи", "#4c8dff", 10),
+    ("audit", "Аудит кода", "#3d63d2", 11),
+    ("concept", "Концепты решения", "#7d4fd1", 12),
+    ("debate", "Дебаты", "#a142f4", 13),
+    ("sysreq", "Системные требования", "#a8690f", 14),
+    ("spec_review", "Ревью спецификации", "#c2601a", 15),
+    ("approve", "На утверждении", "#25935b", 16),
 ]
 
 
 async def ensure_alias_columns(session: AsyncSession) -> dict[str, AliasColumn]:
-    """Создаёт девять alias-колонок один раз; возвращает маппинг ключ → колонка."""
+    """Создаёт alias-колонки доски один раз (идемпотентно, по подписи);
+    возвращает маппинг ключ → колонка."""
     existing = {c.label: c for c in (await session.execute(sa.select(AliasColumn))).scalars()}
     mapping: dict[str, AliasColumn] = {}
     for key, label, color, position in ALIAS_COLUMNS:

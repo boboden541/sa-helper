@@ -24,7 +24,7 @@ let lastCreateState: CreateState | null = null
 
 export function CreateDialog({ onClose, prefill }: {
   onClose: () => void
-  prefill?: { title?: string; descriptionMd?: string }
+  prefill?: { title?: string; descriptionMd?: string; type?: string; command?: string }
 }) {
   const [state, setState] = useState<CreateState>(() => ({
     ...(lastCreateState ?? {
@@ -32,7 +32,14 @@ export function CreateDialog({ onClose, prefill }: {
       authorTag: 'by_human', tags: '', descriptionMd: '', descMode: 'visual', psiPath: '',
       repoPath: '',
     }),
-    ...(prefill ? { title: prefill.title ?? '', descriptionMd: prefill.descriptionMd ?? '' } : {}),
+    ...(prefill
+      ? {
+          title: prefill.title ?? '',
+          descriptionMd: prefill.descriptionMd ?? '',
+          // команда этапа открывает задачу своего типа (task_type во frontmatter)
+          ...(prefill.type ? { type: prefill.type } : {}),
+        }
+      : {}),
   }))
   const [error, setError] = useState<string | null>(null)
   const [psiWarn, setPsiWarn] = useState<{ custom: string } | null>(null)
@@ -169,6 +176,12 @@ export function CreateDialog({ onClose, prefill }: {
             </select></div>
           <div className="f-field" style={{ gridColumn: '1 / -1' }}><label>Теги (до 5, через пробел; авторский добавится сам)</label>
             <input value={state.tags} onChange={(e) => set({ tags: e.target.value })} /></div>
+          {prefill?.command && (
+            <div className="muted" style={{ gridColumn: '1 / -1', fontSize: 12.5 }}>
+              Задачу возьмёт агент конвейера: на первом этапе он выполнит{' '}
+              <span className="code">/{prefill.command}</span>. Опишите проблему в описании — это его вход.
+            </div>
+          )}
           <div className="f-field" style={{ gridColumn: '1 / -1' }}>
             <label>Описание <span className="mode-tabs" style={{ marginLeft: 8 }}>
               <button className={state.descMode === 'visual' ? 'active' : ''} onClick={() => set({ descMode: 'visual' })}>Визуально</button>

@@ -1,0 +1,140 @@
+// Vitest: модель доски — какие колонки показать для выбранных типов задач
+// (цепочка «тип → статус → колонка», без дублей) и группировка внутри колонки.
+// Чистые функции boardModel.ts без React.
+
+import { describe, expect, it } from 'vitest'
+import { buildStatusIndex, type StatusMeta, type TypeStatuses } from '../shared/statusRegistry'
+import {
+  columnOfStatus, columnsForTypes, groupByStatus, isClosed, isTerminal,
+  selectedTypes, sortedColumns,
+} from '../features/board/boardModel'
+import type { Column } from '../features/board/boardModel'
+
+function st(key: string, label: string, extra: Partial<StatusMeta> = {}): StatusMeta {
+  return {
+    key, label, terminal: false, closed: false, blocking: false, entry: false, kind: null,
+    position: null, aliasColumnId: '', ...extra,
+  }
+}
+
+const types: TypeStatuses[] = [
+  {
+    type: 'analyse_task', typeLabel: 'Задача на анализ', statuses: [
+      st('pending', 'На рассмотрении', { entry: true, position: 0, aliasColumnId: 'c-review-pending' }),
+      st('todo', 'Постановка задачи', { position: 1, aliasColumnId: 'c-statement' }),
+      st('audit', 'Аудит кода', { position: 2, aliasColumnId: 'c-audit' }),
+      st('debate', 'Дебаты', { position: 3, aliasColumnId: 'c-debate' }),
+      st('in_review', 'Ревью спецификации', { position: 4, aliasColumnId: 'c-review-pending' }),
+      st('approve', 'На утверждении', { position: 5, aliasColumnId: 'c-approve' }),
+      st('done', 'Спецификация утверждена', { terminal: true, closed: true, position: 6, aliasColumnId: 'c-done' }),
+      st('blocked', 'Заблокировано', { blocking: true, position: 7, aliasColumnId: 'c-blocked' }),
+    ],
+  },
+  {
+    type: 'common_task', typeLabel: 'Задача', statuses: [
+      st('pending', 'На рассмотрении', { entry: true, position: 0, aliasColumnId: 'c-review-pending' }),
+      st('todo', 'К работе', { position: 1, aliasColumnId: 'c-work' }),
+      st('in_progress', 'В работе', { position: 2, aliasColumnId: 'c-progress' }),
+      st('done', 'Готово', { terminal: true, closed: true, position: 3, aliasColumnId: 'c-done' }),
+      st('blocked', 'Заблокировано', { blocking: true, position: 4, aliasColumnId: 'c-blocked' }),
+    ],
+  },
+  {
+    type: 'story', typeLabel: 'История', statuses: [
+      st('in_progress', 'В работе', { position: 2, aliasColumnId: 'c-progress' }),
+      // «Готово» истории не терминален (архив — «Завершено»), но ребёнок в нём уже закрыт
+      st('done', 'Готово', { kind: 'closed', closed: true, position: 6, aliasColumnId: 'c-done' }),
+      st('completed', 'Завершено', { terminal: true, closed: true, position: 7 }),
+    ],
+  },
+]
+
+// порядок доски — позиция колонки
+const columns: Column[] = [
+  { id: 'c-blocked', label: 'Заблокировано', color: '#d93025', position: 9 },
+  { id: 'c-review-pending', label: 'На рассмотрении', color: '#9aa0a6', position: 1 },
+  { id: 'c-debate', label: 'Дебаты', color: '#a142f4', position: 13 },
+  { id: 'c-work', label: 'К работе', color: '#4c8dff', position: 3 },
+  { id: 'c-audit', label: 'Аудит кода', color: '#3d63d2', position: 11 },
+  { id: 'c-approve', label: 'На утверждении', color: '#25935b', position: 16 },
+  { id: 'c-progress', label: 'В работе', color: '#1a73e8', position: 4 },
+  { id: 'c-done', label: 'Готово', color: '#1e8e3e', position: 7 },
+  { id: 'c-statement', label: 'Постановка задачи', color: '#4c8dff', position: 10 },
+  { id: 'c-backlog', label: 'Бэклог', color: '#8792a3', position: 2 },
+]
+const idx = buildStatusIndex(types)
+
+describe('columns for the selected task types', () => {
+  it('several types: union without duplicates in board order', () => {
+    // User Story 1: несколько типов разработки — общий «На рассмотрении» один
+    const cols = columnsForTypes(columns, types, ['story', 'common_task'])
+    expect(cols.map((c) => c.id)).toEqual([
+      'c-review-pending', 'c-work', 'c-progress', 'c-done', 'c-blocked',
+    ])
+  })
+
+  it('single type: only its own columns, in flow order', () => {
+    // User Story 2: «Анализ» — колонки только этого типа, по порядку этапов
+    const cols = columnsForTypes(columns, types, ['analyse_task'])
+    expect(cols.map((c) => c.label)).toEqual([
+      'На рассмотрении', 'Постановка задачи', 'Аудит кода', 'Дебаты',
+      'На утверждении', 'Заблокировано',
+    ])
+  })
+
+  it('empty filter means every type: all columns that have a live status', () => {
+    expect([...selectedTypes([], types)]).toEqual(['analyse_task', 'common_task', 'story'])
+    const all = columnsForTypes(columns, types, [])
+    expect(all.map((c) => c.id)).toContain('c-debate')
+    expect(all.map((c) => c.id)).toContain('c-work')
+    // общая для всех типов колонка входит один раз
+    expect(all.filter((c) => c.id === 'c-review-pending')).toHaveLength(1)
+  })
+
+  it('never shows columns without a non-terminal status: terminal-only or unmapped', () => {
+    for (const filters of [['analyse_task'], ['common_task'], ['analyse_task', 'common_task']]) {
+      const ids = columnsForTypes(columns, types, filters).map((c) => c.id)
+      expect(ids).not.toContain('c-done') // «Готово»: у этих типов статус терминальный
+      expect(ids).not.toContain('c-backlog') // ни один статус не привязан
+    }
+    // у истории «Готово» не терминален (ждёт архивирования) — колонка нужна
+    expect(columnsForTypes(columns, types, ['story']).map((c) => c.id)).toContain('c-done')
+  })
+
+  it('unknown type in the filter gives no columns; input order is untouched', () => {
+    expect(columnsForTypes(columns, types, ['ghost'])).toEqual([])
+    expect(columns[0].id).toBe('c-blocked')
+    expect(sortedColumns(columns)[0].id).toBe('c-review-pending')
+  })
+})
+
+describe('column of a status', () => {
+  it('is the column the status is attached to; unknown or unattached status is invisible', () => {
+    expect(columnOfStatus(idx, 'common_task', 'in_progress')).toBe('c-progress')
+    expect(columnOfStatus(idx, 'common_task', 'ghost')).toBe('')
+    expect(columnOfStatus(idx, 'story', 'completed')).toBe('')
+  })
+})
+
+describe('flags', () => {
+  it('terminal and closed come from the registry, not from key literals', () => {
+    expect(isTerminal(idx, { type: 'story', statusKey: 'done' })).toBe(false)
+    expect(isTerminal(idx, { type: 'common_task', statusKey: 'done' })).toBe(true)
+    expect(isClosed(idx, { type: 'story', statusKey: 'done' })).toBe(true)
+    expect(isClosed(idx, { type: 'common_task', statusKey: 'in_progress' })).toBe(false)
+  })
+})
+
+describe('grouping inside a column', () => {
+  it('merges equal labels across types, orders groups by flow, keeps the input intact', () => {
+    const cards = [
+      { type: 'analyse_task', statusKey: 'in_review', code: 'A-2' },
+      { type: 'common_task', statusKey: 'pending', code: 'A-3' },
+      { type: 'analyse_task', statusKey: 'pending', code: 'A-1' },
+    ]
+    const groups = groupByStatus(cards, idx, ['analyse_task', 'common_task', 'story'], () => '#111')
+    expect(groups.map((g) => g.label)).toEqual(['На рассмотрении', 'Ревью спецификации'])
+    expect(groups[0].cards.map((c) => c.code)).toEqual(['A-1', 'A-3'])
+    expect(cards.map((c) => c.code)).toEqual(['A-2', 'A-3', 'A-1'])
+  })
+})

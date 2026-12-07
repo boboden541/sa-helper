@@ -129,13 +129,21 @@ sync_commands_as_skills() {
         cmd_name="$(basename "$cmd_file" .md)"
         cmd_dst="$dst_dir/$cmd_name"
 
-        # Формат команды: строка 1 `---`, строка 2 `description: ...`, строка 3 `---`.
+        # Формат команды: строка 1 `---`, строка 2 `description: ...`, затем
+        # другие ключи (task_type у /fnr-new-task), закрывающий `---`, тело.
         # Если frontmatter нет — телом считается весь файл, описание = имя команды.
         if head -n 1 "$cmd_file" | grep -q '^---[[:space:]]*$'; then
             cmd_description="$(sed -n '2,10s/^description: *//p' "$cmd_file" | head -n 1)"
             cmd_description="${cmd_description//\\/\\\\}"
             cmd_description="${cmd_description//\"/\\\"}"
-            body_start=4
+            # тело — после ВТОРОЙ границы: в frontmatter бывают и другие ключи
+            local fm_end
+            fm_end="$(grep -n '^---[[:space:]]*$' "$cmd_file" | sed -n '2p' | cut -d: -f1)"
+            if [ -n "$fm_end" ]; then
+                body_start=$((fm_end + 1))
+            else
+                body_start=4
+            fi
         else
             cmd_description=""
             body_start=1

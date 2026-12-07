@@ -71,6 +71,15 @@ async def build_context_md(session: AsyncSession, task: Task) -> str:
             if task.repo_path
             else []
         ),
+        *(
+            [
+                "Досье задачи (каталог документов этапов, путь относительно корня проекта): "
+                f"{task.dossier_path} — вход своего этапа и результаты предыдущих этапов бери "
+                "в нём, свои документы пиши туда же"
+            ]
+            if task.dossier_path
+            else []
+        ),
         f"\n## Постановка\n{_squeeze(task.description_md or '(описание пусто)', 60000)}",
     ]
 

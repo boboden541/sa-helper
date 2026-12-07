@@ -189,6 +189,7 @@ svg{display:block}
 
 /* ============ Доска ============ */
 .board-scroll{flex:1; overflow:auto; padding:14px 20px 28px}
+/* число треков — инлайн (Board.tsx): колонки выбранных типов задач, всегда во всю ширину */
 .board-grid{display:grid; grid-template-columns:repeat(9,276px); gap:12px; width:max-content}
 .col-head{
   position:sticky; top:0; z-index:5; background:var(--bg);
@@ -229,6 +230,12 @@ svg{display:block}
 body.is-dragging .cell{min-height:54px; border-color:var(--border)}
 .cell.ok{border-color:color-mix(in srgb, var(--accent) 55%, transparent); background:color-mix(in srgb, var(--accent) 7%, transparent)}
 .cell.over{background:color-mix(in srgb, var(--accent) 16%, transparent); border-color:var(--accent)}
+/* внутри колонки карточки сгруппированы по статусу */
+.cell .grp + .grp{margin-top:6px; padding-top:8px; border-top:1px solid var(--border)}
+.grp-h{display:flex; align-items:center; gap:6px; font-size:11px; font-weight:600; color:var(--text2)}
+.grp-h .sdot{width:6px; height:6px; border-radius:50%; flex:none}
+.grp-h .n{color:var(--text3); font-weight:500}
+.board-empty{padding:10px 2px 14px; font-size:12.5px; color:var(--text3)}
 
 /* Карточка задачи на доске */
 .card{
@@ -240,7 +247,7 @@ body.is-dragging .cell{min-height:54px; border-color:var(--border)}
 .card.dragging{opacity:.45; cursor:grabbing}
 .card.top{border-left:3px solid var(--st)}
 .card-top{display:flex; align-items:center; gap:8px; margin-bottom:5px}
-.card-top .code{font-family:var(--mono); font-size:11.5px; font-weight:650; color:var(--text2)}
+.card-top .code{font-family:var(--mono); font-size:11.5px; font-weight:650; color:var(--text2); white-space:nowrap; flex:none}
 .card-top .code:hover{color:var(--accent-text); text-decoration:underline}
 .card-title{font-size:13px; font-weight:550; line-height:1.4; margin-bottom:6px}
 .card-tags{display:flex; gap:4px; flex-wrap:wrap}

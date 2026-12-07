@@ -11,13 +11,16 @@ export function AgentsAndMatrix() {
   const [agents, setAgents] = useState<{ id: string; name: string; role: string; connectionId: string; isPreset: boolean; model: string; allowedTools: string[]; mcpServers: Record<string, unknown> | null; agentDir: string; skills: string[] }[]>([])
   const [users, setUsers] = useState<{ id: string; name: string; userType: string }[]>([])
   const [editor, setEditor] = useState<{ id?: string; name: string; conn: string; tools: string; mcpJson: string; agentDir: string; skills: string[] } | null>(null)
-  const [regSkills, setRegSkills] = useState<{ name: string; status: string }[]>([])
+  // инструменты реестра — скиллы и команды: этап конвейера (/fnr-*) — команда,
+  // она вызывается в начале прогона так же, как скилл
+  const [regSkills, setRegSkills] = useState<{ name: string; status: string; kind: string }[]>([])
   const [conns, setConns] = useState<{ id: string; name: string; protocol: string; model: string; isActive: boolean }[]>([])
   const [note, setNote] = useState<string | null>(null)
     const reload = async () => {
     void fetch('/api/v1/tools').then((r) => r.json()).then((d) => setRegSkills(
-      (d.items ?? []).filter((i: { kind: string }) => i.kind === 'skill').map(
-        (i: { name: string; status: string }) => ({ name: i.name, status: i.status })))).catch(() => {})
+      (d.items ?? []).filter((i: { kind: string }) => i.kind === 'skill' || i.kind === 'command').map(
+        (i: { name: string; status: string; kind: string }) => (
+          { name: i.name, status: i.status, kind: i.kind })))).catch(() => {})
     setAgents(await api.agents())
     setUsers(await api.users())
     void api.requestProviders().then(setConns).catch(() => {})
@@ -86,7 +89,7 @@ export function AgentsAndMatrix() {
               <span className="mini-chip">{a.connectionId ? `подключение: ${conns.find((c) => c.id === a.connectionId)?.name ?? 'своё'}` : 'активное подключение'}</span>
               {a.model && <span className="mini-chip">модель: {a.model}</span>}
               {a.agentDir && <span className="mini-chip">папка скиллов</span>}
-              {!!a.skills?.length && <span className="mini-chip">скиллы: {a.skills.join(', ')}</span>}
+              {!!a.skills?.length && <span className="mini-chip">инструменты: {a.skills.join(', ')}</span>}
               {a.mcpServers && <span className="mini-chip">MCP: {Object.keys(a.mcpServers).length}</span>}
               {!!a.allowedTools?.length && <span className="mini-chip">инструменты: {a.allowedTools.length}</span>}
             </div>
@@ -113,14 +116,17 @@ export function AgentsAndMatrix() {
                 onChange={(e) => setEditor({ ...editor, tools: e.target.value })} /></div>
 
             <div className="f-field" style={{ gridColumn: '1 / -1' }}>
-              <label>Скиллы из реестра (подключаются к прогону явно; пусто — агент сам найдёт скиллы в папке инструментов)</label>
+              <label>Инструменты из реестра — скиллы и команды. Первый в списке вызывается в начале прогона (этап конвейера — команда вида /fnr-*), остальные приложены к промту справочно; пусто — агент сам найдёт скиллы в папке инструментов</label>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                 {regSkills.map((s) => (
                   <span key={s.name} className="mini-chip" style={{ cursor: 'pointer' }}
+                    title={s.kind === 'command' ? 'Команда — вызывается как /имя в начале прогона, если стоит первой' : 'Скилл — роль и методология агента'}
                     onClick={() => setEditor({ ...editor, skills: editor.skills.includes(s.name)
                       ? editor.skills.filter((x) => x !== s.name)
                       : [...editor.skills, s.name] })}>
-                    {editor.skills.includes(s.name) ? '✓ ' : ''}{s.name}
+                    {editor.skills.includes(s.name) ? '✓ ' : ''}
+                    {editor.skills[0] === s.name ? '▶ ' : ''}
+                    {s.kind === 'command' ? '/' : ''}{s.name}
                   </span>
                 ))}
                 {regSkills.length === 0 && <span className="muted" style={{ fontSize: 12 }}>

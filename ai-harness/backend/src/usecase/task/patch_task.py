@@ -65,6 +65,13 @@ async def patch_task(
             task.psi_path = new_psi
             events.append("изменён путь сохранения ПСИ")
 
+    if "dossierPath" in fields:
+        # пустая строка снимает досье; версия эталона не меняется — путь не постановка
+        new_dossier = str(fields["dossierPath"] or "").strip()[:500] or None
+        if new_dossier != task.dossier_path:
+            task.dossier_path = new_dossier
+            events.append("изменён путь досье постановки")
+
     if "repoPath" in fields:
         from usecase.task.create_task import _validate_repo_path
 

@@ -39,6 +39,7 @@ def _card_out(c, changed_by_other: bool | None = None) -> TaskCardOut:
         project=c.project,
         psiPath=c.psi_path,
         repoPath=c.repo_path,
+        dossierPath=c.dossier_path,
         tokensUsed=c.tokens_used,
         tokensInput=c.tokens_input,
         tokensOutput=c.tokens_output,
@@ -121,6 +122,7 @@ def _to_card(task) -> TaskCard:
         status_key=task.status_key,
         psi_path=task.psi_path,
         repo_path=task.repo_path,
+        dossier_path=task.dossier_path,
     )
 
 

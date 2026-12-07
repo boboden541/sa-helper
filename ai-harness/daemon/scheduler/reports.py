@@ -47,6 +47,11 @@ class ReportMixin:
             await session.commit()
             return
 
+        if report.dossier_path and not task.dossier_path:
+            # каталог документов этапа сообщает первый агент; следующие этапы
+            # получают путь в контексте прогона (не ищут его в отчётах)
+            task.dossier_path = report.dossier_path
+            session.add(_chronicle(task.id, "dossier", f"Досье задачи: {report.dossier_path}"))
         session.add(
             Chronicle(
                 task_id=task.id,

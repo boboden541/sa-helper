@@ -86,7 +86,7 @@ def _clean_runner_fields(data: dict) -> dict:
 
 
 async def _check_skills_in_registry(session: AsyncSession, skills: list[str] | None) -> None:
-    """Назначаемые скиллы должны существовать в реестре инструментов."""
+    """Назначаемые инструменты — скиллы и команды — должны быть в реестре."""
     if not skills:
         return
     from repository.models import ToolArtifact
@@ -95,7 +95,8 @@ async def _check_skills_in_registry(session: AsyncSession, skills: list[str] | N
         (
             await session.execute(
                 sa.select(ToolArtifact.name).where(
-                    ToolArtifact.kind == "skill", ToolArtifact.name.in_(skills)
+                    ToolArtifact.kind.in_(("skill", "command")),
+                    ToolArtifact.name.in_(skills),
                 )
             )
         ).scalars()
@@ -103,7 +104,7 @@ async def _check_skills_in_registry(session: AsyncSession, skills: list[str] | N
     missing = [s for s in skills if s not in names]
     if missing:
         raise DomainError(
-            f"Скиллов нет в реестре: {', '.join(missing)} — просканируйте папку инструментов",
+            f"Инструментов нет в реестре: {', '.join(missing)} — просканируйте папку инструментов",
             field="skills",
         )
 

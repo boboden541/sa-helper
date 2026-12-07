@@ -75,6 +75,7 @@ async def get_flow(
                 "aliasColumnId": str(s.alias_column_id or ""),
                 "kind": getattr(s, "kind", None),
                 "behaviors": list(getattr(s, "behaviors", None) or []),
+                "position": s.position,
             }
             for s in statuses
         ],

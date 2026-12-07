@@ -301,9 +301,10 @@ class SupportMixin:
         return await build_context_md(session, task)
 
     async def _registry_skills_md(self, session, names: list[str]) -> list[str]:
-        """Содержимое явно назначенных агенту скиллов из реестра инструментов.
-
-        Пропавший файл не роняет прогон — в промт уходит честная пометка."""
+        """Содержимое явно назначенных агенту инструментов из реестра — скиллов
+        и команд (этап /fnr-* — это команда; первым инструментом она вызывается
+        так же, как скилл). Пропавший файл не роняет прогон — в промт уходит
+        честная пометка. При совпадении имени скилл приоритетнее команды."""
         from domain.model.validators import DomainError
         from repository.models import ToolArtifact
         from usecase.settings import tools as tools_uc
@@ -316,24 +317,24 @@ class SupportMixin:
             (
                 await session.execute(
                     sa.select(ToolArtifact).where(
-                        ToolArtifact.kind == "skill", ToolArtifact.name.in_(names)
+                        ToolArtifact.kind.in_(("skill", "command")),
+                        ToolArtifact.name.in_(names),
                     )
                 )
             )
             .scalars()
             .all()
         )
-        by_name = {r.name: r for r in rows}
+        by_name = {r.name: r for r in sorted(rows, key=lambda r: r.kind)}
         out: list[str] = []
         for n in names:
             r = by_name.get(n)
             path = root / r.rel_path if r else None
+            what = "Команда" if r is not None and r.kind == "command" else "Скилл"
             if path and path.is_file():
                 out.append(
-                    f"## Скилл: {n}\n\n" + path.read_text(encoding="utf-8", errors="replace")
+                    f"## {what}: {n}\n\n" + path.read_text(encoding="utf-8", errors="replace")
                 )
             else:
-                out.append(
-                    f"## Скилл: {n}\n\n(файл не найден в папке инструментов — скилл пропущен)"
-                )
+                out.append(f"## {what}: {n}\n\n(файл не найден в папке инструментов — пропущен)")
         return out

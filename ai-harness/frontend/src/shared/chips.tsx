@@ -6,11 +6,13 @@
 
 import { PRIO, SC, S_LABEL, TYPE } from './refs'
 
-export function StChip({ st }: { st: string }) {
+// label/color — подпись и цвет статуса из реестра (/all-statuses): у этапов
+// конвейера с «нестандартным» ключом нет записи в словарях
+export function StChip({ st, label, color }: { st: string; label?: string; color?: string }) {
   return (
-    <span className="st-chip" style={{ ['--st' as string]: SC[st] ?? '#8792a3' }}>
+    <span className="st-chip" style={{ ['--st' as string]: color ?? SC[st] ?? '#8792a3' }}>
       <span className="sdot" />
-      {S_LABEL[st] ?? st}
+      {label ?? S_LABEL[st] ?? st}
     </span>
   )
 }

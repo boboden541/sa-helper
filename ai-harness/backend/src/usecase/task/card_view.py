@@ -119,6 +119,7 @@ async def build_task_card(session: AsyncSession, code: str, actor: User) -> Task
         storyCode=story_code,
         psiPath=task.psi_path,
         repoPath=task.repo_path,
+        dossierPath=task.dossier_path,
         tokensUsed=tokens_used,
         tokensInput=tokens_in,
         tokensOutput=tokens_out,

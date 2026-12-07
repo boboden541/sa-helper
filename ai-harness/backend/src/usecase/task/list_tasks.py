@@ -29,6 +29,7 @@ class TaskCard:
     project: str = ""  # мнемоника проекта (фильтр доски/списка, счётчики панели)
     psi_path: str | None = None
     repo_path: str | None = None
+    dossier_path: str | None = None  # каталог документов этапов анализа
     story_code: str | None = None
     tags: list[str] = field(default_factory=list)
     agent: dict | None = None
@@ -151,6 +152,7 @@ async def list_tasks(
             project=row.project_mnemonic or "",
             psi_path=row.Task.psi_path,
             repo_path=row.Task.repo_path,
+            dossier_path=row.Task.dossier_path,
             story_code=row.story_code,
             agent={"name": row.agent_name} if row.agent_name else None,
             tokens_used=int(row.tokens_used or 0),

@@ -23,6 +23,9 @@ test('DnD: карточка из «На рассмотрении» в «Бэкл
   // окна, без скролла pointerdown уходит мимо страницы (драйф сида, 30.10.2026)
   await card.scrollIntoViewIfNeeded()
   await target.scrollIntoViewIfNeeded()
+  // ручной переход требует комментария «что сделано и почему переводите»
+  // (ФТ-FNR15-07): доска спрашивает его через prompt — принимаем с текстом
+  page.on('dialog', (dialog) => void dialog.accept('E2E: перенос карточки мышью'))
   const sb = await card.boundingBox()
   const tb = await target.boundingBox()
   await page.mouse.move(sb.x + sb.width / 2, sb.y + sb.height / 2)

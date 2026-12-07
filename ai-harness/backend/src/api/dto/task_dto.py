@@ -27,6 +27,8 @@ class TaskPatchIn(BaseModel):
     priority: str | None = None
     psi_path: str | None = Field(default=None, alias="psiPath", max_length=500)
     repo_path: str | None = Field(default=None, alias="repoPath", max_length=200)
+    # пустая строка снимает досье
+    dossier_path: str | None = Field(default=None, alias="dossierPath", max_length=500)
     tags: list[str] | None = None
     if_updated_at: datetime | None = Field(default=None, alias="ifUpdatedAt")
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
@@ -58,6 +60,8 @@ class TaskCardOut(BaseModel):
     story_code: str | None = Field(default=None, alias="storyCode")
     psi_path: str | None = Field(default=None, alias="psiPath")
     repo_path: str | None = Field(default=None, alias="repoPath")
+    # досье постановки: каталог документов этапов анализа
+    dossier_path: str | None = Field(default=None, alias="dossierPath")
     tags: list[str] = []
     agent: dict | None = None
     tokens_used: int = Field(default=0, alias="tokensUsed")

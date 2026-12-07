@@ -51,6 +51,10 @@ class Task(Base):
     )  # путь сохранения psi.md истории (null — дефолт)
     # целевой репозиторий в мультирепозитории проекта (относительный путь)
     repo_path: Mapped[str | None] = mapped_column(String(200))
+    # досье постановки: каталог документов этапов (task.md, concept.md,
+    # system_requirements.md…) относительно корня проекта; путь сообщает агент
+    # первого этапа, следующие этапы получают его в контексте прогона
+    dossier_path: Mapped[str | None] = mapped_column(String(500))
     retry_count: Mapped[int] = mapped_column(SmallInteger, default=0)
     rework_count: Mapped[int] = mapped_column(SmallInteger, default=0)
     m4_count: Mapped[int] = mapped_column(SmallInteger, default=0)

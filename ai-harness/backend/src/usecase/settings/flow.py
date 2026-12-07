@@ -90,6 +90,9 @@ async def get_draft(session: AsyncSession, type_key: str) -> FlowVersion:
                 is_terminal=st.is_terminal,
                 is_blocking=st.is_blocking,
                 alias_column_id=st.alias_column_id,
+                position=st.position,
+                kind=st.kind,
+                behaviors=list(st.behaviors or []),
             )
         )
     for tr in (
@@ -108,6 +111,7 @@ async def get_draft(session: AsyncSession, type_key: str) -> FlowVersion:
                 cond_links=tr.cond_links,
                 cond_artifact=tr.cond_artifact,
                 rule_code=tr.rule_code,
+                when=list(tr.when or []),
             )
         )
     await session.commit()
@@ -459,7 +463,10 @@ async def assign_status_alias(
 
 
 async def all_statuses_by_type(session) -> list[dict]:
-    """Все статусы всех типов с alias-привязками — для colmap-панели."""
+    """Все статусы всех типов с alias-привязками — для colmap-панели и доски
+    (порядок, класс стадии и флаги: terminal / blocking / entry / closed)."""
+    from domain.mirroring.predicates import CHILD_CLOSED
+
     types = (await session.execute(sa.select(TaskType).order_by(TaskType.id))).scalars().all()
     out: list[dict] = []
     for tt in types:
@@ -479,7 +486,7 @@ async def all_statuses_by_type(session) -> list[dict]:
                 await session.execute(
                     sa.select(FlowStatus)
                     .where(FlowStatus.flow_version_id == fv.id)
-                    .order_by(FlowStatus.id)
+                    .order_by(FlowStatus.position.asc().nullslast(), FlowStatus.id)
                 )
             )
             .scalars()
@@ -494,6 +501,13 @@ async def all_statuses_by_type(session) -> list[dict]:
                         "key": s.status_key,
                         "label": s.label,
                         "terminal": bool(s.is_terminal),
+                        # «закрытый» ребёнок истории — канон домена (CHILD_CLOSED):
+                        # шире терминального (Готово до архивирования — уже закрыт)
+                        "closed": bool(s.is_terminal) or s.status_key in CHILD_CLOSED,
+                        "blocking": bool(s.is_blocking),
+                        "entry": bool(s.is_entry),
+                        "kind": s.kind,
+                        "position": s.position,
                         "aliasColumnId": str(s.alias_column_id or ""),
                     }
                     for s in sts

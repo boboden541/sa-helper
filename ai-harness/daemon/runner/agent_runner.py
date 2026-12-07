@@ -27,6 +27,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from daemon.runner.harness_tools import COMMAND_POLICY_NOTE, attach_harness, harness_tools_note
+from daemon.runner.tools_link import (
+    _link_agent_dir,
+    link_tools_for_cwd,
+    unlink_tools_for_cwd,
+)
 
 EventFn = Callable[..., Awaitable[None]]
 
@@ -97,6 +102,7 @@ class RunReport:
     # проверяет ссылки программой и хранит результат; гейты читают его
     claims: list[dict] = field(default_factory=list)
     unknowns: list[dict] = field(default_factory=list)
+    dossier_path: str | None = None  # каталог документов этапов — сохраняется на задаче
 
 
 REPORT_CONTRACT = """
@@ -112,6 +118,7 @@ REPORT_CONTRACT = """
                         "note": "почему (кратко)"}],
  "artifact_md": "отчёт этапа (если требует скилл)",
  "artifact_kind": "dev_report|review_report|qa_report",
+ "dossier_path": "путь к каталогу документов этапа относительно корня проекта",
  "proposed_transition": {"to": "ключ статуса", "reason": "почему"},
  "questions": ["вопросы человеку"],
  "comments": ["короткие комментарии к задаче от первого лица (что сделано, что нашёл)"],
@@ -140,6 +147,8 @@ high/critical не дают закрыть задачу; закрыл — status
 СОХРАНЁННЫЕ ФАЙЛЫ: если работа дала файл (документ, отчёт, выгрузка) —
 укажи его путь в summary_md и/или комментарии. Файл, путь которого никому
 не сообщён, считается потерянным.
+Каталог с документами этапа (досье задачи) укажи в dossier_path — путь запомнится
+на задаче и попадёт в контекст следующих этапов.
 Если status=blocked: ПОСЛЕДНЕЕ предложение summary_md — точная причина блокировки
 и что нужно от человека (карточка показывает хвост summary).
 Переход: предложи переход только по существующему ребру из твоего текущего статуса
@@ -291,9 +300,18 @@ def _parse_report_lenient(text: str) -> RunReport | None:
         proposed_transition=transition,
         comments=comment_list[:5],
         raw=text[-4000:],
+        dossier_path=_dossier(field("dossier_path")),
         # битый JSON: утверждения с доказательствами и неизвестности теряем —
         # непроверенные claims лучше выдуманных при мягком разборе
     )
+
+
+def _dossier(raw) -> str | None:
+    """dossier_path из отчёта: непустая строка до 500 знаков."""
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip()
+    return value[:500] or None
 
 
 # тот же allowlist, что в API checklist_put: агент не создаёт чеклисты
@@ -374,6 +392,7 @@ def _report_from(raw: dict, text: str) -> RunReport:
         raw=text[-4000:],
         claims=_claims_list(raw.get("claims")),
         unknowns=parse_unknowns(raw.get("unknowns")),
+        dossier_path=_dossier(raw.get("dossier_path")),
     )
 
 
@@ -442,65 +461,6 @@ def _options_kwargs(req: RunRequest, fields: set[str]) -> dict:
         # поля resume тихо отбросит опцию и начнёт свежую сессию
         kwargs["resume"] = req.resume_session_id
     return {k: v for k, v in kwargs.items() if k in fields}
-
-
-def _link_agent_dir(agent_dir: str, worktree) -> str:
-    """Подключает папку инструментов к worktree БЕЗ копии (решение владельца 27.10.2026:
-    SA-Helper уже установлен в папке — плодить копии по каждой задаче нельзя).
-
-    Симлинк (Windows — junction, совсем без прав — копия). Ссылка живая: правки
-    пользователя в папке сразу видны агенту. Возвращает способ подключения."""
-    import shutil
-    import sys
-
-    src = Path(agent_dir).expanduser().resolve()
-    dst = Path(worktree) / ".claude"
-    if dst.is_symlink():
-        dst.unlink()
-    elif dst.exists():  # копия от прежней версии механики
-        shutil.rmtree(dst)
-    mode = "симлинк"
-    try:
-        dst.symlink_to(src, target_is_directory=True)
-    except (OSError, NotImplementedError):
-        linked = False
-        if sys.platform == "win32":
-            try:
-                import _winapi
-
-                _winapi.CreateJunction(str(src), str(dst))
-                mode, linked = "junction", True
-            except OSError:
-                pass
-        if not linked:
-            shutil.copytree(src, dst, dirs_exist_ok=True)
-            mode = "копия"
-    _exclude_from_git(worktree, ".claude/")
-    return mode
-
-
-def _exclude_from_git(worktree, pattern: str) -> None:
-    """Прячет служебную папку из git-статуса агента (только внутри worktree)."""
-    dot_git = Path(worktree) / ".git"
-    try:
-        if dot_git.is_file():  # linked worktree: файл «gitdir: …»
-            target = dot_git.read_text(encoding="utf-8").strip()
-            gitdir = Path(target.removeprefix("gitdir:").strip())
-            if not gitdir.is_absolute():
-                gitdir = (Path(worktree) / gitdir).resolve()
-        elif dot_git.is_dir():
-            gitdir = dot_git
-        else:
-            return
-        info = gitdir / "info"
-        info.mkdir(parents=True, exist_ok=True)
-        exclude = info / "exclude"
-        lines = exclude.read_text(encoding="utf-8").splitlines() if exclude.exists() else []
-        if pattern not in lines:
-            lines.append(pattern)
-            exclude.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    except OSError:
-        pass  # не критично: worst case — .claude видна в git status
 
 
 def _sdk_env(provider: dict | None) -> dict[str, str]:
@@ -618,9 +578,18 @@ class ClaudeCodeRunner:
         fields = {f.name for f in dataclasses.fields(opts_cls)}
         if req.agent_dir and req.worktree_path:
             mode = _link_agent_dir(req.agent_dir, req.worktree_path)
-            await req.emit(
-                "system", text=f"папка инструментов подключена ({mode}): {req.agent_dir} → .claude"
-            )
+            note: str | None = f"папка инструментов подключена ({mode}): {req.agent_dir} → .claude"
+        else:
+            # прогон без worktree (анализ, QA): временная ссылка в корне проекта
+            note = await link_tools_for_cwd(req.agent_dir, req.cwd_path)
+        if note:
+            await req.emit("system", text=note)
+        try:
+            return await self._run(req, prompt, opts_cls, fields)
+        finally:
+            await unlink_tools_for_cwd(req.agent_dir, req.cwd_path)
+
+    async def _run(self, req, prompt, opts_cls, fields) -> RunReport:
         options = opts_cls(**_options_kwargs(req, fields))
         attach_harness(self._sdk, req, options, fields)
         env = _sdk_env(req.provider)

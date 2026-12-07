@@ -1,36 +1,66 @@
-# Встроенный пресет flow: задача на анализ (постановка, «Задача на анализ»)
+# Встроенный пресет flow: задача на анализ — конвейер формирования системных
+# требований (FNR Pipeline из README, часть I). Один этап README = один статус
+# и своя колонка доски (alias) — при фильтре по типу «Анализ» конвейер виден
+# по этапам, колонки остальных типов не мешают:
+# постановка (/fnr-new-task) → аудит кода (/fnr-domain-audit, по необходимости)
+# → концепты (/fnr-concept) → дебаты (/fnr-debate) → системные требования
+# (/fnr-system-requirements) → ревью спецификации (/validate-doc) → утверждение.
+# На «На утверждении» агент не назначается: задача ждёт человека без повторных
+# прогонов, утверждение и возврат — ручные рёбра.
 statuses:
   - key: pending
     label: На рассмотрении
     alias: pending
     entry: true
-    stage_desc: "Ожидает ручной модерации"
+    kind: decomposition
+    stage_desc: "Ожидает ручной модерации: человек берёт задачу в работу"
   - key: todo
-    label: Сбор требований
-    alias: todo
-    stage_desc: "Собираются и фиксируются требования"
+    label: Постановка задачи
+    alias: statement
+    kind: decomposition
+    stage_desc: "Аналитик-постановщик формализует проблему: task.md в досье FNR (этап /fnr-new-task)"
+  - key: audit
+    label: Аудит кода
+    alias: audit
+    kind: decomposition
+    stage_desc: "Аудитор домена исследует структуры данных, персистентность, конфигурации: domain_audit.md (этап /fnr-domain-audit)"
   - key: in_progress
-    label: Изыскания и проектирование
-    alias: progress
-    stage_desc: "Изыскания по текущему поведению, концепты решения"
+    label: Концепты решения
+    alias: concept
+    kind: work
+    stage_desc: "Проектировщик решений готовит 3–5 концептов: concept.md (этап /fnr-concept)"
+  - key: debate
+    label: Дебаты
+    alias: debate
+    kind: work
+    stage_desc: "Архитектор против Адвоката Дьявола — 3 раунда, вердикт дописывается в concept.md (этап /fnr-debate)"
   - key: review_ready
-    label: Спецификация готова к ревью
-    alias: review
-    stage_desc: "Системные требования сформированы"
+    label: Системные требования
+    alias: sysreq
+    kind: review
+    stage_desc: "Системный аналитик пишет BR / FR / NFR с Jira-декомпозицией: system_requirements.md (этап /fnr-system-requirements)"
   - key: in_review
     label: Ревью спецификации
-    alias: review
+    alias: spec_review
     gate: reviewer
-    stage_desc: "Проверка полноты и реализуемости спецификации"
+    kind: review
+    stage_desc: "Валидатор спецификации прогоняет аудит /validate-doc; ошибки — возврат на доработку"
+  - key: approve
+    label: На утверждении
+    alias: approve
+    kind: acceptance
+    stage_desc: "Спецификация прошла ревью; агент не работает — человек утверждает или возвращает"
   - key: done
     label: Спецификация утверждена
     alias: done
     terminal: true
+    kind: closed
     stage_desc: "Результат — основание для создания истории"
   - key: canceled
     label: Отменено
     alias: canceled
     terminal: true
+    kind: closed
     stage_desc: "Задача отменена"
   - key: blocked
     label: Заблокировано
@@ -38,19 +68,32 @@ statuses:
     blocking: true
     stage_desc: "Блокер; возврат после устранения"
 transitions:
-  - {from: pending, to: todo, runner: human, display: "Ручное вмешательство"}
+  - {from: pending, to: todo, runner: human, display: "Взять в работу"}
   - {from: pending, to: canceled, runner: human, display: "Ручное вмешательство"}
-  - {from: todo, to: in_progress, runner: agent, display: "автомат"}
+  - {from: todo, to: audit, runner: agent, display: "Постановка готова — нужен аудит кода"}
+  - {from: todo, to: in_progress, runner: agent, display: "Постановка готова — к концептам"}
   - {from: todo, to: blocked, runner: human, display: "Ручное вмешательство"}
   - {from: todo, to: canceled, runner: human, display: "Ручное вмешательство"}
-  - {from: in_progress, to: review_ready, runner: agent, display: "автомат"}
+  - {from: audit, to: in_progress, runner: agent, display: "Аудит завершён — к концептам"}
+  - {from: audit, to: blocked, runner: auto_or_agent, display: "Автоматом или ручное вмешательство"}
+  - {from: audit, to: canceled, runner: human, display: "Ручное вмешательство"}
+  - {from: in_progress, to: debate, runner: agent, display: "Концепты готовы — на дебаты"}
   - {from: in_progress, to: blocked, runner: auto_or_agent, display: "Автоматом или ручное вмешательство"}
   - {from: in_progress, to: canceled, runner: human, display: "Ручное вмешательство"}
-  - {from: review_ready, to: in_review, runner: agent, display: "автомат"}
+  - {from: debate, to: review_ready, runner: agent, display: "Вердикт: концепт принят — к системным требованиям"}
+  - {from: debate, to: in_progress, runner: agent, display: "Вердикт: забраковано — доработать концепты"}
+  - {from: debate, to: blocked, runner: auto_or_agent, display: "Автоматом или ручное вмешательство"}
+  - {from: debate, to: canceled, runner: human, display: "Ручное вмешательство"}
+  - {from: review_ready, to: in_review, runner: agent, display: "Спецификация написана — на ревью"}
   - {from: review_ready, to: blocked, runner: auto_or_agent, display: "Автоматом или ручное вмешательство"}
-  - {from: in_review, to: in_progress, runner: agent, display: "автомат (возврат на доработку)", cond_artifact: true}
-  - {from: in_review, to: done, runner: agent, display: "автомат (спецификация утверждена)", cond_artifact: true}
+  - {from: review_ready, to: canceled, runner: human, display: "Ручное вмешательство"}
+  - {from: in_review, to: approve, runner: agent, cond_artifact: true, display: "Аудит пройден — на утверждение"}
+  - {from: in_review, to: review_ready, runner: agent, cond_artifact: true, display: "Ошибки аудита — доработать спецификацию"}
   - {from: in_review, to: blocked, runner: auto_or_agent, display: "Автоматом или ручное вмешательство"}
+  - {from: in_review, to: canceled, runner: human, display: "Ручное вмешательство"}
+  - {from: approve, to: done, runner: human, display: "Утверждено человеком"}
+  - {from: approve, to: in_review, runner: human, display: "Вернуть на ревью"}
+  - {from: approve, to: canceled, runner: human, display: "Ручное вмешательство"}
   - {from: blocked, to: in_progress, runner: auto_or_agent, display: "Автоматом или ручное вмешательство"}
   - {from: blocked, to: in_review, runner: auto_or_agent, display: "Автоматом или ручное вмешательство"}
   - {from: blocked, to: canceled, runner: human, display: "Ручное вмешательство"}

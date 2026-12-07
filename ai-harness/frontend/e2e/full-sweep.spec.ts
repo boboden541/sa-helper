@@ -28,6 +28,8 @@ function expectNo500s() {
 
 test('01 Доска: каркас, колонки, карточки, полосы историй, счётчики', async ({ page }) => {
   await expect(page.locator('.board-grid')).toBeVisible()
+  // колонки = привязанные к «живым» статусам всех типов: общие + блок «Анализа»;
+  // терминальные («Готово» без историй, «Отменено») и «Бэклог» без статусов не показываются
   expect(await page.locator('.col-head').count()).toBeGreaterThanOrEqual(9)
   await expect(page.locator('.lane-band').first()).toBeVisible()
   await expect(page.locator('.card').first()).toBeVisible()
