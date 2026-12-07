@@ -8,3 +8,24 @@ sa_documentation/
 __pycache__/
 *.pyc
 .DS_Store
+
+# Локальные секреты и машинные настройки — в снапшот не попадают никогда
+.env
+.claude/settings.local.json
+
+# Среда ai-harness на диске (не исходники): venv, данные БД, дампы, демо-репозиторий
+ai-harness/.venv/
+ai-harness/.pgdata/
+ai-harness/backups/
+ai-harness/.harness/
+ai-harness/ai_harness.egg-info/
+ai-harness/frontend/node_modules/
+ai-harness/frontend/.npm-cache/
+
+# Кэши инструментов и артефакты прогонов тестов
+.ruff_cache/
+ai-harness/.ruff_cache/
+ai-harness/.pytest_cache/
+ai-harness/frontend/test-results/
+ai-harness/frontend/playwright-report/
+ai-harness/frontend/tsconfig.tsbuildinfo
