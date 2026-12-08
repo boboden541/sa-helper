@@ -17,8 +17,11 @@ export const FALLBACK_COLOR = '#8792a3'
 
 export interface CardRef { type: string; statusKey: string }
 
+// порядок доски — по позиции колонки; при дубле позиции решает подпись, чтобы
+// порядок не зависел от порядка входного массива (на стенде «Завершено» и
+// «Постановка задачи» обе имеют позицию 10 — иначе сортировка «плавает»)
 export function sortedColumns(columns: Column[]): Column[] {
-  return [...columns].sort((a, b) => a.position - b.position)
+  return [...columns].sort((a, b) => a.position - b.position || a.label.localeCompare(b.label, 'ru'))
 }
 
 // выбранные типы: пустой фильтр = все известные типы
@@ -27,25 +30,42 @@ export function selectedTypes(filters: string[], types: TypeStatuses[]): Set<str
 }
 
 // Колонки выбранных типов: объединение колонок, куда привязаны их нетерминальные
-// статусы, без дублей. Один тип — порядок flow (по первому статусу в колонке),
-// несколько — порядок доски (позиция колонки).
+// статусы, без дублей. Порядок единый и всегда по позиции колонки на доске —
+// один тип или несколько: смена фильтра не должна «прыгать» колонками.
 export function columnsForTypes(
   columns: Column[], types: TypeStatuses[], filters: string[],
 ): Column[] {
   const selected = selectedTypes(filters, types)
-  const firstPos = new Map<string, number>()
+  const used = new Set<string>()
   for (const t of types) {
     if (!selected.has(t.type)) continue
     for (const s of t.statuses) {
       if (s.terminal || !s.aliasColumnId) continue
-      firstPos.set(s.aliasColumnId, Math.min(firstPos.get(s.aliasColumnId) ?? 9999, s.position ?? 9999))
+      used.add(s.aliasColumnId)
     }
   }
-  const cols = sortedColumns(columns).filter((c) => firstPos.has(c.id))
-  if (filters.length === 1) {
-    cols.sort((a, b) => (firstPos.get(a.id) ?? 0) - (firstPos.get(b.id) ?? 0))
+  return sortedColumns(columns).filter((c) => used.has(c.id))
+}
+
+// «Правка доски»: какие колонки вообще существуют в выбранном срезе. Пустой
+// фильтр («Все типы») — вся доска, включая колонки без привязок; выбраны
+// конкретные типы — только колонки, к которым привязан хотя бы один их статус
+// (терминальный или нет: терминальные «Готово»/«Отменено» двигать тоже можно).
+// Порядок — тот же единый порядок доски; контракт для панели «Правка доски».
+export function columnsForEdit(
+  columns: Column[], types: TypeStatuses[], filters: string[],
+): Column[] {
+  if (!filters.length) return sortedColumns(columns)
+  const selected = selectedTypes(filters, types)
+  const used = new Set<string>()
+  for (const t of types) {
+    if (!selected.has(t.type)) continue
+    for (const s of t.statuses) {
+      if (!s.aliasColumnId) continue
+      used.add(s.aliasColumnId)
+    }
   }
-  return cols
+  return sortedColumns(columns).filter((c) => used.has(c.id))
 }
 
 // колонка, в которой лежит задача; '' — статус не привязан (задача не видна)
@@ -61,6 +81,24 @@ export function isTerminal(idx: StatusIndex, card: CardRef): boolean {
 // «Готово» до архивирования уже закрыт; счётчик полосы истории считает по нему
 export function isClosed(idx: StatusIndex, card: CardRef): boolean {
   return Boolean(idx[statusId(card.type, card.statusKey)]?.closed)
+}
+
+// карта отменена — канон домена: терминальный статус с ключом canceled
+// (свёрнутая колонка «Отменено», side-page отменённых); просто терминальный
+// («Готово» задачи) — не отменён
+export function isCanceled(idx: StatusIndex, card: CardRef): boolean {
+  return Boolean(idx[statusId(card.type, card.statusKey)]?.terminal) && card.statusKey === 'canceled'
+}
+
+// колонка «Отменено» для свёрнутой группы: куда привязан статус canceled хотя
+// бы одного из переданных типов (они уже отфильтрованы вызывающим); '' —
+// ни у одного выбранного типа такого статуса нет или он не привязан к колонке
+export function canceledColumnOf(idx: StatusIndex, types: TypeStatuses[]): string {
+  for (const t of types) {
+    const col = idx[statusId(t.type, 'canceled')]?.aliasColumnId
+    if (col) return col
+  }
+  return ''
 }
 
 export interface StatusGroup<T extends CardRef> { id: string; label: string; color: string; cards: T[] }

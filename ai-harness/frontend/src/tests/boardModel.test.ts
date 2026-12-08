@@ -5,8 +5,8 @@
 import { describe, expect, it } from 'vitest'
 import { buildStatusIndex, type StatusMeta, type TypeStatuses } from '../shared/statusRegistry'
 import {
-  columnOfStatus, columnsForTypes, groupByStatus, isClosed, isTerminal,
-  selectedTypes, sortedColumns,
+  canceledColumnOf, columnOfStatus, columnsForEdit, columnsForTypes, groupByStatus,
+  isCanceled, isClosed, isTerminal, selectedTypes, sortedColumns,
 } from '../features/board/boardModel'
 import type { Column } from '../features/board/boardModel'
 
@@ -45,6 +45,9 @@ const types: TypeStatuses[] = [
       // «Готово» истории не терминален (архив — «Завершено»), но ребёнок в нём уже закрыт
       st('done', 'Готово', { kind: 'closed', closed: true, position: 6, aliasColumnId: 'c-done' }),
       st('completed', 'Завершено', { terminal: true, closed: true, position: 7 }),
+      // «Отменено» истории — терминальный статус в своей колонке (свернутая
+      // группа отменённых, AH-191); терминальные колонкиForTypes не показывает
+      st('canceled', 'Отменено', { terminal: true, position: 8, aliasColumnId: 'c-canceled' }),
     ],
   },
 ]
@@ -61,6 +64,7 @@ const columns: Column[] = [
   { id: 'c-done', label: 'Готово', color: '#1e8e3e', position: 7 },
   { id: 'c-statement', label: 'Постановка задачи', color: '#4c8dff', position: 10 },
   { id: 'c-backlog', label: 'Бэклог', color: '#8792a3', position: 2 },
+  { id: 'c-canceled', label: 'Отменено', color: '#8792a3', position: 17 },
 ]
 const idx = buildStatusIndex(types)
 
@@ -73,12 +77,13 @@ describe('columns for the selected task types', () => {
     ])
   })
 
-  it('single type: only its own columns, in flow order', () => {
-    // User Story 2: «Анализ» — колонки только этого типа, по порядку этапов
+  it('single type: columns in board order, not flow order', () => {
+    // User Story 2: «Анализ» — колонки только этого типа, но порядок единый —
+    // по позиции колонки на доске: смена фильтра не «прыгает» колонками
     const cols = columnsForTypes(columns, types, ['analyse_task'])
     expect(cols.map((c) => c.label)).toEqual([
-      'На рассмотрении', 'Постановка задачи', 'Аудит кода', 'Дебаты',
-      'На утверждении', 'Заблокировано',
+      'На рассмотрении', 'Заблокировано', 'Постановка задачи', 'Аудит кода',
+      'Дебаты', 'На утверждении',
     ])
   })
 
@@ -105,6 +110,60 @@ describe('columns for the selected task types', () => {
     expect(columnsForTypes(columns, types, ['ghost'])).toEqual([])
     expect(columns[0].id).toBe('c-blocked')
     expect(sortedColumns(columns)[0].id).toBe('c-review-pending')
+  })
+})
+
+describe('columns for edit mode', () => {
+  it('selected type: every attached column, terminal included, in board order', () => {
+    // «Правка доски» имеет модель «какие колонки показывать»: все привязки
+    // выбранных типов, включая терминальную «Готово»; порядок — доска
+    const cols = columnsForEdit(columns, types, ['analyse_task'])
+    expect(cols.map((c) => c.id)).toEqual([
+      'c-review-pending', 'c-done', 'c-blocked', 'c-statement', 'c-audit', 'c-debate', 'c-approve',
+    ])
+  })
+
+  it('empty filter means all types: every column, even without attachments', () => {
+    // «Все типы» — вся доска как есть, включая «Бэклог» без привязок
+    expect(columnsForEdit(columns, types, []).map((c) => c.id)).toEqual([
+      'c-review-pending', 'c-backlog', 'c-work', 'c-progress', 'c-done', 'c-blocked',
+      'c-statement', 'c-audit', 'c-debate', 'c-approve', 'c-canceled',
+    ])
+  })
+})
+
+describe('canceled column and cards', () => {
+  it('canceledColumnOf: the column the canceled status is attached to; none — empty string', () => {
+    const byType = (name: string) => types.find((t) => t.type === name)!
+    expect(canceledColumnOf(idx, [byType('story')])).toBe('c-canceled')
+    expect(canceledColumnOf(idx, [byType('analyse_task')])).toBe('')
+  })
+
+  it('isCanceled: only a terminal status with the key canceled', () => {
+    expect(isCanceled(idx, { type: 'story', statusKey: 'canceled' })).toBe(true)
+    // терминальный, но не canceled
+    expect(isCanceled(idx, { type: 'common_task', statusKey: 'done' })).toBe(false)
+    // ключ canceled, но статус нетерминальный
+    const soft: TypeStatuses[] = [
+      { type: 'soft', typeLabel: 'Soft', statuses: [st('canceled', 'Отменено')] },
+    ]
+    expect(isCanceled(buildStatusIndex(soft), { type: 'soft', statusKey: 'canceled' })).toBe(false)
+    // неизвестный статус
+    expect(isCanceled(idx, { type: 'story', statusKey: 'ghost' })).toBe(false)
+  })
+})
+
+describe('sorting columns', () => {
+  it('equal positions keep a stable order regardless of the input order', () => {
+    // на стенде «Завершено» и «Постановка задачи» обе имеют позицию 10:
+    // порядок внутри дубля решает подпись, а не порядок входного массива
+    const statement: Column = { id: 'x-statement', label: 'Постановка задачи', color: '#4c8dff', position: 10 }
+    const completed: Column = { id: 'x-completed', label: 'Завершено', color: '#1e8e3e', position: 10 }
+    expect(sortedColumns([statement, completed]).map((c) => c.id)).toEqual(['x-completed', 'x-statement'])
+    expect(sortedColumns([completed, statement]).map((c) => c.id)).toEqual(['x-completed', 'x-statement'])
+    // и вся фикстура целиком: любой порядок входа — один и тот же результат
+    expect(sortedColumns([...columns].reverse()).map((c) => c.id))
+      .toEqual(sortedColumns(columns).map((c) => c.id))
   })
 })
 
