@@ -85,7 +85,12 @@ async def test_full_notification_contract(session, actor_id):
         await raise_event(session, task.code, key, f"{task.code}: {default_message}")
     await session.commit()
     open_keys = {n["eventKey"] for n in await list_open(session)}
-    assert set(EVENT_KEYS) <= open_keys
+    # «Задача закрыта» поднимается, но list_open сознательно не показывает её
+    # в открытом колоколе (резолвить её нечему — только шум; фильтр в
+    # notifications.list_open): контракт открытых уведомлений — все ключи
+    # контракта, КРОМЕ task_closed
+    assert set(EVENT_KEYS) - {"task_closed"} <= open_keys
+    assert "task_closed" not in open_keys
 
     resolved = await resolve(session, task.code)
     await session.commit()
