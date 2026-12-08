@@ -103,6 +103,10 @@ class RunReport:
     claims: list[dict] = field(default_factory=list)
     unknowns: list[dict] = field(default_factory=list)
     dossier_path: str | None = None  # каталог документов этапов — сохраняется на задаче
+    # подзадачи, которые агент просит создать из отчёта (декомпозиция истории,
+    # инцидент AH-185): {title, description_md, priority, type_key}; применяет
+    # демон с идемпотентностью по title (reports.py — задача AH-195)
+    tasks_create: list[dict] = field(default_factory=list)
 
 
 REPORT_CONTRACT = """
@@ -116,6 +120,10 @@ REPORT_CONTRACT = """
                                 "для существующего — обнови статус"}],
  "relations_updates": [{"task_code": "MNEMONIC-N", "kind": "do_after|blocked_by",
                         "note": "почему (кратко)"}],
+ "tasks_create": [{"title": "самодостаточный заголовок подзадачи",
+                   "description_md": "постановка подзадачи (markdown)",
+                   "priority": "low|medium|high|critical",
+                   "type_key": "common_task|qa_task|bug|analyse_task"}],
  "artifact_md": "отчёт этапа (если требует скилл)",
  "artifact_kind": "dev_report|review_report|qa_report",
  "dossier_path": "путь к каталогу документов этапа относительно корня проекта",
@@ -157,6 +165,9 @@ high/critical не дают закрыть задачу; закрыл — status
 создай или закрой чеклист нужного вида, запиши отчёт этапа, сними блокеры — и
 предложи переход снова. Причину, которую ты устранить не можешь, не обходи:
 верни {"status": "blocked", ...} с объяснением, решение за человеком.
+ЗАПРЕЩЕНО предлагать переход по ребру с исполнителем auto («Автоматически»,
+runner=auto) — его выполнит автозеркало при выполнении условия ребра (when
+указан в контексте задачи); такое предложение отклоняется и сжигает попытку.
 Комментарии: видны человеку в карточке задачи — пишите по делу, 1–3 предложения.
 КОММЕНТАРИИ ОБЯЗАТЕЛЬНЫ при любом исходе (success, failed, blocked): от первого
 лица — что сделано, что нашёл, где остановился. Следующая сессия начинает работу
@@ -164,6 +175,15 @@ high/critical не дают закрыть задачу; закрыл — status
 Связи (relations_updates) — для явных зависимостей между задачами: «blocked_by» —
 не брать в работу, пока указанная задача не закрыта; «do_after» — порядок без
 жёсткой блокировки. Указывай только реальные зависимости по постановке.
+Создание подзадач (tasks_create) — список задач, которые демон создаст из отчёта
+(например дети истории при декомпозиции). title обязателен и самодостаточен:
+человек должен понять работу по одному описанию. priority — из
+low/medium/high/critical; type_key — из типов проекта
+(common_task/qa_task/bug/analyse_task; без него демон возьмёт common_task).
+Идемпотентность обеспечивает демон — сверка по title внутри истории: повторный
+отчёт может повторять список без риска дублей. Связи DAG между новыми задачами
+ставь ПОСЛЕ их создания — существующим relations_updates по кодам, узнанным
+после создания (демон вернёт их в контексте следующего прогона).
 """
 
 
@@ -301,8 +321,10 @@ def _parse_report_lenient(text: str) -> RunReport | None:
         comments=comment_list[:5],
         raw=text[-4000:],
         dossier_path=_dossier(field("dossier_path")),
-        # битый JSON: утверждения с доказательствами и неизвестности теряем —
-        # непроверенные claims лучше выдуманных при мягком разборе
+        # битый JSON: утверждения с доказательствами, неизвестности и
+        # tasks_create НЕ извлекаем — тот же принцип, что для claims/unknowns:
+        # непроверенное лучше не терять, а выдуманное при регэксп-разборе
+        # опасно — частичный список подзадач демон создаст не тем, что просил агент
     )
 
 
@@ -358,6 +380,43 @@ def _claims_list(raw_claims) -> list[dict]:
     return out
 
 
+# лимит подзадач одного отчёта: декомпозиция истории — единицы-десятки карточек;
+# без лимита поток мусора раздувал бы применение отчёта демоном (AH-195)
+_TASKS_CREATE_LIMIT = 20
+_TITLE_LIMIT = 200
+_DESCRIPTION_LIMIT = 8000
+
+
+def _tasks_create(raw_items) -> list[dict]:
+    """tasks_create отчёта: валиден dict с непустым строковым title — остальное
+    мусор, фильтруется по образцу checklist-обновлений (_report_from).
+
+    description_md/priority/type_key необязательны; их значения валидирует
+    применяющая сторона (reports.py, AH-195) — здесь только форма и обрезка
+    строк, чтобы битый элемент не ронял разбор отчёта целиком."""
+    out: list[dict] = []
+    if not isinstance(raw_items, list):
+        return out
+    for item in raw_items:
+        if len(out) >= _TASKS_CREATE_LIMIT:
+            break
+        if not isinstance(item, dict):
+            continue
+        title = item.get("title")
+        if not isinstance(title, str) or not title.strip():
+            continue
+        entry: dict = {"title": title.strip()[:_TITLE_LIMIT]}
+        desc = item.get("description_md")
+        if isinstance(desc, str) and desc.strip():
+            entry["description_md"] = desc[:_DESCRIPTION_LIMIT]
+        for key in ("priority", "type_key"):
+            val = item.get(key)
+            if isinstance(val, str) and val.strip():
+                entry[key] = val.strip()
+        out.append(entry)
+    return out
+
+
 def _report_from(raw: dict, text: str) -> RunReport:
     """Builds RunReport from parsed dict with field type guards."""
     transition = raw.get("proposed_transition")
@@ -393,6 +452,7 @@ def _report_from(raw: dict, text: str) -> RunReport:
         claims=_claims_list(raw.get("claims")),
         unknowns=parse_unknowns(raw.get("unknowns")),
         dossier_path=_dossier(raw.get("dossier_path")),
+        tasks_create=_tasks_create(raw.get("tasks_create")),
     )
 
 

@@ -71,3 +71,74 @@ def test_report_kind_outside_registry_dropped():
     )
     kinds = [u["checklist_kind"] for u in report.checklist_updates]
     assert kinds == ["developer"]
+
+
+def test_parse_report_tasks_create_valid():
+    """tasks_create: валидные элементы сохраняются с полями
+    title/description_md/priority/type_key (AH-194, AC-T1-1)."""
+    raw = {
+        "status": "success",
+        "summary_md": "декомпозиция готова",
+        "tasks_create": [
+            {
+                "title": "Правка доски: сохранить порядок колонок",
+                "description_md": "## Что сделать\n- persist порядок в БД",
+                "priority": "high",
+                "type_key": "common_task",
+            },
+            # необязательные поля допустимо опускать
+            {"title": "Проанализировать инцидент AH-185", "priority": "medium", "type_key": "analyse_task"},
+        ],
+    }
+    report = parse_report(json.dumps(raw))
+    assert len(report.tasks_create) == 2
+    first, second = report.tasks_create
+    assert first["title"] == "Правка доски: сохранить порядок колонок"
+    assert first["description_md"] == "## Что сделать\n- persist порядок в БД"
+    assert first["priority"] == "high"
+    assert first["type_key"] == "common_task"
+    assert second["title"] == "Проанализировать инцидент AH-185"
+    assert "description_md" not in second
+    assert second["priority"] == "medium"
+    assert second["type_key"] == "analyse_task"
+
+
+def test_parse_report_tasks_create_filters_garbage():
+    """Мусор (строки, dict без title, пустой title) отфильтрован; лимит 20;
+    строки обрезаются (title 200, description_md 8000)."""
+    items: list = ["строка-мусор", 42, {"description_md": "нет title"}, {"title": ""}, {"title": "   "}]
+    items += [{"title": f"Задача {i}"} for i in range(20)]
+    items.append({"title": "за лимитом"})
+    report = parse_report(json.dumps({"status": "success", "summary_md": "ок", "tasks_create": items}))
+    assert len(report.tasks_create) == 20
+    assert all(i["title"].startswith("Задача") for i in report.tasks_create)
+
+    long = parse_report(
+        json.dumps(
+            {
+                "status": "success",
+                "summary_md": "ок",
+                "tasks_create": [{"title": "Т" * 300, "description_md": "Д" * 9000}],
+            }
+        )
+    )
+    assert long.tasks_create[0]["title"] == "Т" * 200
+    assert long.tasks_create[0]["description_md"] == "Д" * 8000
+
+    # tasks_create не список (агент написал строку) — пусто, разбор не роняем
+    broken = parse_report(
+        json.dumps({"status": "success", "summary_md": "ок", "tasks_create": "создам позже"})
+    )
+    assert broken.tasks_create == []
+
+
+def test_report_contract_forbids_auto_edge_proposals():
+    """Контракт описывает tasks_create и запрещает предлагать переход по ребру
+    с исполнителем auto — его выполняет автозеркало (AH-194, AC-T1-2)."""
+    from daemon.runner.agent_runner import REPORT_CONTRACT
+
+    assert "tasks_create" in REPORT_CONTRACT
+    assert "runner=auto" in REPORT_CONTRACT
+    assert "Автоматически" in REPORT_CONTRACT
+    assert "автозеркало" in REPORT_CONTRACT
+    assert "сжигает попытку" in REPORT_CONTRACT

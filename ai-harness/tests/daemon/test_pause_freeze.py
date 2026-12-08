@@ -102,10 +102,14 @@ async def test_pause_freezes_status_automata(_test_db):
     finally:
         await eng.dispose()
         # убить брошенные транзакции тестовой базы — иначе они держат
-        # блокировки на task и вешают TRUNCATE следующих тестов
+        # блокировки на task и вешают TRUNCATE следующих тестов.
+        # DSN выводится из TEST_DATABASE_URL (как в conftest): захардкоженный
+        # localhost ронял прогон из контейнера агента — postgres доступен
+        # только через host.docker.internal (08.12.2026)
         import asyncpg
 
-        aconn = await asyncpg.connect("postgresql://harness:harness@localhost:5433/ai_harness")
+        admin_url = _url().replace("+asyncpg", "").rsplit("/", 1)[0] + "/ai_harness"
+        aconn = await asyncpg.connect(admin_url)
         try:
             await aconn.execute(
                 "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
