@@ -9,20 +9,48 @@ from __future__ import annotations
 from pathlib import Path
 
 import sqlalchemy as sa
-from repository.models import Task
+from repository.models import FlowStatus, Project, Task
 
 from daemon.runner.reservation import release_reservation
 from daemon.scheduler.helpers import _chronicle, blocked_reason_from_summary, log
+
+
+def _norm_title(title: str) -> str:
+    """Нормализация title для идемпотентности tasks_create: strip + схлопывание
+    пробелов («Подзадача  А» и « Подзадача А » — одна задача, AH-195)."""
+    return " ".join((title or "").split())
 
 
 class ReportMixin:
     async def _apply_report(
         self, session, task, agent, report, cfg, run_id: str | None = None
     ) -> None:
+        """Применение отчёта: одна транзакция (_apply_report_txn), затем блок
+        tasks_create — дети истории создаются ОТДЕЛЬНОЙ транзакцией ПОСЛЕ
+        успешного коммита отчёта: доменный create_task коммитит сам
+        (create_task.py:175), звать его внутри единой транзакции отчёта нельзя.
+        Порядок «сначала дети, потом связи по их кодам» соблюдается между
+        прогонами: коды детей агент узнаёт только в контексте следующего
+        прогона (контракт agent_runner REPORT_CONTRACT) — к тому моменту дети
+        уже созданы. Сбой создания не теряется: повторный прогон досоздаёт по
+        идемпотентности title (AH-195)."""
+        applied = await self._apply_report_txn(session, task, agent, report, cfg, run_id)
+        if applied and report.tasks_create:
+            try:
+                await self._apply_tasks_create(task, agent, report)
+            except Exception:  # noqa: BLE001 — отчёт уже закоммичен: сбой создания
+                # детей не отменяет переход (повторный прогон досоздаст)
+                log.exception("tasks_create apply failed: %s", task.code)
+
+    async def _apply_report_txn(
+        self, session, task, agent, report, cfg, run_id: str | None = None
+    ) -> bool:
         """Отчёт агента применяется ОДНОЙ транзакцией (0021): хроника, артефакт,
         связи, чеклист, переход/блокировка и освобождение резерва либо commitятся
         вместе, либо не применяются вовсе. Раньше каждый кусок коммитился сам —
-        сбой посередине оставлял «чеклист закрыт, переход не сделан»."""
+        сбой посередине оставлял «чеклист закрыт, переход не сделан».
+        Возвращает True, если отчёт закоммичен (блок tasks_create применяется
+        только тогда); False — задача ушла со статусу прогона, отчёт чужой."""
         from repository.models import Chronicle, Task
         from usecase.task.transition import TransitionDenied, apply_transition
 
@@ -45,7 +73,7 @@ class ReportMixin:
                 commit=False,
             )
             await session.commit()
-            return
+            return False
 
         if report.dossier_path and not task.dossier_path:
             # каталог документов этапа сообщает первый агент; следующие этапы
@@ -110,7 +138,7 @@ class ReportMixin:
             await self._finish_staying(
                 session, task, cfg, run_id, "interrupted", report.summary_md[:200], "soft_turns"
             )
-            return
+            return True
 
         if report.status == "success" and not report.proposed_transition:
             # агент не предложил переход — задача остаётся на статусе; повтор
@@ -121,7 +149,7 @@ class ReportMixin:
                 )
             )
             await self._finish_staying(session, task, cfg, run_id, "success", None, None)
-            return
+            return True
         if report.status == "success" and report.proposed_transition:
             to = report.proposed_transition.get("to")
             try:
@@ -160,7 +188,7 @@ class ReportMixin:
                     denied.reason,
                     denied.code or "denied_gate",
                 )
-                return
+                return True
         elif report.status == "blocked":
             from usecase.task.transition import apply_blocked
 
@@ -175,7 +203,7 @@ class ReportMixin:
             )
             await release_reservation(session, task.id, run_id, "blocked", commit=False)
             await session.commit()
-            return
+            return True
         else:
             if report.outcome_code == "provider_unreachable":
                 # провайдер недоступен — вина среды, попытку не сжигаем
@@ -193,7 +221,7 @@ class ReportMixin:
                     commit=False,
                 )
                 await session.commit()
-                return
+                return True
             task.retry_count += 1
             # run_id обязателен: легаси-вызов без него закрывает ВСЕ активные
             # прогоны задачи — в параллельной матрице гасил строку живого соседа
@@ -202,11 +230,12 @@ class ReportMixin:
             await self._finish_staying(
                 session, task, cfg, run_id, "failed", report.summary_md[:500], "no_transition"
             )
-            return
+            return True
 
         # строка достижима только после УСПЕШНО применённого перехода
         await release_reservation(session, task.id, run_id, "success", commit=False)
         await session.commit()
+        return True
 
     async def _finish_staying(
         self,
@@ -357,6 +386,121 @@ class ReportMixin:
         if applied:
             session.add(_chronicle(task.id, "agent", f"Связи обновлены агентом ({applied} шт.)"))
         return applied
+
+    async def _apply_tasks_create(self, task, agent, report) -> None:
+        """Блок tasks_create отчёта (AH-195): дети истории создаются доменным
+        create_task от агента прогона — агент + история минуют модерацию и
+        стартуют сразу todo (create_task.py skip_moderation), коды — очередные
+        номера проекта (project.next_number), ref_version истории растёт на
+        каждого ребёнка (bump_reference). Зовётся отдельной транзакцией ПОСЛЕ
+        коммита отчёта: create_task коммитит сам.
+
+        Охраны: задача прогона не история — блок игнорируется с записью в
+        хронику (защита от сирот без story_id). Идемпотентность — сверка
+        нормализованного title с действующими (не терминальными) детьми
+        истории: совпадение — пропуск. Отказ одного элемента (DomainError:
+        title 65–200 против лимита валидации ≤64, неизвестный type_key) не
+        роняет остальные — неудачные попадают в хронику с причиной; битый
+        priority заменяется приоритетом истории, отсутствующий type_key —
+        common_task."""
+        from domain.model.validators import DomainError
+        from usecase.story.reference import is_story
+        from usecase.task.create_task import CreateTaskInput, create_task
+
+        async with self._maker() as s:
+            story = (
+                await s.execute(sa.select(Task).where(Task.id == task.id))
+            ).scalar_one_or_none()
+            if story is None:
+                return
+            if not await is_story(s, story):
+                s.add(
+                    _chronicle(
+                        story.id,
+                        "agent",
+                        "Блок tasks_create проигнорирован: задача прогона не история — "
+                        "подзадачи создаются только у истории",
+                    )
+                )
+                await s.commit()
+                return
+            project = await s.get(Project, story.project_id)
+            if project is None:
+                return
+            # простые значения до цикла: create_task коммитит сессию, ORM-объекты
+            # после коммита не читаем
+            story_id, story_code, story_priority = story.id, story.code, story.priority
+            mnemonic = project.mnemonic
+            # действующие дети: дети истории, чей статус не терминальный
+            # (по их собственному flow_version_id); IS NOT TRUE честно считает
+            # активным ребёнка без строки статуса — молчаливый дубль хуже
+            active_titles = {
+                _norm_title(t)
+                for t in (
+                    await s.execute(
+                        sa.select(Task.title)
+                        .join(
+                            FlowStatus,
+                            sa.and_(
+                                FlowStatus.flow_version_id == Task.flow_version_id,
+                                FlowStatus.status_key == Task.status_key,
+                            ),
+                            isouter=True,
+                        )
+                        .where(
+                            Task.story_id == story_id,
+                            FlowStatus.is_terminal.is_not(True),
+                        )
+                    )
+                ).scalars()
+            }
+            created: list[str] = []
+            skipped = 0
+            failed: list[str] = []
+            for item in report.tasks_create:
+                title = _norm_title(str(item.get("title") or ""))
+                if not title:
+                    continue  # парсер фильтрует пустые — защита от ручной сборки отчёта
+                if title in active_titles:
+                    skipped += 1
+                    continue
+                priority = item.get("priority")
+                if priority not in ("low", "medium", "high", "critical"):
+                    priority = story_priority  # нет/битый — дефолт: приоритет истории
+                try:
+                    child = await create_task(
+                        s,
+                        agent,
+                        CreateTaskInput(
+                            project_mnemonic=mnemonic,
+                            type_key=item.get("type_key") or "common_task",
+                            title=title,
+                            priority=priority,
+                            author_tag="by_ai",
+                            description_md=item.get("description_md") or "",
+                            story_code=story_code,
+                        ),
+                    )
+                except DomainError as err:  # noqa: PERF203 — один элемент не роняет остальные
+                    failed.append(f"«{title[:80]}» — {err.message}")
+                    continue
+                created.append(child.code)
+                active_titles.add(title)  # повтор title внутри одного отчёта — тоже дубль
+            s.add(
+                _chronicle(
+                    story_id,
+                    "agent",
+                    f"Задачи декомпозиции созданы агентом "
+                    f"({len(created)} шт., пропущено дублей {skipped})",
+                )
+            )
+            if failed:
+                s.add(
+                    _chronicle(
+                        story_id, "agent", "Не созданы подзадачи: " + "; ".join(failed)[:600]
+                    )
+                )
+            await s.commit()
 
     async def _merge_before_done(self, session, task) -> None:
         """Слияние перед done (ФТ-ah-37); конфликт -> TransitionDenied (далее ретрай-лестница)."""
