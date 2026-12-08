@@ -13,7 +13,7 @@ import { DndContext, PointerSensor, pointerWithin, useSensor, useSensors,
   useDraggable, useDroppable,
   type DragEndEvent, type DragStartEvent } from '@dnd-kit/core'
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
-import type { MouseEvent as ReactMouseEvent } from 'react'
+import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react'
 import { api, type TaskCard } from '../../api/client'
 import { currentLive, subscribeLive } from '../../shared/live'
 import type { LiveTask } from '../../shared/live'
@@ -28,7 +28,7 @@ import { STATUS_COLORS } from './dndColors'
 import {
   FALLBACK_COLOR, type Column, type StatusGroup,
   columnOfStatus, columnsForTypes, groupByStatus, isClosed, isTerminal,
-  sortedColumns, typeOrderOf,
+  reorderColumns, sortedColumns, typeOrderOf,
 } from './boardModel'
 
 // Фолбэк на дефолтные метки — только пока реестр /all-statuses не догрузился.
@@ -126,6 +126,73 @@ function Cell({ laneId, column, allowed, dragging, groups, showChip, lookOf }: {
           ))}
         </div>
       ) : null)}
+    </div>
+  )
+}
+
+// Палитра цвета колонки — DOM-поповер рядом с кнопкой. Вынесено из onClick
+// заголовка: кнопка теперь внутри draggable-контейнера EditColHead (AH-189).
+// NB: PATCH {color} без label отклоняется схемой AliasColumnIn (label обязателен,
+// flow.py) — смены цвета на стенде нет и до AH-189, это вне границ T3.
+function openColorPalette(btn: HTMLButtonElement, col: Column, reloadColumns: () => void): void {
+  const pop = document.createElement('div')
+  pop.className = 'palette-pop'
+  ;['#c07d1e', '#8792a3', '#1f8fb5', '#3d63d2', '#7d4fd1', '#c2601a', '#25935b', '#cf4436', '#5a6472'].forEach((c) => {
+    const b = document.createElement('button')
+    b.style.background = c
+    b.onclick = () => {
+      void api.updateColumn(col.id, { color: c }).then(reloadColumns)
+      pop.remove()
+    }
+    pop.appendChild(b)
+  })
+  document.body.appendChild(pop)
+  const r = btn.getBoundingClientRect()
+  pop.style.left = `${r.left}px`
+  pop.style.top = `${r.bottom + 6}px`
+  const close = (ev: MouseEvent) => {
+    if (!pop.contains(ev.target as Node)) { pop.remove(); document.removeEventListener('mousedown', close) }
+  }
+  setTimeout(() => document.addEventListener('mousedown', close))
+}
+
+// Заголовок колонки в «Правке доски» — он же handle перетаскивания (AH-189).
+// id draggable/droppable = `col:<columnId>` с префиксом: не смешивается с DnD
+// карточек (id = task.code). Слушатели pointerdown — на контейнере; на кнопках
+// цвета/«статусы»/«✕» и инпуте имени pointerdown не доходит до контейнера
+// (stopPropagation) — клик по ним drag не начинает. transform от dnd-kit не
+// применяется: перестановку показывает сам список + подсветки .dragging/.over.
+function EditColHead({ col, mapped, onColor, onRename, onMap, onDelete }: {
+  col: Column
+  mapped: boolean
+  onColor: (btn: HTMLButtonElement) => void
+  onRename: (label: string) => void
+  onMap: () => void
+  onDelete: () => void
+}) {
+  const { attributes, listeners, setNodeRef, isDragging } = useDraggable({
+    id: `col:${col.id}`, data: { colId: col.id },
+  })
+  const { setNodeRef: setDropRef, isOver } = useDroppable({
+    id: `col:${col.id}`, data: { colId: col.id },
+  })
+  const noDrag = (e: ReactPointerEvent) => e.stopPropagation()
+  return (
+    <div ref={(el) => { setNodeRef(el); setDropRef(el) }}
+      {...listeners} {...attributes}
+      className={`col-head edit ${isDragging ? 'dragging' : ''} ${isOver ? 'over' : ''}`}
+      style={{ ['--st' as string]: col.color }} data-col={col.id}
+      title={mapped ? undefined : 'К колонке не привязан ни один статус — на доске она не показывается'}>
+      <button className="cdot clickable" title="Цвет колонки" onPointerDown={noDrag}
+        onClick={(e) => onColor(e.currentTarget)}>
+        <span style={{ background: col.color, width: 8, height: 8, borderRadius: 3, display: 'block' }} />
+      </button>
+      <input className="colh-name" defaultValue={col.label} onPointerDown={noDrag}
+        onBlur={(e) => onRename(e.target.value)} />
+      <span className="colh-key">{col.position}</span>
+      <button className="colh-map" title="Assign statuses" onPointerDown={noDrag}
+        onClick={onMap}>статусы</button>
+      <button className="colh-x" title="Удалить колонку" onPointerDown={noDrag} onClick={onDelete}>✕</button>
     </div>
   )
 }
@@ -233,6 +300,30 @@ export function Board({ tasks, reload, boardEdit, typeFilters = [] }: {
     void applyDrop(code, d.colId, d.label ?? '', colIdOfStatus, reload)
   }
 
+  // сброс заголовка колонки (AH-189): перестановка в shown, каждой
+  // сместившейся видимой колонке — PATCH {label, position}. Скрытые фильтром
+  // колонки не трогаем: после снятия фильтра порядок детерминирован
+  // tie-break sortedColumns (AH-187). Оптимистично: локально сразу; при
+  // ошибке — перечитать сервер и человекочитаемый тост (образец :297).
+  const onColDragEnd = (e: DragEndEvent) => {
+    const from = String(e.active.id).slice('col:'.length)
+    const to = e.over ? String(e.over.id).slice('col:'.length) : ''
+    const result = to ? reorderColumns(shown, from, to) : null
+    if (!result) return
+    const nextPos = new Map(result.columns.map((c) => [c.id, c.position]))
+    setColumns((cols) => cols.map((c) => {
+      const p = nextPos.get(c.id)
+      return p != null && p !== c.position ? { ...c, position: p } : c
+    }))
+    void Promise.all(result.moved.map((m) =>
+      api.updateColumn(m.id, { label: m.label, position: m.position })))
+      .then(reloadColumns)
+      .catch((err: Error) => {
+        reloadColumns()
+        toast(err.message, 'bad')
+      })
+  }
+
   const typeOrder = typeOrderOf(types)
   const cardLook = (t: TaskCard): CardLook => ({
     statusLabel: idx[statusId(t.type, t.statusKey)]?.label,
@@ -257,46 +348,17 @@ export function Board({ tasks, reload, boardEdit, typeFilters = [] }: {
     const count = counts[col.id] ?? 0
     if (editMode) {
       return (
-        <div key={col.id} className="col-head edit" style={{ ['--st' as string]: col.color }}
-          title={mapped.has(col.id) ? undefined : 'К колонке не привязан ни один статус — на доске она не показывается'}>
-          <button className="cdot clickable" title="Цвет колонки"
-            onClick={(e) => {
-              const btn = e.currentTarget
-              const pop = document.createElement('div')
-              pop.className = 'palette-pop'
-              ;['#c07d1e', '#8792a3', '#1f8fb5', '#3d63d2', '#7d4fd1', '#c2601a', '#25935b', '#cf4436', '#5a6472'].forEach((c) => {
-                const b = document.createElement('button')
-                b.style.background = c
-                b.onclick = () => {
-                  void api.updateColumn(col.id, { color: c }).then(reloadColumns)
-                  pop.remove()
-                }
-                pop.appendChild(b)
-              })
-              document.body.appendChild(pop)
-              const r = btn.getBoundingClientRect()
-              pop.style.left = `${r.left}px`
-              pop.style.top = `${r.bottom + 6}px`
-              const close = (ev: MouseEvent) => {
-                if (!pop.contains(ev.target as Node)) { pop.remove(); document.removeEventListener('mousedown', close) }
-              }
-              setTimeout(() => document.addEventListener('mousedown', close))
-            }}>
-            <span style={{ background: col.color, width: 8, height: 8, borderRadius: 3, display: 'block' }} />
-          </button>
-          <input className="colh-name" defaultValue={col.label}
-            onBlur={(e) => e.target.value !== col.label &&
-              void api.updateColumn(col.id, { label: e.target.value }).then(reloadColumns)} />
-          <span className="colh-key">{col.position}</span>
-          <button className="colh-map" title="Assign statuses"
-            onClick={() => setColMapFor(col.label)}>статусы</button>
-          <button className="colh-x" title="Удалить колонку" onClick={() => {
+        <EditColHead key={col.id} col={col} mapped={mapped.has(col.id)}
+          onColor={(btn) => openColorPalette(btn, col, reloadColumns)}
+          onRename={(label) => label !== col.label &&
+            void api.updateColumn(col.id, { label }).then(reloadColumns)}
+          onMap={() => setColMapFor(col.label)}
+          onDelete={() => {
             if (!window.confirm(`Удалить колонку «${col.label}»? Назначения статусов снимутся.`)) return
             void api.deleteColumn(col.id)
               .then(() => { reloadColumns(); reload() })
               .catch((err: Error) => toast(err.message, 'bad'))
-          }}>✕</button>
-        </div>
+          }} />
       )
     }
     return (
@@ -369,7 +431,18 @@ export function Board({ tasks, reload, boardEdit, typeFilters = [] }: {
           onDragStart={onDragStart} onDragEnd={onDragEnd} onDragCancel={endDrag}>
           <div className={`board-grid ${editMode ? 'editing' : ''}`}
             style={{ gridTemplateColumns: `repeat(${shown.length}, 276px)` }}>
-            {colHeads}
+            {editMode ? (
+              // отдельный DndContext колонок (AH-189): draggable внутри читает
+              // ближайший InternalContext, поэтому жесты заголовков уходят сюда,
+              // а не в контекст карточек; id `col:<columnId>` с префиксом —
+              // с id карточек (task.code) не пересекаются. DndContext DOM не
+              // рисует (только скрытые live-region) — сетка и порядок детей
+              // доски не ломаются; в режиме просмотра контекста нет вообще.
+              <DndContext sensors={sensors} collisionDetection={pointerWithin}
+                onDragEnd={onColDragEnd}>
+                {colHeads}
+              </DndContext>
+            ) : colHeads}
             {addColumnGhost}
             {stories.map(storyLane)}
             {loose.length > 0 && (

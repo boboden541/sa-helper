@@ -937,8 +937,14 @@ summary.icon-btn::-webkit-details-marker{display:none}
 .proj-arch{opacity:.62}
 
 /* ============ Режим правки доски ============ */
-.col-head.edit{cursor:grab; position:relative; isolation:isolate}
+/* touch-action:none — иначе тач-жест перетаскивания перехватывает скролл
+   (pointercancel), и PointerSensor не активируется (AH-189) */
+.col-head.edit{cursor:grab; position:relative; isolation:isolate; touch-action:none}
 .col-head.edit:active{cursor:grabbing}
+/* перетаскивание заголовков колонок (AH-189): тянущийся — приглушён,
+   цель сброса — граница в акцентном цвете (как .col-head.mapopen) */
+.col-head.edit.dragging{opacity:.5}
+.col-head.edit.over{outline:2px solid var(--accent); outline-offset:2px}
 .colh-name{
   flex:1; min-width:0; border:1px dashed transparent; border-radius:6px; background:transparent;
   font:inherit; font-weight:700; color:inherit; padding:1px 6px; outline:none;

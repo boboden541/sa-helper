@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest'
 import { buildStatusIndex, type StatusMeta, type TypeStatuses } from '../shared/statusRegistry'
 import {
   canceledColumnOf, columnOfStatus, columnsForEdit, columnsForTypes, groupByStatus,
-  isCanceled, isClosed, isTerminal, selectedTypes, sortedColumns,
+  isCanceled, isClosed, isTerminal, reorderColumns, selectedTypes, sortedColumns,
 } from '../features/board/boardModel'
 import type { Column } from '../features/board/boardModel'
 
@@ -195,5 +195,71 @@ describe('grouping inside a column', () => {
     expect(groups.map((g) => g.label)).toEqual(['На рассмотрении', 'Ревью спецификации'])
     expect(groups[0].cards.map((c) => c.code)).toEqual(['A-1', 'A-3'])
     expect(cards.map((c) => c.code)).toEqual(['A-2', 'A-3', 'A-1'])
+  })
+})
+
+// AH-189 (T3 истории AH-185): перестановка колонок перетаскиванием заголовков
+// в «Правке доски». Чистая функция получает только видимый список shown —
+// колонки, скрытые фильтром, в перестановку не входят (иначе бы «прыгали»).
+describe('reorderColumns: DnD of column headers in board edit mode', () => {
+  const cols = (ids: string[]): Column[] =>
+    ids.map((id, i) => ({ id, label: id, color: '#000000', position: i + 1 }))
+
+  it('test_ac_t3_1_move_first_to_third: first head drops onto the third — visible get 1..N', () => {
+    const shown = cols(['a', 'b', 'c', 'd'])
+    const res = reorderColumns(shown, 'a', 'c')
+    expect(res?.columns.map((c) => c.id)).toEqual(['b', 'c', 'a', 'd'])
+    expect(res?.columns.map((c) => c.position)).toEqual([1, 2, 3, 4])
+    // PATCH уходят каждой видимой колонке с изменившейся позицией (1-based);
+    // label обязателен в теле PATCH (схема AliasColumnIn: label: str);
+    // порядок moved — по новой доске
+    expect(res?.moved).toEqual([
+      { id: 'b', label: 'b', position: 1 },
+      { id: 'c', label: 'c', position: 2 },
+      { id: 'a', label: 'a', position: 3 },
+    ])
+  })
+
+  it('moving backwards: third head drops onto the first place', () => {
+    const shown = cols(['a', 'b', 'c', 'd'])
+    const res = reorderColumns(shown, 'c', 'a')
+    expect(res?.columns.map((c) => c.id)).toEqual(['c', 'a', 'b', 'd'])
+    expect(res?.moved).toEqual([
+      { id: 'c', label: 'c', position: 1 },
+      { id: 'a', label: 'a', position: 2 },
+      { id: 'b', label: 'b', position: 3 },
+    ])
+    // d не сместилась — PATCH ей не нужен
+  })
+
+  it('filter subset: positions are renumbered 1..N by the new index (hidden stay untouched)', () => {
+    // показаны 3 из 5: x=3, y=7, z=9 — перенумерация по индексу shown, а «y»
+    // получает PATCH хотя её индекс не сменился (7 → 3): иначе после снятия
+    // фильтра порядок видимых не соответствует доске
+    const shown: Column[] = [
+      { id: 'x', label: 'x', color: '#000000', position: 3 },
+      { id: 'y', label: 'y', color: '#000000', position: 7 },
+      { id: 'z', label: 'z', color: '#000000', position: 9 },
+    ]
+    const res = reorderColumns(shown, 'z', 'x')
+    expect(res?.columns.map((c) => [c.id, c.position])).toEqual([['z', 1], ['x', 2], ['y', 3]])
+    expect(res?.moved).toEqual([
+      { id: 'z', label: 'z', position: 1 },
+      { id: 'x', label: 'x', position: 2 },
+      { id: 'y', label: 'y', position: 3 },
+    ])
+  })
+
+  it('no drop target / same id / unknown id — nothing to reorder (null)', () => {
+    const shown = cols(['a', 'b'])
+    expect(reorderColumns(shown, 'a', 'a')).toBeNull()
+    expect(reorderColumns(shown, 'a', 'zzz')).toBeNull()
+    expect(reorderColumns(shown, 'zzz', 'a')).toBeNull()
+  })
+
+  it('keeps the input intact (no mutation of shown)', () => {
+    const shown = cols(['a', 'b', 'c'])
+    reorderColumns(shown, 'a', 'c')
+    expect(shown.map((c) => [c.id, c.position])).toEqual([['a', 1], ['b', 2], ['c', 3]])
   })
 })

@@ -68,6 +68,34 @@ export function columnsForEdit(
   return sortedColumns(columns).filter((c) => used.has(c.id))
 }
 
+// Перестановка колонок перетаскиванием заголовков в «Правке доски» (AH-189):
+// from встаёт на место to, видимые колонки перенумеровываются 1..N по новому
+// индексу. На вход — только видимый список shown (какой состав показывать,
+// решают columnsForTypes/columnsForEdit): колонки, скрытые фильтром, не
+// входят в перестановку и патчатся только их PATCH-и. moved — тела PATCH
+// {label, position}: label обязателен в схеме AliasColumnIn (flow.py).
+// null — переставлять нечего (drop мимо, тот же id, нет одного из id).
+export function reorderColumns(
+  shown: Column[], fromId: string, toId: string,
+): { columns: Column[]; moved: { id: string; label: string; position: number }[] } | null {
+  const order = shown.map((c) => c.id)
+  const fromIdx = order.indexOf(fromId)
+  const toIdx = order.indexOf(toId)
+  if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return null
+  order.splice(toIdx, 0, ...order.splice(fromIdx, 1))
+  const positionOf = new Map(order.map((id, i) => [id, i + 1]))
+  const byId = new Map(shown.map((c) => [c.id, c]))
+  const columns = order.map((id) => {
+    const c = byId.get(id)!
+    const p = positionOf.get(id)!
+    return p === c.position ? c : { ...c, position: p }
+  })
+  const moved = columns
+    .filter((c) => c.position !== byId.get(c.id)!.position)
+    .map((c) => ({ id: c.id, label: c.label, position: c.position }))
+  return { columns, moved }
+}
+
 // колонка, в которой лежит задача; '' — статус не привязан (задача не видна)
 export function columnOfStatus(idx: StatusIndex, type: string, statusKey: string): string {
   return idx[statusId(type, statusKey)]?.aliasColumnId ?? ''
