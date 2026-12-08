@@ -15,6 +15,8 @@ import { Login } from './Login'
 import { useApp } from './store'
 import { currentToasts, subscribeToasts, toast } from '../shared/toast'
 import { installUndoHotkey, lastUndoLabel, subscribeUndo, undoLast } from '../shared/undo'
+import { approvalsMuted, refreshApprovals, subscribeApprovals, toggleApprovalsMute } from '../shared/approvals'
+import { canceledOnly } from '../features/board/canceledFeed'
 
 const TYPE_FILTERS = [
   ['', 'Все'], ['story', 'Истории'], ['common_task', 'Задачи'],
@@ -98,7 +100,24 @@ export function App() {
   // включён по умолчанию, в списке — нет; в будущем фильтров будет больше
   const [hideTerminal, setHideTerminal] = useState(view === 'board')
   useEffect(() => { setHideTerminal(view === 'board') }, [view])
+  const [canceled, setCanceled] = useState<TaskCard[]>([])
   const reloadSeq = useRef(0)
+  const canceledSeq = useRef(0)
+  // Свёрнутая колонка «Отменено» + side-page отменённых (AH-191): отдельный
+  // источник — не зависит от q/typeFilters/hideTerminal (счётчик при любом
+  // фильтре типов), обновляется при смене проекта и вместе с reload (перевод
+  // задачи в «Отменено» через доску двигает счётчик сразу). seq — как в reload:
+  // устаревший ответ не перезаписывает свежий. Параметр status приносит T4
+  // (AH-190); пока его нет, FastAPI молча игнорирует его — canceledOnly
+  // замечает это по содержимому ответа и фильтрует на клиенте.
+  const reloadCanceled = () => {
+    const seq = ++canceledSeq.current
+    void api.tasks({
+      project: project ?? undefined,
+      status: 'canceled',
+      limit: '200',
+    }).then((r) => { if (canceledSeq.current === seq) setCanceled(canceledOnly(r.items)) }).catch(on401)
+  }
   const reload = () => {
     // лимит 200: доска/список не должны терять открытые задачи из-за
     // усечения выборки очередью (приоритет → баги → старые выше).
@@ -111,9 +130,17 @@ export function App() {
       limit: '200',
       excludeTerminal: hideTerminal ? 'true' : undefined,
     }).then((r) => { if (reloadSeq.current === seq) setTasks(r.items) }).catch(on401)
-    void api.notifications().then((r) => setNotifications(r.items)).catch(on401)
+    reloadCanceled()
   }
+  // reloadCanceled вызывается внутри reload и читает project из свежего
+  // замыкания — эффект и так перезапускается при смене проекта (deps ниже),
+  // правило не видит сквозь двойную косвенность
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(reload, [query, typeFilters, view, project, hideTerminal])
+  // «Система ждёт человека» — живой источник: опрос на тиках live-слоя и
+  // раз в 10 с, при новых заявках — звук, уведомление браузера, заголовок
+  const [approvalsMute, setApprovalsMute] = useState(approvalsMuted)
+  useEffect(() => subscribeApprovals((items) => setNotifications(items)), [])
   useEffect(() => {
     try { localStorage.setItem(TYPES_KEY, JSON.stringify(typeFilters)) } catch { /* приватный режим */ }
   }, [typeFilters])
@@ -257,12 +284,22 @@ export function App() {
           <details className="pop">
             <summary className="icon-btn" aria-label="Уведомления">
               <svg width="16" height="16" viewBox="0 0 16 16"><path d="M8 2a4.2 4.2 0 014.2 4.2c0 3 .9 4.2 1.5 4.8H2.3c.6-.6 1.5-1.8 1.5-4.8A4.2 4.2 0 018 2zM6.5 13.2a1.6 1.6 0 003 0" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"/></svg>
-              {notifications.length > 0 && <span className="badge num">{notifications.length}</span>}
+              {notifications.length > 0 && <span className="badge num">{notifications.length > 99 ? '99+' : notifications.length}</span>}
             </summary>
-            <div className="pop-body">
-              <div className="ph">Система ждёт человека</div>
+            <div className="pop-body" style={{ maxHeight: 440, overflowY: 'auto' }}>
+              <div className="ph" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <span>Система ждёт человека</span>
+                <button className="btn small" style={{ padding: '2px 8px' }}
+                  title={approvalsMute ? 'Звук уведомлений выключен — включить' : 'Звук уведомлений включён — выключить'}
+                  aria-label="Звук уведомлений"
+                  onClick={() => setApprovalsMute(toggleApprovalsMute())}>{approvalsMute ? '🔇' : '🔊'}</button>
+              </div>
               {notifications.map((n) => (
-                <div key={n.id} className="notif" onClick={() => navigate(`#${n.code}`)}>
+                <div key={n.id} className="notif" onClick={() => {
+                  navigate(`#${n.code}`)
+                  // обработано человеком — снимаем из «Система ждёт человека», счётчик падает
+                  void api.notificationResolve(n.id).catch(() => {}).finally(() => refreshApprovals())
+                }}>
                   <div className="nb">
                     <div className="nt">{n.message}</div>
                     <div className="ns">клик — открыть задачу</div>
@@ -313,7 +350,7 @@ export function App() {
           </div>
         )}
         {(view === 'board' || (view === 'task' && !isTaskPage)) && (
-          <Board tasks={tasks} reload={reload} boardEdit={boardEdit} typeFilters={typeFilters} />
+          <Board tasks={tasks} reload={reload} boardEdit={boardEdit} typeFilters={typeFilters} canceled={canceled} />
         )}
         {view === 'list' && <ListView tasks={tasks} />}
         {view === 'task' && <TaskView />}

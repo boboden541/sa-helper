@@ -203,6 +203,30 @@ svg{display:block}
   font-size:11px; color:var(--text2); background:var(--surface3);
   border-radius:999px; padding:1px 7px;
 }
+/* Свёрнутая хвостовая колонка «Отменено» (AH-191): узкий трек 44px справа,
+   фон — цвет колонки (--st), вертикальная подпись, клик — side-page
+   отменённых. В «Правке доски» не рисуется — там «Отменено» обычная колонка */
+.col-collapsed{
+  position:sticky; top:0; z-index:5; background:var(--st);
+  border-radius:var(--r-m); cursor:pointer; color:#fff;
+  display:flex; flex-direction:column; align-items:center; gap:8px;
+  padding:10px 0 8px; min-height:36px;
+  text-shadow:0 1px 2px rgba(15,18,24,.35);
+  transition:filter 140ms ease;
+}
+.col-collapsed:hover{filter:brightness(1.08)}
+.col-collapsed:focus-visible{outline:2px solid var(--accent); outline-offset:2px}
+.col-collapsed .cc-label{
+  writing-mode:vertical-rl; font-size:12px; font-weight:650;
+  letter-spacing:.5px; white-space:nowrap;
+}
+.col-collapsed .n{
+  font-size:11px; color:var(--text2); background:var(--surface3);
+  border-radius:999px; padding:1px 7px; text-shadow:none;
+}
+/* список отменённых в side-page и его пустое состояние (AH-191) */
+.canceled-list{display:flex; flex-direction:column; gap:10px}
+.canceled-empty{padding:24px 0; color:var(--text3); font-size:13px}
 .lane{display:contents}
 .lane-band{
   grid-column:1 / -1;

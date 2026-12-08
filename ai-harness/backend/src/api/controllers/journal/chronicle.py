@@ -40,6 +40,23 @@ async def notifications_view(
     return {"items": await notif_uc.list_open(session)}
 
 
+@router.post("/notifications/{notification_id}/resolve")
+async def notification_resolve(
+    notification_id: str,
+    session: AsyncSession = Depends(get_session),
+    actor: User = Depends(get_actor),
+):
+    """Человек кликнул уведомление — снять из «Система ждёт человека» (ФТ-ah-45)."""
+    from api._params import uuid_or_400
+
+    nid = uuid_or_400(notification_id, "Уведомление")
+    resolved = await notif_uc.resolve_one(session, nid)
+    if not resolved:
+        raise ApiError(404, "Уведомление не найдено или уже снято")
+    await session.commit()
+    return {"ok": True}
+
+
 # ---------- Комментарии (ФТ-ah-11) ----------
 
 

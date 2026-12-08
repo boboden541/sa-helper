@@ -169,6 +169,8 @@ export const api = {
   notifications: () =>
     request<{ items: { id: string; code: string; eventKey: string; message: string; techDetail?: string }[] }>(
       '/api/v1/notifications'),
+  notificationResolve: (id: string) =>
+    request<{ ok: boolean }>(`/api/v1/notifications/${id}/resolve`, { method: 'POST' }),
   psi: (code: string) =>
     request<{ versions: { version: number }[]; items: { position: number; docNumber?: number | null; kind: string; text: string; expected?: string; actual?: string; status: string; bugTaskId?: string }[]; runs: { id: string; passed: number; failed: number; at: string }[] }>(
       `/api/v1/stories/${code}/psi`),

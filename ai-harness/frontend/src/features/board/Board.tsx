@@ -18,7 +18,7 @@ import { api, type TaskCard } from '../../api/client'
 import { currentLive, subscribeLive } from '../../shared/live'
 import type { LiveTask } from '../../shared/live'
 import { ALIAS_OF } from '../../shared/refs'
-import { PrioBadge, StChip } from '../../shared/chips'
+import { PrioBadge, StChip, XIcon } from '../../shared/chips'
 import { pushUndo } from '../../shared/undo'
 import { toast } from '../../shared/toast'
 import { reloadStatuses, statusId, useStatusIndex } from '../../shared/statusRegistry'
@@ -27,7 +27,7 @@ import { TaskCardView } from './TaskCard'
 import { STATUS_COLORS } from './dndColors'
 import {
   FALLBACK_COLOR, type Column, type StatusGroup,
-  columnOfStatus, columnsForTypes, groupByStatus, isClosed, isTerminal,
+  canceledColumnOf, columnOfStatus, columnsForTypes, groupByStatus, isClosed, isTerminal,
   reorderColumns, sortedColumns, typeOrderOf,
 } from './boardModel'
 
@@ -197,11 +197,12 @@ function EditColHead({ col, mapped, onColor, onRename, onMap, onDelete }: {
   )
 }
 
-export function Board({ tasks, reload, boardEdit, typeFilters = [] }: {
+export function Board({ tasks, reload, boardEdit, typeFilters = [], canceled = [] }: {
   tasks: TaskCard[]
   reload: () => void
   boardEdit: boolean
   typeFilters?: string[]
+  canceled?: TaskCard[]
 }) {
   const [columns, setColumns] = useState<Column[]>([])
   const { types, idx } = useStatusIndex()
@@ -211,6 +212,7 @@ export function Board({ tasks, reload, boardEdit, typeFilters = [] }: {
   const [allowedCols, setAllowedCols] = useState<Record<string, boolean> | null>(null)
   const [dragCode, setDragCode] = useState<string | null>(null)
   const [hint, setHint] = useState<string | null>(null)
+  const [canceledOpen, setCanceledOpen] = useState(false)
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 4 } }))
 
   useEffect(() => { void reloadStatuses(); reloadColumns() }, [])
@@ -227,6 +229,15 @@ export function Board({ tasks, reload, boardEdit, typeFilters = [] }: {
     () => new Set(Object.values(idx).map((m) => m.aliasColumnId).filter(Boolean)),
     [idx],
   )
+
+  // Свёрнутая хвостовая колонка «Отменено» (AH-191, T5): колонка canceled
+  // ищется по ВСЕМ типам — видна при любом фильтре типов (AC-T5-1). В
+  // просмотре columnsForTypes терминальные колонки не показывает, поэтому
+  // «Отменено» всегда рисуется свёрнутой; в «Правке доски» она обычная
+  // колонка (columnsForEdit) — свёрнутая там не рисуется (AC-T5-6).
+  const canceledId = canceledColumnOf(idx, types)
+  const showCollapsed = !editMode && canceledId !== '' && !shownIds.has(canceledId)
+  const canceledColor = columns.find((c) => c.id === canceledId)?.color ?? FALLBACK_COLOR
 
   // «тип|статус» → колонка; статус без колонки на доске не виден (§14).
   const colIdOfStatus = (type: string, statusKey: string): string => {
@@ -330,19 +341,25 @@ export function Board({ tasks, reload, boardEdit, typeFilters = [] }: {
     statusColor: colorOfStatus(t.type, t.statusKey),
   })
 
-  const cellsFor = (laneId: string, items: TaskCard[]) => shown.map((col) => {
-    const bucket = items.filter((t) => colIdOfStatus(t.type, t.statusKey) === col.id).sort(sortCards)
-    const multi = Boolean(multiStatus[col.id])
-    const groups: StatusGroup<TaskCard>[] = multi
-      ? groupByStatus(bucket, idx, typeOrder, (t) => colorOfStatus(t.type, t.statusKey))
-      : [{ id: col.id, label: col.label, color: col.color, cards: bucket }]
-    return (
-      <Cell key={`${laneId}|${col.id}`} laneId={laneId} column={col}
-        allowed={Boolean(allowedCols?.[col.id])}
-        dragging={Boolean(dragCode)} groups={groups} showChip={multi}
-        lookOf={cardLook} />
-    )
-  })
+  const cellsFor = (laneId: string, items: TaskCard[]) => (
+    <>
+      {shown.map((col) => {
+        const bucket = items.filter((t) => colIdOfStatus(t.type, t.statusKey) === col.id).sort(sortCards)
+        const multi = Boolean(multiStatus[col.id])
+        const groups: StatusGroup<TaskCard>[] = multi
+          ? groupByStatus(bucket, idx, typeOrder, (t) => colorOfStatus(t.type, t.statusKey))
+          : [{ id: col.id, label: col.label, color: col.color, cards: bucket }]
+        return (
+          <Cell key={`${laneId}|${col.id}`} laneId={laneId} column={col}
+            allowed={Boolean(allowedCols?.[col.id])}
+            dragging={Boolean(dragCode)} groups={groups} showChip={multi}
+            lookOf={cardLook} />
+        )
+      })}
+      {/* ячейка-заглушка под свёрнутой колонкой — строки сетки не съезжают */}
+      {showCollapsed && <div key={`${laneId}|canceled-stub`} className="cell" data-col={canceledId} />}
+    </>
+  )
 
   const colHeads = shown.map((col) => {
     const count = counts[col.id] ?? 0
@@ -374,6 +391,19 @@ export function Board({ tasks, reload, boardEdit, typeFilters = [] }: {
       const label = window.prompt('Название новой колонки')
       if (label?.trim()) void api.createColumn({ label: label.trim() }).then(reloadColumns)
     }}>＋ колонка</div>
+  ) : null
+
+  // Свёрнутая колонка «Отменено»: узкий трек справа, клик — side-page
+  // со списком всех отменённых проекта (AH-191)
+  const collapsedHead = showCollapsed ? (
+    <div className="col-collapsed" data-col={canceledId} role="button" tabIndex={0}
+      style={{ ['--st' as string]: canceledColor }}
+      title="Отменённые задачи — клик открывает список"
+      onClick={() => setCanceledOpen(true)}
+      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') setCanceledOpen(true) }}>
+      <span className="cc-label">Отменено</span>
+      <span className="n num">{canceled.length}</span>
+    </div>
   ) : null
 
   const storyBand = (story: TaskCard, closedKids: number, kidCount: number) => {
@@ -430,7 +460,7 @@ export function Board({ tasks, reload, boardEdit, typeFilters = [] }: {
         <DndContext sensors={sensors} collisionDetection={pointerWithin}
           onDragStart={onDragStart} onDragEnd={onDragEnd} onDragCancel={endDrag}>
           <div className={`board-grid ${editMode ? 'editing' : ''}`}
-            style={{ gridTemplateColumns: `repeat(${shown.length}, 276px)` }}>
+            style={{ gridTemplateColumns: `repeat(${shown.length}, 276px)${showCollapsed ? ' 44px' : ''}` }}>
             {editMode ? (
               // отдельный DndContext колонок (AH-189): draggable внутри читает
               // ближайший InternalContext, поэтому жесты заголовков уходят сюда,
@@ -442,7 +472,10 @@ export function Board({ tasks, reload, boardEdit, typeFilters = [] }: {
                 onDragEnd={onColDragEnd}>
                 {colHeads}
               </DndContext>
-            ) : colHeads}
+            ) : (
+              // свёрнутая «Отменено» — последний элемент строки заголовков (AH-191)
+              <>{colHeads}{collapsedHead}</>
+            )}
             {addColumnGhost}
             {stories.map(storyLane)}
             {loose.length > 0 && (
@@ -460,6 +493,37 @@ export function Board({ tasks, reload, boardEdit, typeFilters = [] }: {
           </div>
         </DndContext>
       </section>
+      {canceledOpen && (
+        <>
+          <div className="scrim show" onClick={() => setCanceledOpen(false)} />
+          {/* side-page отменённых — по образцу TaskDrawer (TaskView.tsx):
+              scrim.show + aside.drawer.show, crumb, кнопка закрытия */}
+          <aside className="drawer show" aria-label="Отменённые задачи">
+            <div className="drawer-head">
+              <span className="crumb">Проект · <b>Отменено</b> · {canceled.length} {plural(canceled.length)}</span>
+              <span className="sp" />
+              <button className="icon-btn" aria-label="Закрыть" onClick={() => setCanceledOpen(false)}>
+                <span><XIcon /></span>
+              </button>
+            </div>
+            <div className="drawer-body">
+              {canceled.length === 0 ? (
+                <div className="canceled-empty">Нет отменённых задач</div>
+              ) : (
+                <div className="canceled-list">
+                  {canceled.map((t) => (
+                    <TaskCardView key={t.code} task={t} merged={false}
+                      // код в списке side-page ведёт в карточку (hash #<code>):
+                      // side-page закрывается первым — двух drawer.show не бывает
+                      onOpen={() => { setCanceledOpen(false); openTask(t.code) }}
+                      onOpenPage={() => { setCanceledOpen(false); openTask(t.code) }} />
+                  ))}
+                </div>
+              )}
+            </div>
+          </aside>
+        </>
+      )}
       {colMapFor && (
         <ColmapPanel columnLabel={colMapFor} columns={columns}
           onClose={() => setColMapFor(null)}

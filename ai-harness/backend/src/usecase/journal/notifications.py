@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import uuid
+
 import sqlalchemy as sa
 from repository.models import Notification, Task
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -56,7 +58,12 @@ async def list_open(session: AsyncSession, limit: int = 100) -> list[dict]:
         (
             await session.execute(
                 sa.select(Notification)
-                .where(Notification.resolved_at.is_(None))
+                .where(
+                    Notification.resolved_at.is_(None),
+                    # «Задача закрыта» — FYI после финального перехода: резолвить
+                    # её нечему (переходов больше нет), в колоколе только шум
+                    Notification.event_key != "task_closed",
+                )
                 .order_by(Notification.created_at.desc())
                 .limit(limit)
             )
@@ -75,6 +82,16 @@ async def list_open(session: AsyncSession, limit: int = 100) -> list[dict]:
         }
         for n in rows
     ]
+
+
+async def resolve_one(session: AsyncSession, notification_id: uuid.UUID) -> bool:
+    """Человек обработал уведомление (клик в колоколе) — снимает вручную."""
+    result = await session.execute(
+        sa.update(Notification)
+        .where(Notification.id == notification_id, Notification.resolved_at.is_(None))
+        .values(resolved_at=sa.func.now())
+    )
+    return bool(result.rowcount)
 
 
 async def on_transition(session: AsyncSession, task: Task, to: str) -> None:
