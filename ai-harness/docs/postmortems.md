@@ -16,3 +16,5 @@
 | 06.11.2026 | psi.md v4 → ложное «копия не чиста» | `keep_paths` в `_tracked_status_clean` (+ quotepath=false с 11.11) |
 | 09.11.2026 | П.N расходился между файлом и API | единый хелпер `_doc_items`; с 11.11 — и дельта-брифинг контекста |
 | 10.11.2026 | «У задач пропало описание» (глобальная свёртка) | `Collapsible` — состояние ПО ЗАДАЧЕ (`task-ui:<код>`) |
+| 08.12.2026 | Чаты Eve стирались каждым деплоем backend: сессии Claude жили в `/root/.claude` контейнера — resume падал с «No conversation found» | маунт `./.harness/claude-config:/root/.claude` в compose (снапшот 6753a0f); сессии на хосте |
+| 08.12.2026 | Ручное пересоздание backend скриптом (не compose): healthcheck зелёный, API 502 — контейнер без сервисного алиаса `backend`, DNS-имя для nginx не существовало | правило у docker-сокета в compose: сервисы стека — только `docker compose up -d`, ручное пересоздание скриптами запрещено |

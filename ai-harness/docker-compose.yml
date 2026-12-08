@@ -57,7 +57,11 @@ services:
       # resume падал с «No conversation found» после каждого деплоя backend)
       - ./.harness/claude-config:/root/.claude
       # docker-сокет: Eve-агент управляет контейнерами (полный доступ,
-      # решение владельца 28.10.2026)
+      # решение владельца 28.10.2026). Сервисы САМОГО стека (postgres/
+      # backend/frontend/litellm/daemon) — только через docker compose
+      # (правка compose-файла → `up -d`); ручное пересоздание скриптами
+      # запрещено: даёт контейнер без сервисного алиаса — healthcheck
+      # зелёный, а nginx фронта ловит 502 (постмортем 08.12.2026)
       - /var/run/docker.sock:/var/run/docker.sock
     ports:
       # только localhost: API с анонимным dev-доступом не должен светиться в LAN
@@ -102,7 +106,9 @@ services:
       - ai_harness_bridge:/app/bridge-config
       # агенты сами управляют контейнерами стендов (решение владельца 31.10.2026;
       # глобальные правила — в методологиях демона/qa: проект задачи
-      # harness-<КОД>, reuse вместо дублей, чужие контейнеры не трогать)
+      # harness-<КОД>, reuse вместо дублей, чужие контейнеры не трогать;
+      # сервисы самого стека пересоздаются только через docker compose —
+      # не скриптами, постмортем 08.12.2026)
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-harness}:${POSTGRES_PASSWORD:-harness}@postgres:5432/${POSTGRES_DB:-ai_harness}
