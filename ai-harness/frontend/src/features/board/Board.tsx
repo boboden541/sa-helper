@@ -27,7 +27,7 @@ import { TaskCardView } from './TaskCard'
 import { STATUS_COLORS } from './dndColors'
 import {
   FALLBACK_COLOR, type Column, type StatusGroup,
-  canceledColumnOf, columnOfStatus, columnsForTypes, groupByStatus, isClosed, isTerminal,
+  canceledColumnOf, columnOfStatus, columnsForEdit, columnsForTypes, groupByStatus, isClosed, isTerminal,
   reorderColumns, sortedColumns, typeOrderOf,
 } from './boardModel'
 
@@ -218,9 +218,12 @@ export function Board({ tasks, reload, boardEdit, typeFilters = [], canceled = [
   useEffect(() => { void reloadStatuses(); reloadColumns() }, [])
 
   const haveRegistry = Object.keys(idx).length > 0
-  // колонки выбранных типов (в правке доски — все): пустые не сжимаются
+  // колонки выбранных типов: в просмотре — без терминальных, в «Правке доски» —
+  // колонки статусов выбранных типов (терминальные тоже: их двигать можно),
+  // колонки без привязок — только при «Все»; пустые не сжимаются
   const shown = useMemo<Column[]>(() => {
-    if (editMode || !haveRegistry) return sortedColumns(columns)
+    if (!haveRegistry) return sortedColumns(columns)
+    if (editMode) return columnsForEdit(columns, types, typeFilters)
     return columnsForTypes(columns, types, typeFilters)
   }, [editMode, haveRegistry, columns, types, typeFilters])
   const shownIds = useMemo(() => new Set(shown.map((c) => c.id)), [shown])
