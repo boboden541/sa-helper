@@ -52,6 +52,10 @@ services:
       # указывать любыми путями хоста (решение владельца 26.10.2026)
       - ${HOME}:/app/host-home
       - ./.harness:/app/host-harness
+      # сессии Claude (чат с Eve и агентов) живут на хосте: пересоздание
+      # контейнера больше не стирает активные диалоги (фикс 08.12.2026 —
+      # resume падал с «No conversation found» после каждого деплоя backend)
+      - ./.harness/claude-config:/root/.claude
       # docker-сокет: Eve-агент управляет контейнерами (полный доступ,
       # решение владельца 28.10.2026)
       - /var/run/docker.sock:/var/run/docker.sock
