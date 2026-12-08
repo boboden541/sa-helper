@@ -34,6 +34,12 @@ def harness_tools_note(req: RunRequest) -> str:
             "тесты, линт) теми же командами, что запустит демон. Вызови ПЕРЕД отчётом; "
             "непройденные проверки блокируют переход — исправь и повтори."
         )
+    if req.create_tasks is not None:
+        lines.append(
+            "- mcp__harness__create_tasks — создать подзадачи истории по ходу работы "
+            "(список {title, description_md, priority, type_key}); демон вернёт коды — "
+            "используй их для relations_updates."
+        )
     if not lines:
         return ""
     return "# Инструменты конвейера (вызывай, не полагайся на текст)\n" + "\n".join(lines)
@@ -85,11 +91,52 @@ def self_check_impl(req: RunRequest):
     return harness_check
 
 
+def create_tasks_impl(req: RunRequest):
+    """Инструмент create_tasks (AH-196): дети истории создаются ПО ХОДУ РАБОТЫ —
+    колбэк демона зовёт доменный create_task от агента прогона (та же логика, что
+    у блока tasks_create отчёта, AH-195). Ответ несёт коды детей — агент сразу
+    использует их в relations_updates. Ошибка колбэка (задача прогона не история,
+    проект не найден) — текстом агенту, не падение прогона."""
+
+    async def create_tasks(args, ctx=None):
+        tasks = (args or {}).get("tasks")
+        if not isinstance(tasks, list) or not tasks:
+            return {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "tasks обязателен: непустой список "
+                        "{title, description_md, priority, type_key}",
+                    }
+                ]
+            }
+        try:
+            result = await req.create_tasks(tasks)
+        except Exception as err:  # noqa: BLE001 — отказ инструмента текстом, не сбой прогона
+            return {
+                "content": [{"type": "text", "text": f"create_tasks не выполнен: {str(err)[:300]}"}]
+            }
+        failed_n = len(result.get("failed") or [])
+        await req.emit(
+            "create_tasks",
+            text=(
+                f"создано {len(result.get('created') or [])}, "
+                f"пропущено дублей {len(result.get('skipped') or [])}"
+                + (f", не создано {failed_n}" if failed_n else "")
+            ),
+            data=result,
+        )
+        return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
+
+    return create_tasks
+
+
 def harness_server(sdk, req: RunRequest):
     """In-process MCP-сервер «harness»; None — SDK без поддержки или без инструментов."""
     tool = getattr(sdk, "tool", None)
     create = getattr(sdk, "create_sdk_mcp_server", None)
-    if tool is None or create is None or (req.ask_person is None and req.self_check is None):
+    no_tools = req.ask_person is None and req.self_check is None and req.create_tasks is None
+    if tool is None or create is None or no_tools:
         return None
     tools: list = []
     names: list[str] = []
@@ -112,6 +159,16 @@ def harness_server(sdk, req: RunRequest):
             )(self_check_impl(req))
         )
         names.append("harness_check")
+    if req.create_tasks is not None:
+        tools.append(
+            tool(
+                "create_tasks",
+                "Создать подзадачи истории по ходу работы (список {title, description_md, "
+                "priority, type_key}); возвращает коды созданных задач",
+                {"tasks": list},
+            )(create_tasks_impl(req))
+        )
+        names.append("create_tasks")
     return create("harness", tools=tools), names
 
 

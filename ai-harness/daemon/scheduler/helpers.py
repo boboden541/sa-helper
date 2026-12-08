@@ -30,6 +30,42 @@ async def acceptance_work_timeout(session: AsyncSession, task, cfg: dict[str, st
     return int(cfg["daemon.timeout_work_seconds"])
 
 
+def norm_task_title(title: str) -> str:
+    """Нормализация title для идемпотентности создания детей истории (AH-195,
+    AH-196): strip + схлопывание пробелов — «Подзадача  А» и « Подзадача А »
+    считаются одной задачей."""
+    return " ".join((title or "").split())
+
+
+async def active_child_titles(session: AsyncSession, story_id) -> set[str]:
+    """Нормализованные title действующих (не терминальных) детей истории —
+    общий хелпер сверки идемпотентности по title для обеих дорог создания
+    подзадач: блок tasks_create отчёта (AH-195) и MCP-инструмент create_tasks
+    по ходу работы (AH-196).
+
+    IS NOT TRUE при isouter-джойне честно считает активным ребёнка без строки
+    статуса — молчаливый дубль хуже лишней проверки."""
+    from repository.models import FlowStatus
+
+    return {
+        norm_task_title(t)
+        for t in (
+            await session.execute(
+                sa.select(Task.title)
+                .join(
+                    FlowStatus,
+                    sa.and_(
+                        FlowStatus.flow_version_id == Task.flow_version_id,
+                        FlowStatus.status_key == Task.status_key,
+                    ),
+                    isouter=True,
+                )
+                .where(Task.story_id == story_id, FlowStatus.is_terminal.is_not(True))
+            )
+        ).scalars()
+    }
+
+
 async def active_run_id(session, task_id) -> str | None:
     """Id активного прогона задачи (для лога прогона); None — активного нет."""
     return (

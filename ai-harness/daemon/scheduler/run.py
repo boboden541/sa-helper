@@ -268,6 +268,9 @@ class RunMixin:
                 req.self_check = self._self_check_factory(
                     task, run_id, project_root, run_cwd, status_key, kind, cfg, has_gate
                 )
+                # создание подзадач истории по ходу работы (AH-196): инструмент
+                # «harness» подключается раннером только при непустом колбэке
+                req.create_tasks = self._create_tasks_factory(task, agent_id)
         except Exception as err:  # noqa: BLE001 — демон не должен падать
             log.exception("run failed: %s", task_code)
             from domain.model.validators import DomainError

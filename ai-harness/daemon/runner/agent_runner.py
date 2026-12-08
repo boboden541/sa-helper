@@ -71,6 +71,11 @@ class RunRequest:
     # command_ask(command) -> dict; None — инструмент недоступен в этом прогоне
     ask_person: Callable[..., Awaitable[dict]] | None = None
     self_check: Callable[[], Awaitable[dict]] | None = None
+    # создание подзадач истории ПО ХОДУ РАБОТЫ (AH-196): create_tasks(tasks) ->
+    # {created: [{code, title}], skipped: [title], failed: [причина]}; None —
+    # инструмент недоступен. Та же доменная логика, что у блока tasks_create
+    # отчёта (AH-195): идемпотентность по title — общий хелпер с ним
+    create_tasks: Callable[..., Awaitable[dict]] | None = None
     command_policy: dict | None = None
     command_ask: Callable[[str], Awaitable[dict]] | None = None
 

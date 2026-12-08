@@ -18,7 +18,7 @@ from domain.verification.citations import (
     STATUS_VERIFIED,
     verify_claims,
 )
-from repository.models import TaskCheck, TaskClaim, Unknown
+from repository.models import Project, Task, TaskCheck, TaskClaim, Unknown, User
 
 from daemon.checks import (
     CheckConfigError,
@@ -29,7 +29,7 @@ from daemon.checks import (
     worktree_fingerprint,
 )
 from daemon.questions import open_question
-from daemon.scheduler.helpers import _chronicle
+from daemon.scheduler.helpers import _chronicle, active_child_titles, norm_task_title
 
 
 async def _status_meta(session, task) -> tuple[str | None, bool]:
@@ -308,7 +308,7 @@ class VerificationMixin:
                 "оракулы после прогона не записаны: %s", task.code, exc_info=True
             )
 
-    # --- фабрики инструментов прогона (ask_person / harness_check / политика) ---
+    # --- фабрики инструментов прогона (ask_person / harness_check / create_tasks / политика) ---
 
     def _ask_person_factory(self, task, agent_id, run_id, cfg):
         """ask_person(question, choices) для раннера: вопрос в карточку, ожидание."""
@@ -327,6 +327,94 @@ class VerificationMixin:
             )
 
         return ask_person
+
+    def _create_tasks_factory(self, task, agent_id):
+        """create_tasks(tasks) для раннера (AH-196): дети истории создаются ПО ХОДУ
+        РАБОТЫ — та же доменная логика, что у блока tasks_create отчёта (AH-195):
+        доменный create_task от агента прогона минует модерацию (дети сразу todo),
+        коды — очередные номера проекта, идемпотентность по нормализованному
+        title — общий хелпер с отчётом (helpers.active_child_titles). Колбэк
+        открывает свою сессию; задача прогона не история — ошибка инструмента."""
+
+        async def create_tasks(tasks: list[dict]) -> dict:
+            from domain.model.validators import DomainError
+            from usecase.story.reference import is_story
+            from usecase.task.create_task import CreateTaskInput, create_task
+
+            async with self._maker() as s:
+                story = (
+                    await s.execute(sa.select(Task).where(Task.id == task.id))
+                ).scalar_one_or_none()
+                if story is None or not await is_story(s, story):
+                    raise ValueError(
+                        "Задача прогона не история — подзадачи создаются только у истории"
+                    )
+                project = await s.get(Project, story.project_id)
+                if project is None:
+                    raise ValueError("Проект истории не найден")
+                agent = await s.get(User, agent_id)
+                if agent is None:
+                    raise ValueError("Агент прогона не найден")
+                # простые значения до цикла: create_task коммитит сессию
+                story_id, story_code, story_priority = story.id, story.code, story.priority
+                mnemonic = project.mnemonic
+                active = await active_child_titles(s, story_id)
+                created: list[dict] = []
+                skipped: list[str] = []
+                failed: list[str] = []
+                for item in tasks:
+                    if not isinstance(item, dict):
+                        failed.append(f"элемент не объект: {str(item)[:80]}")
+                        continue
+                    title = norm_task_title(str(item.get("title") or ""))
+                    if not title:
+                        failed.append("пустой title")
+                        continue
+                    if title in active:
+                        skipped.append(title)
+                        continue
+                    priority = item.get("priority")
+                    if priority not in ("low", "medium", "high", "critical"):
+                        priority = story_priority  # нет/битый — дефолт: приоритет истории
+                    try:
+                        child = await create_task(
+                            s,
+                            agent,
+                            CreateTaskInput(
+                                project_mnemonic=mnemonic,
+                                type_key=item.get("type_key") or "common_task",
+                                title=title,
+                                priority=priority,
+                                author_tag="by_ai",
+                                description_md=item.get("description_md") or "",
+                                story_code=story_code,
+                            ),
+                        )
+                    except DomainError as err:  # noqa: PERF203 — один элемент не роняет остальные
+                        failed.append(f"«{title[:80]}» — {err.message}")
+                        continue
+                    created.append({"code": child.code, "title": title})
+                    active.add(title)  # повтор title внутри одного вызова — тоже дубль
+                s.add(
+                    _chronicle(
+                        story_id,
+                        "agent",
+                        f"Подзадачи созданы агентом по ходу работы (create_tasks: "
+                        f"{len(created)} шт., пропущено дублей {len(skipped)})",
+                    )
+                )
+                if failed:
+                    s.add(
+                        _chronicle(
+                            story_id,
+                            "agent",
+                            "Не созданы подзадачи: " + "; ".join(failed)[:600],
+                        )
+                    )
+                await s.commit()
+                return {"created": created, "skipped": skipped, "failed": failed}
+
+        return create_tasks
 
     def _command_ask_factory(self, task, agent_id, run_id, cfg):
         """command_ask(command) для хука политики: согласие на рискованную команду."""

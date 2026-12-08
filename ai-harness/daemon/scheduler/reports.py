@@ -9,16 +9,16 @@ from __future__ import annotations
 from pathlib import Path
 
 import sqlalchemy as sa
-from repository.models import FlowStatus, Project, Task
+from repository.models import Project, Task
 
 from daemon.runner.reservation import release_reservation
-from daemon.scheduler.helpers import _chronicle, blocked_reason_from_summary, log
-
-
-def _norm_title(title: str) -> str:
-    """Нормализация title для идемпотентности tasks_create: strip + схлопывание
-    пробелов («Подзадача  А» и « Подзадача А » — одна задача, AH-195)."""
-    return " ".join((title or "").split())
+from daemon.scheduler.helpers import (
+    _chronicle,
+    active_child_titles,
+    blocked_reason_from_summary,
+    log,
+    norm_task_title,
+)
 
 
 class ReportMixin:
@@ -431,34 +431,14 @@ class ReportMixin:
             # после коммита не читаем
             story_id, story_code, story_priority = story.id, story.code, story.priority
             mnemonic = project.mnemonic
-            # действующие дети: дети истории, чей статус не терминальный
-            # (по их собственному flow_version_id); IS NOT TRUE честно считает
-            # активным ребёнка без строки статуса — молчаливый дубль хуже
-            active_titles = {
-                _norm_title(t)
-                for t in (
-                    await s.execute(
-                        sa.select(Task.title)
-                        .join(
-                            FlowStatus,
-                            sa.and_(
-                                FlowStatus.flow_version_id == Task.flow_version_id,
-                                FlowStatus.status_key == Task.status_key,
-                            ),
-                            isouter=True,
-                        )
-                        .where(
-                            Task.story_id == story_id,
-                            FlowStatus.is_terminal.is_not(True),
-                        )
-                    )
-                ).scalars()
-            }
+            # действующие дети — общий хелпер сверки по title с инструментом
+            # create_tasks (AH-196); одна реализация, не две
+            active_titles = await active_child_titles(s, story_id)
             created: list[str] = []
             skipped = 0
             failed: list[str] = []
             for item in report.tasks_create:
-                title = _norm_title(str(item.get("title") or ""))
+                title = norm_task_title(str(item.get("title") or ""))
                 if not title:
                     continue  # парсер фильтрует пустые — защита от ручной сборки отчёта
                 if title in active_titles:
