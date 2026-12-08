@@ -24,6 +24,10 @@ TEST_URL = os.environ.get(
 )
 TEST_DB = TEST_URL.rsplit("/", 1)[-1]
 os.environ["DATABASE_URL"] = TEST_URL
+# Admin-DSN для drop/create тестовой БД — хост выводится из TEST_DATABASE_URL:
+# раньше localhost был захардкожен, и прогон из контейнера агента против
+# host.docker.internal ронял фикстуру на первом же connect (08.12.2026)
+ADMIN_URL = TEST_URL.replace("+asyncpg", "").rsplit("/", 1)[0] + "/ai_harness"
 # Валидный ключ (не пустой!): иначе активное подключение, оставленное
 # backend-тестами провайдеров, роняло расшифровку в daemon-тестах, которые
 # идут позже (сама расшифровка работает — ключ фиксированный на процесс)
@@ -40,7 +44,7 @@ async def _test_db():
     """Создаёт тестовую БД, накатывает миграции, наполняет seed'ом."""
     import asyncpg
 
-    admin = await asyncpg.connect("postgresql://harness:harness@localhost:5433/ai_harness")
+    admin = await asyncpg.connect(ADMIN_URL)
     await admin.execute(f'DROP DATABASE IF EXISTS "{TEST_DB}"')
     await admin.execute(f'CREATE DATABASE "{TEST_DB}"')
     await admin.close()
@@ -64,7 +68,7 @@ async def _test_db():
     await dispose_engine()
     await engine.dispose()
 
-    admin = await asyncpg.connect("postgresql://harness:harness@localhost:5433/ai_harness")
+    admin = await asyncpg.connect(ADMIN_URL)
     await admin.execute(f'DROP DATABASE IF EXISTS "{TEST_DB}"')
     await admin.close()
 

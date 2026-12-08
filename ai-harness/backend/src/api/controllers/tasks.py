@@ -52,6 +52,7 @@ def _card_out(c, changed_by_other: bool | None = None) -> TaskCardOut:
 async def list_tasks_view(
     project: list[str] | None = Query(default=None),
     type: list[str] | None = Query(default=None),
+    status: list[str] | None = Query(default=None),
     q: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
@@ -63,6 +64,7 @@ async def list_tasks_view(
         session,
         projects=project,
         types=type,
+        statuses=status,
         q=q,
         limit=limit,
         offset=offset,

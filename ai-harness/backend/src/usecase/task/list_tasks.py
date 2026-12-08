@@ -43,6 +43,7 @@ class TaskCard:
 def build_query(
     projects: list[str] | None = None,
     types: list[str] | None = None,
+    statuses: list[str] | None = None,
     q: str | None = None,
     exclude_terminal: bool = False,
 ):
@@ -118,6 +119,10 @@ def build_query(
         query = query.where(proj_t.c.mnemonic.in_([p.upper() for p in projects]))
     if types:
         query = query.where(type_t.c.key.in_(types))
+    if statuses:
+        # фильтр по статусу (AH-190): multi-value, симметрично type; значения —
+        # ключи статусов flow в нижнем регистре, вход приводится к нижнему
+        query = query.where(Task.status_key.in_([s.lower() for s in statuses]))
     if q and q.strip():
         needle = q.strip()
         # Триграммный нечёткий поиск по названию + точный/префиксный по task-code (НФТ-ah-1)
@@ -129,13 +134,16 @@ async def list_tasks(
     session: AsyncSession,
     projects: list[str] | None = None,
     types: list[str] | None = None,
+    statuses: list[str] | None = None,
     q: str | None = None,
     limit: int = 50,
     offset: int = 0,
     exclude_terminal: bool = False,
 ) -> tuple[int, list[TaskCard]]:
     """Возвращает (total, карточки) по фильтрам и правилам очереди (ФТ-ah-4)."""
-    base = build_query(projects=projects, types=types, q=q, exclude_terminal=exclude_terminal)
+    base = build_query(
+        projects=projects, types=types, statuses=statuses, q=q, exclude_terminal=exclude_terminal
+    )
     total = (
         await session.execute(sa.select(sa.func.count()).select_from(base.subquery()))
     ).scalar_one()
