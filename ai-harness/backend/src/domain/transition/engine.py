@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from domain.mirroring.predicates import REGISTRY
 from domain.transition.graph import ACTIVE_STATUSES, GATE_LABELS, FlowGraph
 
 # Коды отказов движка (попадают в task_run.reason_code / TransitionDenied.code,
@@ -79,6 +80,23 @@ def _reason_checklist_not_created(gate: str) -> str:
     return f"{GATE_LABELS[gate]} не создан — этап не начат"
 
 
+def _auto_mirror_hint(when: tuple[str, ...]) -> str:
+    """Подсказка в отказе агенту на auto-ребре (AH-197): переход выполнит
+    автозеркало — имена и человекочитаемые описания условий из REGISTRY
+    (mirroring/predicates.py). Незарегистрированное имя в when выводится голым
+    именем (REGISTRY.get, не [n]): подсказка не должна падать на конфигурации flow.
+    """
+    parts = []
+    for name in when:
+        p = REGISTRY.get(name)
+        parts.append(f"{p.name} ({p.description})" if p else name)
+    return (
+        "переход выполнит автозеркало при выполнении условия(й) "
+        + ", ".join(parts)
+        + "; предложение не нужно — создай/активируй детей и дождись автозеркала"
+    )
+
+
 def _reason_checklist_closed(state: ChecklistState, gate: str) -> tuple[str, str]:
     """Человекочитаемая причина + машиночитаемый код отказа гейта."""
     if state.open:
@@ -125,11 +143,16 @@ def check_edge(
                 code=AGENT_NOT_ASSIGNED,
             )
         if edge.runner not in ("agent", "auto_or_agent"):
-            return Decision(
-                False,
-                f"Переход недоступен агенту: исполнитель ребра — {edge.runner}",
-                code=RUNNER_AGENT,
-            )
+            reason = f"Переход недоступен агенту: исполнитель ребра — {edge.runner}"
+            # AH-197: подсказка только для runner=auto (семантика решения и код
+            # отказа RUNNER_AGENT не меняются — потребители решают по коду);
+            # для runner=human текст прежний
+            if edge.runner == "auto":
+                if edge.when:
+                    reason += ": " + _auto_mirror_hint(edge.when)
+                else:
+                    reason += ": переход выполнит автомат"
+            return Decision(False, reason, code=RUNNER_AGENT)
         if target == "canceled":
             return Decision(False, "Агент не может отменять задачи", code=AGENT_CANCEL)
         if graph.status(current).is_terminal:
