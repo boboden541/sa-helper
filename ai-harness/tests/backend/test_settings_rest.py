@@ -258,10 +258,14 @@ async def test_project_path_created_and_inited(session, actor_id, tmp_path):
     assert proj2.path == str(target.resolve())
     assert marker.read_text(encoding="utf-8") == "x"
 
-    # некреабельный путь — честная ошибка создания
+    # некреабельный путь — честная ошибка создания. Родитель-ФАЙЛ, а не /nonexistent:
+    # прогон от root спокойно создаёт /nonexistent/... (mkdir без ограничений),
+    # а mkdir с файлом на пути падает NotADirectoryError при любом пользователе
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("x", encoding="utf-8")
     with pytest.raises(Exception, match="Не удалось создать"):
         await create_project(
-            session, ProjectInput(name="Плохой путь", mnemonic="QE", path="/nonexistent/path/xyz")
+            session, ProjectInput(name="Плохой путь", mnemonic="QE", path=str(blocker / "sub"))
         )
 
 
