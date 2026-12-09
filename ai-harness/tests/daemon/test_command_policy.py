@@ -88,11 +88,19 @@ def test_pipeline_data_flow_is_allowed():
     """Конвейер в интерпретатор с ЯВНЫМ скриптом — поток данных, не выполнение
     чужого кода: сетевой запрос и разбор JSON не спрашивают человека."""
     trusted = frozenset({"host.docker.internal:8000"})
+    long_curl = (
+        'curl -s -m 10 "http://host.docker.internal:8000/api/v1/tasks/AH-1"'
+        ' | python3 -c "import json,sys; json.load(sys.stdin)"'
+    )
+    node_parse = (
+        "curl -s url | node -e"
+        ' \'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>JSON.parse(d))\''
+    )
     for cmd in (
-        'curl -s -m 10 "http://host.docker.internal:8000/api/v1/tasks/AH-1" | python3 -c "import json,sys; json.load(sys.stdin)"',
+        long_curl,
         "curl -s http://example.com | python3 -c 'import sys; print(len(sys.stdin.read()))'",
         "cat data.json | python3 -m json.tool",
-        'curl -s url | node -e \'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>JSON.parse(d))\'',
+        node_parse,
     ):
         assert decide_command(cmd)[0] == ALLOW, cmd
     assert (

@@ -5,8 +5,6 @@ from __future__ import annotations
 import sqlalchemy as sa
 from repository.models import Task, TaskRun
 
-from usecase.task.pipeline_health import health
-
 
 async def test_pipeline_health_aggregates(client, _test_db, actor_id):
     from usecase.task.create_task import CreateTaskInput, create_task

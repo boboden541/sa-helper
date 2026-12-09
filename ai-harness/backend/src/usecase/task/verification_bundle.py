@@ -109,7 +109,10 @@ async def verification_block(session: AsyncSession, task: Task) -> str | None:
 
         lines = [f"- [{sev}] {unknown_id(h)}: {q[:600]}" for q, sev, h in unknowns]
         high = sum(1 for _q, sev, _h in unknowns if sev in ("high", "critical"))
-        head = "## Открытые неизвестности (закрой по id: unknowns отчёта со status=resolved, resolution — чем закрыто; или снимет человек)"
+        head = (
+            "## Открытые неизвестности (закрой по id: unknowns отчёта со "
+            "status=resolved, resolution — чем закрыто; или снимет человек)"
+        )
         if high:
             head += f" — {high} высокой важности блокируют done"
         parts.append(head + "\n" + "\n".join(lines))

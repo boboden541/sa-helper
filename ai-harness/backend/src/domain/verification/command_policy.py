@@ -384,7 +384,6 @@ def decide_command(
             if re.search(pat, sweep):
                 return REFUSE, "разрушительная команда внутри подстановки"
         return ASK, "подстановка команды внутри строки — нужно согласие человека"
-    raw = normalize_command(raw_command)
     rank = {ALLOW: 0, ASK: 1, REFUSE: 2}
     verdict, reason = ALLOW, ""
     env: dict[str, str] = {}

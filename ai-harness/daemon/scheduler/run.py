@@ -161,7 +161,8 @@ class RunMixin:
                                         "ci.text AS text, ci.status AS status "
                                         "FROM checklist_item ci "
                                         "JOIN checklist c ON c.id = ci.checklist_id "
-                                        "WHERE c.task_id = :t AND ci.status NOT IN ('done', 'closed') "
+                                        "WHERE c.task_id = :t "
+                                        "AND ci.status NOT IN ('done', 'closed') "
                                         "ORDER BY c.kind, ci.position"
                                     ),
                                     {"t": str(task.id)},
