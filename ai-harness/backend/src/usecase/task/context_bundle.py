@@ -351,7 +351,10 @@ async def build_context_md(session: AsyncSession, task: Task) -> str:
             + "\n".join(blocks)
         )
 
-    # Отчёты этапов: последние версии — итоги прошлых прогонов (вердикты, найденное)
+    # Отчёты этапов: последние версии — итоги прошлых прогонов (вердикты, найденное).
+    # Фильтр по задаче обязан стоять и во внешнем SELECT: джойн только по
+    # (kind, version) притягивал последние отчёты ЧУЖИХ задач с той же парой —
+    # контекст прогона раздувался до сотен тысяч знаков чужими проектами
     last_v = (
         sa.select(TaskArtifact.kind, sa.func.max(TaskArtifact.version).label("v"))
         .where(TaskArtifact.task_id == task.id)
@@ -361,6 +364,7 @@ async def build_context_md(session: AsyncSession, task: Task) -> str:
     arts = (
         await session.execute(
             sa.select(TaskArtifact.kind, TaskArtifact.version, TaskArtifact.body_md)
+            .where(TaskArtifact.task_id == task.id)
             .join(
                 last_v, (TaskArtifact.kind == last_v.c.kind) & (TaskArtifact.version == last_v.c.v)
             )
@@ -484,7 +488,7 @@ async def build_context_md(session: AsyncSession, task: Task) -> str:
     )
     if tail:
         parts.append(
-            "\n## Хроника (последние события)\n" + "\n".join(f"- {m}" for m in reversed(tail))
+            "\n## Хроника (последние события)\n" + "\n".join(f"- {m[:240]}" for m in reversed(tail))
         )
 
     return "\n".join(parts)

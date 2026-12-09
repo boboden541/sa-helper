@@ -96,3 +96,62 @@ async def test_context_artifact_squeezed(_test_db, actor_id):
         assert len(ctx) < 12000, "контекст не должен раздуваться от длинного артефакта"
         assert "сокращено" in ctx and "строка падений" in ctx
         await session.rollback()
+
+
+async def test_context_artifacts_stay_own_task(_test_db, actor_id):
+    """Чужие отчёты в контекст не попадают: у соседней задачи та же пара
+    (kind, version) — раньше внешний SELECT шёл без фильтра по задаче и
+    контекст раздувался артефактами всех проектов."""
+    maker = async_sessionmaker(_test_db, expire_on_commit=False)
+    async with maker() as session:
+        task = await _mk_progress(session, actor_id)
+        human = await session.get(__import__("repository.models", fromlist=["User"]).User, actor_id)
+        other = await create_task(
+            session,
+            human,
+            CreateTaskInput(
+                project_mnemonic="AH",
+                type_key="common_task",
+                title="Сосед контекст-теста",
+                priority="low",
+                author_tag="by_human",
+            ),
+        )
+        other_row = (
+            await session.execute(sa.select(Task).where(Task.code == other.code))
+        ).scalar_one()
+        session.add(
+            TaskArtifact(
+                task_id=other_row.id,
+                kind="dev_report",
+                version=1,
+                created_by=human.id,
+                body_md="ЧУЖОЙ_ОТЧЁТ_МАРКЕР — артефакт другой задачи",
+            )
+        )
+        await session.commit()
+        ctx = await build_context_md(session, task)
+        assert "ЧУЖОЙ_ОТЧЁТ_МАРКЕР" not in ctx
+        assert "GREEN" in ctx  # свой артефакт на месте
+        await session.rollback()
+
+
+async def test_context_chronicle_lines_trimmed(_test_db, actor_id):
+    """Строка хроники с килобайтным телом не раздувает контекст: обрезка до 240."""
+    maker = async_sessionmaker(_test_db, expire_on_commit=False)
+    async with maker() as session:
+        from repository.models import Chronicle
+
+        task = await _mk_progress(session, actor_id)
+        session.add(
+            Chronicle(
+                task_id=task.id,
+                event_type="agent",
+                author_kind="human",
+                message="[док] " + ("Х" * 5000),
+            )
+        )
+        await session.commit()
+        ctx = await build_context_md(session, task)
+        assert "Х" * 250 not in ctx
+        await session.rollback()
