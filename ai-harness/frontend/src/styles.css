@@ -967,8 +967,54 @@ summary.icon-btn::-webkit-details-marker{display:none}
 .col-head.edit:active{cursor:grabbing}
 /* перетаскивание заголовков колонок (AH-189): тянущийся — приглушён,
    цель сброса — граница в акцентном цвете (как .col-head.mapopen) */
-.col-head.edit.dragging{opacity:.5}
+.col-head.edit.dragging{opacity:.4}
 .col-head.edit.over{outline:2px solid var(--accent); outline-offset:2px}
+
+/* AH-228: визуальная обратная связь DnD колонок — подсветка, затенение,
+   делиметр, «болтание». Маркер на body ставит контур колонок (Board.tsx,
+   onDragStart/onDragCancel). Имя класса отдельное от карточного is-dragging,
+   чтобы не включить его эффекты .cell.ok/.over (см. выше, строки ~254) */
+body.is-col-dragging{cursor:grabbing}
+/* захваченная колонка видна сразу: прочие заголовки и содержимое доски —
+   притушены; целевая (делиметр) и захваченная не тускнеют. display:contents
+   у .lane не принимает opacity — гасим боксы .lane-band/.cell */
+body.is-col-dragging .col-head.edit:not(.dragging):not(.delim-left):not(.delim-right){opacity:.35}
+body.is-col-dragging .col-head.ghost{opacity:.35}
+body.is-col-dragging .lane-band,
+body.is-col-dragging .cell{opacity:.45}
+
+/* делиметр места вставки (AH-228): вертикальная плашка в промежутке между
+   колонками на грани будущего слота (сторону ставит delimiterEdge): влево —
+   левая грань цели, вправо — правая; drop встанет ровно в плашку */
+.col-head.edit.delim-left::before,
+.col-head.edit.delim-right::before{
+  content:''; position:absolute; top:-4px; bottom:-4px; width:4px;
+  border-radius:2px; background:var(--accent);
+  box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent);
+}
+.col-head.edit.delim-left::before{left:-8px}
+.col-head.edit.delim-right::before{right:-8px}
+
+/* оверлей — копия захваченного заголовка за курсором (DragOverlay, AH-228):
+   приподнятая тень и рамка в цвете колонки (--st) — «какая взята видно сразу».
+   pointer-events:none обязателен: позиционируемый фрейм оверлея лежит под
+   курсором и не должен перехватывать события доски и прицел collision-detect.
+   «Болтание» — rotate от --tilt (пишет Board.tsx по скорости курсора,
+   prefers-reduced-motion гасит и переменную, и transition) */
+.col-overlay-frame{pointer-events:none}
+.col-overlay{
+  display:flex; align-items:center; gap:8px; height:100%; padding:8px 10px;
+  background:var(--surface);
+  border:1px solid color-mix(in srgb, var(--st) 55%, var(--border));
+  border-left:3px solid var(--st); border-radius:var(--r-m);
+  box-shadow:0 10px 24px rgba(15,18,24,.30), 0 0 0 1px color-mix(in srgb, var(--st) 28%, transparent);
+  cursor:grabbing; will-change:transform;
+  transform:rotate(var(--tilt, 0deg));
+  transition:transform 90ms ease-out;
+}
+.col-overlay .cdot{width:8px; height:8px; border-radius:3px; background:var(--st); flex:none}
+.col-overlay b{font-size:12.5px; font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.col-overlay .colh-key{font-size:9.5px; color:var(--text3); opacity:.8}
 .colh-name{
   flex:1; min-width:0; border:1px dashed transparent; border-radius:6px; background:transparent;
   font:inherit; font-weight:700; color:inherit; padding:1px 6px; outline:none;

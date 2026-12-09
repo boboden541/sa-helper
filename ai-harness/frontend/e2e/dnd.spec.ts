@@ -4,6 +4,21 @@ import { expect, test } from '@playwright/test'
 // Адрес стека — как в playwright.config.ts (baseURL): docker :8088 или preview :4173
 const BASE = process.env.PLAYWRIGHT_BASE_URL ?? 'http://localhost:8088'
 
+// колонка статуса по оракулу из API (AH-228): «тип → статус → aliasColumnId»,
+// метка колонки читается из /alias-columns. Хардкод «К работе» протух, когда
+// колонку todo переименовали в «Декомпозицию» (конвейер FNR, CHANGELOG 0.4.0).
+async function labelOfTodoColumn(request: import('@playwright/test').APIRequestContext): Promise<string> {
+  const statuses = await (await request.get(`${BASE}/api/v1/all-statuses`)).json() as
+    { type: string; statuses: { key: string; aliasColumnId: string }[] }[]
+  const colId = statuses
+    .find((t) => t.type === 'common_task')?.statuses.find((s) => s.key === 'todo')?.aliasColumnId
+  const columns = await (await request.get(`${BASE}/api/v1/alias-columns`)).json() as
+    { id: string; label: string }[]
+  const label = columns.find((c) => c.id === colId)?.label
+  if (!label) throw new Error('в реестре нет статуса todo, привязанного к колонке')
+  return label
+}
+
 test('DnD: карточка из «На рассмотрении» в «Бэклог» меняет статус', async ({ page }) => {
   // самодостаточно: создаём задачу в pending через API
   const res = await page.request.post(`${BASE}/api/v1/tasks`, {
@@ -16,8 +31,10 @@ test('DnD: карточка из «На рассмотрении» в «Бэкл
   await expect(card).toBeVisible()
 
   // Канонический пресет: статуса backlog в flow нет — перетаскиваем
-  // «На рассмотрении» → «К работе» (ребро pending→todo, runner human)
-  const target = page.locator('.cell[data-drop="К работе"]').last()
+  // «На рассмотрении» → колонку статуса todo (ребро pending→todo, runner human);
+  // метка колонки — из API: колонку todo переименовали в «Декомпозицию» (FNR)
+  const todoLabel = await labelOfTodoColumn(page.request)
+  const target = page.locator(`.cell[data-drop="${todoLabel}"]`).last()
   // dnd-kit PointerSensor требует промежуточные pointermove с дистанцией ≥ 4px;
   // карточка может быть ниже вьюпорта — page.mouse работает в координатах
   // окна, без скролла pointerdown уходит мимо страницы (драйф сида, 30.10.2026)

@@ -9,10 +9,10 @@
 // каждая история — своя полоса с шевроном (задачи истории сворачиваются под
 // него), задачи вне истории — общая полоса «Без истории» без шеврона.
 
-import { DndContext, PointerSensor, pointerWithin, useSensor, useSensors,
+import { DndContext, DragOverlay, PointerSensor, pointerWithin, useSensor, useSensors,
   useDraggable, useDroppable,
-  type DragEndEvent, type DragStartEvent } from '@dnd-kit/core'
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+  type DragEndEvent, type DragOverEvent, type DragStartEvent } from '@dnd-kit/core'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react'
 import { api, type TaskCard } from '../../api/client'
 import { currentLive, subscribeLive } from '../../shared/live'
@@ -25,6 +25,8 @@ import { reloadStatuses, statusId, useStatusIndex } from '../../shared/statusReg
 import { ColmapPanel } from './ColmapPanel'
 import { TaskCardView } from './TaskCard'
 import { STATUS_COLORS } from './dndColors'
+import { decayVelocity, delimiterEdge, tiltDir, tiltOfVelocity, smoothVelocity,
+  velocityOf } from './colDragFeedback'
 import {
   FALLBACK_COLOR, type Column, type StatusGroup,
   canceledColumnOf, columnOfStatus, columnsForEdit, columnsForTypes, groupByStatus, isClosed, isTerminal,
@@ -62,6 +64,13 @@ function useLiveMap(): Record<string, LiveTask> {
 
 function openTask(code: string, page = false): void {
   window.location.hash = `#${code}${page ? '/page' : ''}`
+}
+
+// AH-228 (AC-7): prefers-reduced-motion — отключать наклон и дроп-анимацию.
+// jsdom (юнит-тесты доски) matchMedia не предоставляет — гвард обязателен.
+function prefersReducedMotion(): boolean {
+  return typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
 function Chev({ open, label, onClick }: {
@@ -160,11 +169,16 @@ function openColorPalette(btn: HTMLButtonElement, col: Column, reloadColumns: ()
 // id draggable/droppable = `col:<columnId>` с префиксом: не смешивается с DnD
 // карточек (id = task.code). Слушатели pointerdown — на контейнере; на кнопках
 // цвета/«статусы»/«✕» и инпуте имени pointerdown не доходит до контейнера
-// (stopPropagation) — клик по ним drag не начинает. transform от dnd-kit не
-// применяется: перестановку показывает сам список + подсветки .dragging/.over.
-function EditColHead({ col, mapped, onColor, onRename, onMap, onDelete }: {
+// (stopPropagation) — клик по ним drag не начинает. transform от dnd-kit к
+// исходнику НЕ применяется (AH-228): он остаётся в сетке приглушённым
+// (.dragging), а за курсором летит копия — DragOverlay с «болтанием».
+// delim — делиметр места вставки на грани цели; сторону считает delimiterEdge
+// (левая при тяге влево, правая при тяге вправо — инвариант «drop встанет
+// ровно в делиметр», см. colDragFeedback.ts).
+function EditColHead({ col, mapped, delim, onColor, onRename, onMap, onDelete }: {
   col: Column
   mapped: boolean
+  delim?: 'left' | 'right'
   onColor: (btn: HTMLButtonElement) => void
   onRename: (label: string) => void
   onMap: () => void
@@ -180,7 +194,12 @@ function EditColHead({ col, mapped, onColor, onRename, onMap, onDelete }: {
   return (
     <div ref={(el) => { setNodeRef(el); setDropRef(el) }}
       {...listeners} {...attributes}
-      className={`col-head edit ${isDragging ? 'dragging' : ''} ${isOver ? 'over' : ''}`}
+      className={[
+        'col-head edit',
+        isDragging ? 'dragging' : '',
+        isOver ? 'over' : '',
+        delim ? `delim-${delim}` : '',
+      ].filter(Boolean).join(' ')}
       style={{ ['--st' as string]: col.color }} data-col={col.id}
       title={mapped ? undefined : 'К колонке не привязан ни один статус — на доске она не показывается'}>
       <button className="cdot clickable" title="Цвет колонки" onPointerDown={noDrag}
@@ -213,11 +232,23 @@ export function Board({ tasks, reload, boardEdit, typeFilters = [], canceled = [
   const [dragCode, setDragCode] = useState<string | null>(null)
   const [hint, setHint] = useState<string | null>(null)
   const [canceledOpen, setCanceledOpen] = useState(false)
+  // AH-228: контур колонок — захваченный заголовок (для DragOverlay) и
+  // делиметр места вставки (цель + сторона грани, см. delimiterEdge)
+  const [colDrag, setColDrag] = useState<{
+    colId: string; label: string; color: string; position: number
+  } | null>(null)
+  const [colDelim, setColDelim] = useState<{ colId: string; side: 'left' | 'right' } | null>(null)
+  const overlayRef = useRef<HTMLDivElement | null>(null)
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 4 } }))
 
   useEffect(() => { void reloadStatuses(); reloadColumns() }, [])
 
   const haveRegistry = Object.keys(idx).length > 0
+  // AH-228 (AC-7): prefers-reduced-motion — дроп-анимация оверлея отключается
+  // (исчезает мгновенно); наклон гасит matchMedia-гвард в эффекте «болтания».
+  // Чтение на рендере, а не в useMemo: emulateMedia может смениться на живой
+  // странице — следующий рендер подхватит актуальное значение.
+  const reducedMotion = prefersReducedMotion()
   // колонки выбранных типов: в просмотре — без терминальных, в «Правке доски» —
   // колонки статусов выбранных типов (терминальные тоже: их двигать можно),
   // колонки без привязок — только при «Все»; пустые не сжимаются
@@ -319,9 +350,83 @@ export function Board({ tasks, reload, boardEdit, typeFilters = [], canceled = [
   // колонки не трогаем: после снятия фильтра порядок детерминирован
   // tie-break sortedColumns (AH-187). Оптимистично: локально сразу; при
   // ошибке — перечитать сервер и человекочитаемый тост (образец :297).
+  // endColDrag стоит ПЕРЕД reorder: подсветка исчезает даже при drop мимо.
+
+  // AH-228: начало column-drag — маркер затенения на body (класс отдельный от
+  // карточного is-dragging: его эффекты .cell.ok/.over не включаются) и
+  // данные для оверлея-копии заголовка.
+  const onColDragStart = (e: DragStartEvent) => {
+    const colId = String(e.active.id).slice('col:'.length)
+    const col = shown.find((c) => c.id === colId)
+    if (!col) return
+    document.body.classList.add('is-col-dragging')
+    setColDelim(null)
+    setColDrag({ colId, label: col.label, color: col.color, position: col.position })
+  }
+
+  // конец/отмена column-drag: снять маркер и оверлей (ESC и pointercancel
+  // приходят сюда через onDragCancel — подсветка не залипает)
+  const endColDrag = () => {
+    document.body.classList.remove('is-col-dragging')
+    setColDrag(null)
+    setColDelim(null)
+  }
+
+  // делиметр места вставки: сторона от направления dragа (delimiterEdge —
+  // чистая функция с юнит-тестом инварианта «drop встанет ровно в делиметр»).
+  // onDragOver дёргает dnd-kit только на смене цели (в т.ч. over=null вне
+  // доски и над захваченной колонкой) — перерисовка не на каждый pointermove.
+  const onColDragOver = (e: DragOverEvent) => {
+    const from = String(e.active.id).slice('col:'.length)
+    const to = e.over ? String(e.over.id).slice('col:'.length) : null
+    setColDelim(delimiterEdge(shown, from, to))
+  }
+
+  // AH-228 «болтание»: горизонтальная скорость курсора → CSS-переменная --tilt
+  // на оверлее (rotate) и data-tilt для e2e. Слушатель pointermove живёт только
+  // пока есть захват; кадры rAF без новых событий тают скорость к нулю —
+  // «возвращаясь в горизонталь при остановке». prefers-reduced-motion: reduce
+  // отключает наклон совсем (AC-7: drag/drop работает, анимаций нет).
+  useEffect(() => {
+    if (!colDrag) return
+    // читается в каждом кадре: emulateMedia может смениться посреди драга
+    const reduce = { get matches(): boolean { return prefersReducedMotion() } }
+    let vx = 0
+    let lastX: number | null = null
+    let lastT = 0
+    let fresh = false
+    let raf = 0
+    const onMove = (e: PointerEvent) => {
+      if (lastX != null) {
+        vx = smoothVelocity(vx, velocityOf(e.clientX - lastX, Math.max(e.timeStamp - lastT, 1)))
+        fresh = true
+      }
+      lastX = e.clientX
+      lastT = e.timeStamp
+    }
+    const frame = () => {
+      if (!fresh) vx = decayVelocity(vx)
+      fresh = false
+      const tilt = reduce.matches ? 0 : tiltOfVelocity(vx)
+      const el = overlayRef.current
+      if (el) {
+        el.style.setProperty('--tilt', `${tilt}deg`)
+        el.dataset.tilt = tiltDir(tilt)
+      }
+      raf = requestAnimationFrame(frame)
+    }
+    window.addEventListener('pointermove', onMove)
+    raf = requestAnimationFrame(frame)
+    return () => {
+      window.removeEventListener('pointermove', onMove)
+      cancelAnimationFrame(raf)
+    }
+  }, [colDrag])
+
   const onColDragEnd = (e: DragEndEvent) => {
     const from = String(e.active.id).slice('col:'.length)
     const to = e.over ? String(e.over.id).slice('col:'.length) : ''
+    endColDrag()
     const result = to ? reorderColumns(shown, from, to) : null
     if (!result) return
     const nextPos = new Map(result.columns.map((c) => [c.id, c.position]))
@@ -369,6 +474,7 @@ export function Board({ tasks, reload, boardEdit, typeFilters = [], canceled = [
     if (editMode) {
       return (
         <EditColHead key={col.id} col={col} mapped={mapped.has(col.id)}
+          delim={colDelim?.colId === col.id ? colDelim.side : undefined}
           onColor={(btn) => openColorPalette(btn, col, reloadColumns)}
           onRename={(label) => label !== col.label &&
             void api.updateColumn(col.id, { label }).then(reloadColumns)}
@@ -471,9 +577,25 @@ export function Board({ tasks, reload, boardEdit, typeFilters = [], canceled = [
               // с id карточек (task.code) не пересекаются. DndContext DOM не
               // рисует (только скрытые live-region) — сетка и порядок детей
               // доски не ломаются; в режиме просмотра контекста нет вообще.
+              // AH-228: onDragStart/onDragOver/onDragCancel дают подсветку с
+              // затенением (body.is-col-dragging), делиметр и исчезновение
+              // оверлея при отмене; DragOverlay — копия заголовка за курсором.
               <DndContext sensors={sensors} collisionDetection={pointerWithin}
-                onDragEnd={onColDragEnd}>
+                onDragStart={onColDragStart} onDragOver={onColDragOver}
+                onDragEnd={onColDragEnd} onDragCancel={endColDrag}>
                 {colHeads}
+                <DragOverlay dropAnimation={reducedMotion ? null : undefined}
+                  className="col-overlay-frame">
+                  {colDrag && (
+                    <div ref={overlayRef} className="col-overlay" aria-hidden="true"
+                      data-col={colDrag.colId} data-tilt="none"
+                      style={{ ['--st' as string]: colDrag.color, ['--tilt' as string]: '0deg' }}>
+                      <span className="cdot" />
+                      <b>{colDrag.label}</b>
+                      <span className="colh-key">{colDrag.position}</span>
+                    </div>
+                  )}
+                </DragOverlay>
               </DndContext>
             ) : (
               // свёрнутая «Отменено» — последний элемент строки заголовков (AH-191)
