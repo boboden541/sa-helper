@@ -15,6 +15,10 @@ def _maker(engine):
 
 
 async def _ready_task(_test_db, status="in_progress"):
+    # сброс пула: предыдущие daemon-тесты могли оставить фоновые задачи с
+    # открытыми транзакциями на соединениях пула — их блокировки ломали
+    # TRUNCATE deadlock'ом в CI (09.12.2026); dispose откатывает утечки
+    await _test_db.dispose()
     async with _maker(_test_db)() as s:
         # daemon-тесты не используют session-фикстуру — чистим операционные таблицы сами
         await s.execute(

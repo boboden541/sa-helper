@@ -124,6 +124,13 @@ async def test_budget_counts_real_runs_only(_test_db):
         "счётчик учитывает только denied_gate (1 из 2): запуск есть; "
         "без фильтра soft_turns счёт был бы 2 из 2 — blocked"
     )
+    # фоновый _run_task держит соединения пула с блокировками task/task_run:
+    # без отмены следующий тест ловил deadlock на TRUNCATE (CI, 09.12.2026)
+    import asyncio
+
+    for t in daemon._active.values():
+        t.cancel()
+    await asyncio.gather(*daemon._active.values(), return_exceptions=True)
 
 
 async def test_budget_respects_runs_reset_at(_test_db):
