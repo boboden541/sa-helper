@@ -216,6 +216,17 @@ export const api = {
   pipelineStatus: () =>
     request<{ warnings: { level: string; message: string; goto?: string }[] }>('/api/v1/pipeline-status'),
   queue: () => request<{ working: { code: string; status: string; agent: string; minutes?: number }[]; waiting: { code: string; status: string; attempts: number }[]; blocked: { code: string; reason: string }[] }>('/api/v1/queue'),
+  pipelineHealth: (hours = 24) =>
+    request<{
+      hours: number;
+      runs: { total: number; success: number; failed: number; interrupted: number; blocked: number; waste_share: number };
+      tokens: { total: number; waste: number; waste_share: number };
+      agent_hours: number;
+      consents: { total: number; expired: number; avg_wait_minutes: number };
+      auto_transitions: { code: string; count: number }[];
+      top_waste_tasks: { code: string; runs: number; tokens: number }[];
+      alerts: { code: string; message: string }[];
+    }>(`/api/v1/pipeline-health?hours=${hours}`),
   projects: () => request<{ id: string; name: string; mnemonic: string; isArchived: boolean; openCount?: number }[]>('/api/v1/projects'),
   flow: (typeKey: string) =>
     request<{ version: number; isPublished: boolean; statuses: { key: string; label: string; aliasColumnId: string; gate?: string; stageDesc?: string; entry: boolean; terminal: boolean; blocking: boolean }[]; transitions: { from: string; to: string; runner: string; display: string; rule?: string }[] }>(

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field
 from repository.models import User
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,6 +26,19 @@ async def queue_view(
     session: AsyncSession = Depends(get_session), actor: User = Depends(get_actor)
 ):
     return await snapshot(session)
+
+
+@router.get("/pipeline-health")
+async def pipeline_health_view(
+    hours: int = Query(default=24, ge=1, le=168),
+    session: AsyncSession = Depends(get_session),
+    actor: User = Depends(get_actor),
+):
+    """Здоровье конвейера за окно: токены/доля повторной работы, согласия,
+    автопереходы, тревоги (вкладка «Очередь»)."""
+    from usecase.task.pipeline_health import health
+
+    return await health(session, hours)
 
 
 # ---------- живые логи прогонов агента (решение владельца 26.10.2026) ----------
