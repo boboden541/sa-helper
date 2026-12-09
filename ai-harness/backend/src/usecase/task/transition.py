@@ -26,6 +26,12 @@ class TransitionDenied(Exception):
         self.code = code  # машиночитаемый код из Decision.code (миграция 0013)
 
 
+def _clear_auto_latches(task: Task) -> None:
+    """Вмешательство не-автомата (человек/агент/форс) — новая отправная точка:
+    защёлки автозеркала сбрасываются, рёбра снова оцениваются с нуля."""
+    task.auto_latches = {}
+
+
 async def _subject_for(
     session: AsyncSession, actor: User | None, task: Task, kind: str | None = None
 ) -> Subject:
@@ -103,6 +109,8 @@ async def apply_transition(
     task.retry_count = 0  # счётчик попыток сбрасывается при входе в статус (ФТ-ah-33)
     task.stall_count = 0  # смена статуса — прогресс по определению (0021)
     task.updated_at = dt.datetime.now(dt.timezone.utc)
+    if subject.kind != "auto":
+        _clear_auto_latches(task)
     if to == "blocked" and rule_code:
         task.blocked_rule = rule_code[:16]  # источник блокера — гейт M2 зеркала
     elif prev_key == "blocked":
@@ -203,6 +211,7 @@ async def apply_blocked(
     task.blocked_rule = rule_code[:16] if rule_code else None
     task.updated_at = dt.datetime.now(dt.timezone.utc)
     task.blocked_reason = reason[:500]
+    _clear_auto_latches(task)
     denial = decision and not decision.allowed
     session.add(
         Chronicle(
@@ -324,6 +333,7 @@ async def apply_force(session: AsyncSession, actor: User, code: str, to: str, re
     task.retry_count = 0
     task.stall_count = 0
     task.updated_at = dt.datetime.now(dt.timezone.utc)
+    _clear_auto_latches(task)
     if prev_key == "blocked":
         # форс-выход из blocked: тот же контракт, что у apply_transition —
         # человек разобрался, счётчик прогонов с нуля (инцидент VITRINA-1)
@@ -374,6 +384,7 @@ async def _record_denial(
         task.status_key = "blocked"
         task.blocked_reason = "Повторные нарушения прав агента"
         task.blocked_rule = "DENY"
+        _clear_auto_latches(task)
         session.add(
             Chronicle(
                 task_id=task.id,

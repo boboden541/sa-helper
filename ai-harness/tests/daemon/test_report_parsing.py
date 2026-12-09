@@ -87,7 +87,11 @@ def test_parse_report_tasks_create_valid():
                 "type_key": "common_task",
             },
             # необязательные поля допустимо опускать
-            {"title": "Проанализировать инцидент AH-185", "priority": "medium", "type_key": "analyse_task"},
+            {
+                "title": "Проанализировать инцидент AH-185",
+                "priority": "medium",
+                "type_key": "analyse_task",
+            },
         ],
     }
     report = parse_report(json.dumps(raw))
@@ -106,10 +110,18 @@ def test_parse_report_tasks_create_valid():
 def test_parse_report_tasks_create_filters_garbage():
     """Мусор (строки, dict без title, пустой title) отфильтрован; лимит 20;
     строки обрезаются (title 200, description_md 8000)."""
-    items: list = ["строка-мусор", 42, {"description_md": "нет title"}, {"title": ""}, {"title": "   "}]
+    items: list = [
+        "строка-мусор",
+        42,
+        {"description_md": "нет title"},
+        {"title": ""},
+        {"title": "   "},
+    ]
     items += [{"title": f"Задача {i}"} for i in range(20)]
     items.append({"title": "за лимитом"})
-    report = parse_report(json.dumps({"status": "success", "summary_md": "ок", "tasks_create": items}))
+    report = parse_report(
+        json.dumps({"status": "success", "summary_md": "ок", "tasks_create": items})
+    )
     assert len(report.tasks_create) == 20
     assert all(i["title"].startswith("Задача") for i in report.tasks_create)
 

@@ -91,6 +91,19 @@ class Daemon(TicksMixin, LaunchMixin, RunMixin, SupportMixin, ReportMixin, Verif
             summary["blocked_no_agent"] = await self._block_unassigned(session)
             summary["mirrored"] = await self._tick_mirroring(session)
             summary["unblocked"] = await self._tick_unblock(session)
+            # предохранитель циклов автозеркала — только сигнал, не чаще раза в 5 минут
+            if not getattr(self, "_flap_watch_at", None):
+                self._flap_watch_at = 0.0
+            import time as _time
+
+            if _time.monotonic() - self._flap_watch_at >= 300:
+                self._flap_watch_at = _time.monotonic()
+                try:
+                    await self._tick_flap_watch(session, cfg)
+                except Exception as err:  # noqa: BLE001 — сигнал не роняет тик
+                    logging.getLogger("daemon").warning(
+                        "flap-watch не удался (%s) — повтор в следующем окне", err
+                    )
             # мост LiteLLM: конфиг маршрутов по openai-подключениям (Шаг 1
             # мультипротокола) — при изменении подключений перезаписывается
             # до запуска новых агентов. Сбой моста не роняет тик (лог + ретрай

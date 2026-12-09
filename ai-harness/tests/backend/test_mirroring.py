@@ -222,3 +222,163 @@ async def test_m2_from_blocked_requires_m5(session, actor_id):
     rule = await recompute_story_mirroring(session, story)
     story = await _refresh(session, story)
     assert rule == "M2" and story.status_key == "qa_ready"
+
+
+# --- защёлки авто-рёбер (анти-цикл) ------------------------------------------
+
+
+async def _story_with_rejected_psi(session, actor, title="История защёлки") -> Task:
+    """История на psi_review: план ПСИ v1 зарегистрирован, ревизия отклонила."""
+    from usecase.story.psi import create_version, set_manager_review
+
+    story = await _story(session, actor, title=title)
+    await create_version(
+        session,
+        story.code,
+        actor,
+        [{"heading": "Раздел", "items": [{"action": "Шаг 1", "expected": "Успех"}]}],
+    )
+    await set_manager_review(session, story.code, actor, False, "невоспроизводим")
+    await _status(session, story.code, "psi_review")
+    return await _refresh(session, story)
+
+
+async def test_latch_stops_m3_flap(session, actor_id):
+    """Отклонённая ревизия + зарегистрированный план = оба условия истинны:
+    без защёлок история ходила по кругу qa_ready↔psi_review каждый тик.
+    Теперь цикл делает один лишний оборот и останавливается, первая блокировка
+    пишется в хронику ровно один раз."""
+    actor = await session.get(User, actor_id)
+    story = await _story_with_rejected_psi(session, actor)
+
+    rule = await recompute_story_mirroring(session, story)  # M3c → qa_ready
+    story = await _refresh(session, story)
+    assert rule == "M3c" and story.status_key == "qa_ready"
+
+    rule = await recompute_story_mirroring(session, story)  # M3a → psi_review
+    story = await _refresh(session, story)
+    assert rule == "M3a" and story.status_key == "psi_review"
+
+    rule = await recompute_story_mirroring(session, story)  # M3c заблокирована защёлкой
+    story = await _refresh(session, story)
+    assert rule is None and story.status_key == "psi_review"
+
+    for _ in range(3):  # тики при тех же фактах — тишина
+        rule = await recompute_story_mirroring(session, story)
+        story = await _refresh(session, story)
+        assert rule is None and story.status_key == "psi_review"
+
+    assert len(story.auto_latches or {}) == 2  # оба ребра защёлкнуты
+    rows = (
+        await session.execute(
+            sa.select(sa.func.count())
+            .select_from(Chronicle)
+            .where(Chronicle.task_id == story.id, Chronicle.rule_code == "AUTO_LATCH")
+        )
+    ).scalar_one()
+    assert rows == 1, "блокировка защёлки пишется в хронику один раз, не каждый тик"
+
+
+async def test_latch_recharges_on_new_psi_version(session, actor_id):
+    """Перезарядка: составитель зарегистрировал новую версию документа —
+    факты изменились; версионный вердикт «rejected» старой версии M3c
+    не возвращает, история ждёт ревизии свежей версии."""
+    from usecase.story.psi import create_version, set_manager_review
+
+    actor = await session.get(User, actor_id)
+    story = await _story_with_rejected_psi(session, actor)
+    await recompute_story_mirroring(session, story)  # M3c → qa_ready
+    story = await _refresh(session, story)
+    await recompute_story_mirroring(session, story)  # M3a → psi_review
+    story = await _refresh(session, story)
+    assert await recompute_story_mirroring(session, story) is None  # защёлка держит
+
+    await create_version(
+        session,
+        story.code,
+        actor,
+        [{"heading": "Раздел 2", "items": [{"action": "Шаг 2", "expected": "Успех"}]}],
+    )
+    story = await _refresh(session, story)
+    # вердикт «rejected» относится к v1 (review_version=1, latest=2) — M3c не срабатывает
+    rule = await recompute_story_mirroring(session, story)
+    story = await _refresh(session, story)
+    assert rule is None and story.status_key == "psi_review"
+
+    await set_manager_review(session, story.code, actor, False, "v2 тоже невоспроизводим")
+    rule = await recompute_story_mirroring(session, story)
+    story = await _refresh(session, story)
+    assert rule == "M3c" and story.status_key == "qa_ready"
+
+
+async def test_latches_cleared_on_human_transition(session, actor_id):
+    """Форс человека сбрасывает защёлки: вмешательство — новая отправная точка."""
+    from usecase.task.transition import apply_force
+
+    actor = await session.get(User, actor_id)
+    story = await _story_with_rejected_psi(session, actor)
+    await recompute_story_mirroring(session, story)  # M3c → qa_ready (защёлка записана)
+    story = await _refresh(session, story)
+    assert story.auto_latches
+
+    await apply_force(session, actor, story.code, "psi_review", "вернуть на ревизию")
+    story = await _refresh(session, story)
+    assert story.auto_latches == {}
+
+
+def test_predicate_uses_declared():
+    """Каждый предикат декларирует только существующие поля MirrorCtx:
+    по uses движок строит отпечаток фактов ребра."""
+    import dataclasses
+
+    from domain.mirroring import predicates
+    from domain.mirroring.ctx import MirrorCtx
+
+    fields = {f.name for f in dataclasses.fields(MirrorCtx)}
+    for name, p in predicates.REGISTRY.items():
+        assert set(p.uses) <= fields, f"предикат {name}: uses {p.uses} вне MirrorCtx"
+
+
+def test_edge_fingerprint_sensitive_and_stable():
+    """Отпечаток стабилен при тех же фактах и меняется при изменении любой
+    из используемых предикатами величин; неизвестное поле ctx — не ошибка."""
+    from domain.mirroring.ctx import MirrorCtx
+    from domain.mirroring.engine import edge_fingerprint
+    from domain.transition.graph import Edge
+
+    edge = Edge(
+        from_status="qa_ready",
+        to_status="psi_review",
+        runner="auto",
+        display="",
+        rule_code="M3a",
+        cond_checklist=False,
+        cond_links=False,
+        cond_artifact=False,
+        when=("psi_plan_registered_current",),
+    )
+    base = dict(
+        story_status="qa_ready",
+        children=["done"],
+        blocked_rule=None,
+        ref_version=1,
+        psi_plan_ref=1,
+        psi_doc_version=1,
+        manager_state=None,
+        manager_review_version=None,
+        manager_latest=1,
+        story_kind="story",
+    )
+    fp1 = edge_fingerprint(edge, MirrorCtx(**base))
+    fp2 = edge_fingerprint(edge, MirrorCtx(**base))
+    assert fp1 == fp2
+
+    changed = dict(base, psi_doc_version=2)
+    assert edge_fingerprint(edge, MirrorCtx(**changed)) != fp1
+
+    changed_ref = dict(base, ref_version=2)
+    assert edge_fingerprint(edge, MirrorCtx(**changed_ref)) != fp1
+
+    # вне списка uses поля отпечаток не меняют
+    other = dict(base, manager_state="approved")
+    assert edge_fingerprint(edge, MirrorCtx(**other)) == fp1

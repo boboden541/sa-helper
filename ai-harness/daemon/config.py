@@ -36,6 +36,10 @@ _DEFAULTS = {
     "daemon.stall_runs": "2",
     "daemon.question_wait_minutes": "15",
     "daemon.command_policy": "enforce",
+    # предохранитель циклов автозеркала: столько автопереходов истории за
+    # 10 минут — уведомление «mirror_flapping» (только сигнал: защёлки
+    # движка останавливают сам цикл, это контроль «а вдруг что-то ещё»)
+    "daemon.flap_window_transitions": "6",
     # глобальная папка инструментов (одна на все проекты) — приоритет ниже,
     # чем свой agent_dir агента; ключ пишет backend (usecase/settings/tools.py)
     "agents.tools_dir": "",

@@ -13,6 +13,8 @@ class MirrorCtx:
     blocked_rule: str | None = None
     ref_version: int = 1
     psi_plan_ref: int | None = None
+    psi_doc_version: int | None = None  # последняя версия документа ПСИ —
+    # вход отпечатка фактов M3a: регистрация новой версии перезаряжает ребро
     manager_state: str | None = None
     manager_review_version: int | None = None
     manager_latest: int | None = None

@@ -10,68 +10,126 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from usecase.task.transition import TransitionDenied, apply_transition
 
 
-async def recompute_story_mirroring(session: AsyncSession, story: Task) -> str | None:
-    """Возвращает правило сработавшего перехода ('M1'…) или None; один переход за вызов."""
+async def recompute_story_mirroring(
+    session: AsyncSession, story: Task, commit: bool = True
+) -> str | None:
+    """Возвращает правило сработавшего перехода ('M1'…) или None; один переход за вызов.
+
+    Защёлки (task.auto_latches): ребро не применяется повторно при тех же фактах —
+    пара «туда/обратно» с одновременно истинными условиями состояния больше не
+    гоняет историю по кругу каждый тик. Факты изменились (зарегистрирована новая
+    версия документа, поменялся состав детей) — защёлка перезаряжается и ребро
+    снова работает. Любой не-автоматический переход задачи сбрасывает защёлки
+    (transition.py) — вмешательство = новая отправная точка."""
     type_key = (
         await session.execute(sa.select(TaskType.key).where(TaskType.id == story.task_type_id))
     ).scalar_one_or_none()
     if type_key != "story":
         return None
-    children = (
-        (await session.execute(sa.select(Task.status_key).where(Task.story_id == story.id)))
-        .scalars()
-        .all()
-    )
     # ФНР-16: семантика автопереходов — данные на рёбрах (when), движок универсальный.
     # Факты для предикатов собираются в MirrorCtx пачкой (без N+1).
     from domain.mirroring.ctx import MirrorCtx
-    from domain.mirroring.engine import find_mirror_transition
+    from domain.mirroring.engine import decide_mirror, recharge_latches
+    from domain.transition.graph import load_graph
     from repository.models import Checklist, PsiDocument
 
     from usecase.story.reference import psi_plan_ref_version
     from usecase.task.transition import task_flow_version_id
 
-    plan_ref = await psi_plan_ref_version(session, story.id)
-    manager_state = manager_review_version = manager_latest = None
-    if story.status_key == "psi_review":
-        chk = (
+    fv_id = await task_flow_version_id(session, story)
+    children = (
+        (
             await session.execute(
-                sa.select(Checklist).where(Checklist.task_id == story.id, Checklist.kind == "psi")
+                sa.select(Task.status_key)
+                .where(Task.story_id == story.id)
+                .order_by(Task.status_key)
             )
-        ).scalar_one_or_none()
-        manager_latest = (
-            await session.execute(
-                sa.select(sa.func.max(PsiDocument.version)).where(PsiDocument.story_id == story.id)
-            )
-        ).scalar_one()
-        if chk:
-            manager_state = chk.manager_review_state
-            manager_review_version = chk.manager_review_version
-
+        )
+        .scalars()
+        .all()
+    )
+    # факты ревью и версии документа — при ЛЮБОМ статусе: отпечаток ребра
+    # обязан быть стабильным независимо от того, откуда его считают
+    chk = (
+        await session.execute(
+            sa.select(Checklist).where(Checklist.task_id == story.id, Checklist.kind == "psi")
+        )
+    ).scalar_one_or_none()
+    manager_latest = (
+        await session.execute(
+            sa.select(sa.func.max(PsiDocument.version)).where(PsiDocument.story_id == story.id)
+        )
+    ).scalar_one()
     ctx = MirrorCtx(
         story_status=story.status_key,
         children=list(children),
         blocked_rule=story.blocked_rule,
         ref_version=story.ref_version or 1,
-        psi_plan_ref=plan_ref,
-        manager_state=manager_state,
-        manager_review_version=manager_review_version,
+        psi_plan_ref=await psi_plan_ref_version(session, story.id),
+        psi_doc_version=manager_latest,
+        manager_state=chk.manager_review_state if chk else None,
+        manager_review_version=chk.manager_review_version if chk else None,
         manager_latest=manager_latest,
         story_kind=type_key,
     )
-    rule = await find_mirror_transition(
-        session, story, await task_flow_version_id(session, story), ctx
-    )
-    if rule is None:
+
+    graph = await load_graph(session, fv_id)
+    latches = dict(story.auto_latches or {})
+    latches = await recharge_latches(graph, ctx, latches)
+    decision = await decide_mirror(session, story, fv_id, ctx, latches)
+    if decision is None:
+        if latches != (story.auto_latches or {}):
+            story.auto_latches = latches
+            if commit:
+                await session.commit()
         return None
-    rule_code, to_status = rule
+
+    key = f"{decision.from_status}->{decision.to_status}"
+    if decision.blocked:
+        latch = latches.get(key) or {}
+        if not latch.get("notified"):
+            from repository.models import Chronicle
+
+            story.auto_latches = {**latches, key: {**latch, "notified": True}}
+            session.add(
+                Chronicle(
+                    task_id=story.id,
+                    event_type="transition",
+                    author_kind="auto",
+                    rule_code="AUTO_LATCH",
+                    message=(
+                        f"Автопереход по правилу {decision.rule_code or decision.to_status} "
+                        "отложен: факты не менялись с прошлого применения "
+                        "(защита от цикла автопереходов)"
+                    ),
+                )
+            )
+            if commit:
+                await session.commit()
+        return None
+
     try:
-        await apply_transition(
-            session, None, story.code, to_status, subject_kind="auto", rule_code=rule_code
+        task = await apply_transition(
+            session,
+            None,
+            story.code,
+            decision.to_status,
+            subject_kind="auto",
+            rule_code=decision.rule_code,
+            commit=False,
         )
     except TransitionDenied:
+        if commit:
+            await session.commit()  # защёлки/перезарядка тоже результат тика
         return None  # ребро отсутствует в версии задачи — пересчёт ничего не меняет
-    return rule_code
+    # защёлка применяется тем же коммитом, что и переход (инвариант 0021)
+    task.auto_latches = {
+        **latches,
+        key: {"fp": decision.fingerprint, "armed": False, "notified": False},
+    }
+    if commit:
+        await session.commit()
+    return decision.rule_code
 
 
 async def apply_m4(session: AsyncSession, story: Task) -> None:
@@ -98,6 +156,7 @@ async def apply_m4(session: AsyncSession, story: Task) -> None:
             f"Цикл не сходится: {story.m4_count} циклов доработки (лимит {limit}) — "
             "нужно участие человека"
         )
+        story.auto_latches = {}  # вмешательство автоматики-блокера — с чистого листа
         session.add(_chronicle(story.id, "M4", f"Автоблокировка: {story.blocked_reason}"))
     else:
         if story.status_key != "blocked":

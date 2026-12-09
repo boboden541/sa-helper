@@ -3,6 +3,9 @@
 Предикат — именованное условие `(session, task, ctx) -> bool`; реализуется один раз
 в коде (они трогают домен), КОМПОЗИЦИЯ — данные: `flow_transition.when`.
 Новый вид условия — небольшой ПР; новые комбинации существующих — конфигурация.
+
+`uses` — имена полей MirrorCtx, которые предикат читает: по ним движок строит
+отпечаток фактов ребра (защита от циклов автопереходов, engine.decide_mirror).
 """
 
 from __future__ import annotations
@@ -30,14 +33,15 @@ class Predicate:
     name: str
     description: str  # человекочитаемое — для FlowTab (ФТ-FNR16-04)
     fn: "Callable[[AsyncSession, Task, MirrorCtx], Awaitable[bool]]"
+    uses: tuple[str, ...] = ()  # поля MirrorCtx, читаемые предикатом
 
 
 REGISTRY: dict[str, Predicate] = {}
 
 
-def predicate(name: str, description: str):
+def predicate(name: str, description: str, uses: tuple[str, ...] = ()):
     def deco(fn):
-        REGISTRY[name] = Predicate(name=name, description=description, fn=fn)
+        REGISTRY[name] = Predicate(name=name, description=description, fn=fn, uses=uses)
         return fn
 
     return deco
@@ -61,42 +65,66 @@ async def satisfied(session: "AsyncSession", task: "Task", ctx, names) -> bool:
 # --- условия M1–M5 (перенос литеральных веток rules.py) -----------------------
 
 
-@predicate("children_any_active", "хотя бы один дочерний элемент в работе")
+@predicate("children_any_active", "хотя бы один дочерний элемент в работе", uses=("children",))
 async def children_any_active(session, task, ctx) -> bool:
     return any(s in CHILD_ACTIVE for s in ctx.children)
 
 
-@predicate("children_all_closed", "все дочерние задачи и баги в конечном статусе")
+@predicate(
+    "children_all_closed", "все дочерние задачи и баги в конечном статусе", uses=("children",)
+)
 async def children_all_closed(session, task, ctx) -> bool:
     return bool(ctx.children) and all(s in CHILD_CLOSED for s in ctx.children)
 
 
-@predicate("children_all_blocked", "все дочерние задачи заблокированы")
+@predicate("children_all_blocked", "все дочерние задачи заблокированы", uses=("children",))
 async def children_all_blocked(session, task, ctx) -> bool:
     return bool(ctx.children) and all(s in CHILD_BLOCKED for s in ctx.children)
 
 
-@predicate("blocked_by_children", "история заблокирована детьми (M5), а не собой")
+@predicate(
+    "blocked_by_children", "история заблокирована детьми (M5), а не собой", uses=("blocked_rule",)
+)
 async def blocked_by_children(session, task, ctx) -> bool:
     # инцидент VITRINA-1: из blocked поднимается только «детский» блокер
     return ctx.blocked_rule == "M5"
 
 
-@predicate("story_in_progress", "история находится в работе")
+@predicate("story_in_progress", "история находится в работе", uses=("story_status",))
 async def story_in_progress(session, task, ctx) -> bool:
     return ctx.story_status == "in_progress"
 
 
-@predicate("psi_plan_registered_current", "план ПСИ зарегистрирован и заверен текущим эталоном")
+@predicate(
+    "psi_plan_registered_current",
+    "план ПСИ зарегистрирован и заверен текущим эталоном",
+    uses=("psi_plan_ref", "ref_version", "psi_doc_version"),
+)
 async def psi_plan_registered_current(session, task, ctx) -> bool:
     return ctx.psi_plan_ref is not None and ctx.psi_plan_ref >= (ctx.ref_version or 1)
 
 
-@predicate("psi_manager_approved", "«ПСИ-редактор» одобрил последнюю версию документа")
+@predicate(
+    "psi_manager_approved",
+    "«ПСИ-редактор» одобрил последнюю версию документа",
+    uses=("manager_state", "manager_review_version", "manager_latest"),
+)
 async def psi_manager_approved(session, task, ctx) -> bool:
     return ctx.manager_state == "approved" and ctx.manager_review_version == ctx.manager_latest
 
 
-@predicate("psi_manager_rejected", "«ПСИ-редактор» отклонил документ (возврат составителю)")
+@predicate(
+    "psi_manager_rejected",
+    "«ПСИ-редактор» отклонил последнюю версию документа (возврат составителю)",
+    uses=("manager_state", "manager_review_version", "manager_latest"),
+)
 async def psi_manager_rejected(session, task, ctx) -> bool:
-    return ctx.manager_state == "rejected"
+    # версионный вердикт: «rejected» относится к той версии, которую ревизовали.
+    # Неверсионная форма после возврата истории составителю оставалась истинной
+    # и вместе с psi_plan_registered_current гоняла историю qa_ready↔psi_review
+    # каждый тик (вторая защита — защёлки движка, engine.decide_mirror)
+    return (
+        ctx.manager_state == "rejected"
+        and ctx.manager_review_version == ctx.manager_latest
+        and ctx.manager_latest is not None
+    )

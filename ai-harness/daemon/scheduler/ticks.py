@@ -38,6 +38,43 @@ class TicksMixin:
                 changed += 1
         return changed
 
+    async def _tick_flap_watch(self, session: AsyncSession, cfg: dict[str, str]) -> None:
+        """Предохранитель циклов автозеркала (только сигнал): автопереходов
+        истории больше порога за 10 минут — уведомление «mirror_flapping».
+        Сам цикл останавливают защёлки движка; это контроль «а вдруг защита
+        где-то обойдена» — аномалия не должна молчать в хронике (урок
+        ночных 171 автопереводов без единого алерта)."""
+        from usecase.journal.notifications import raise_event
+
+        try:
+            threshold = int(cfg.get("daemon.flap_window_transitions") or 6)
+        except ValueError:
+            threshold = 6
+        rows = (
+            await session.execute(
+                sa.text(
+                    "SELECT t.code, count(*) AS n FROM chronicle c "
+                    "JOIN task t ON t.id = c.task_id "
+                    "JOIN task_type tt ON tt.id = t.task_type_id "
+                    "WHERE c.event_type = 'transition' AND c.author_kind = 'auto' "
+                    "AND c.rule_code <> 'AUTO_LATCH' "
+                    "AND c.created_at > now() - interval '10 minutes' "
+                    "AND tt.key = 'story' "
+                    "GROUP BY t.code HAVING count(*) >= :n"
+                ),
+                {"n": threshold},
+            )
+        ).mappings()
+        for row in rows:
+            await raise_event(
+                session,
+                row["code"],
+                "mirror_flapping",
+                f"История {row['code']}: {row['n']} автопереходов за 10 минут "
+                "(порог " + str(threshold) + ") — подозрение на цикл автозеркала",
+            )
+        await session.commit()
+
     async def _tick_unblock(self, session: AsyncSession) -> int:
         """Правило AUTO_UNBLOCK: задача в blocked из-за жёстких связей возвращается
         в работу автоматически, когда последний блокер закрыт (решение владельца
