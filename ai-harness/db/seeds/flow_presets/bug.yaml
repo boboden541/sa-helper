@@ -6,19 +6,23 @@ statuses:
     entry: true
     stage_desc: "Триаж: подтверждение воспроизводимости и модерация"
   - key: todo
+    behaviors: [ensure_worktree]
     label: Готово к декомпозиции
     alias: todo
     stage_desc: "Чеклист: как воспроизвести и как исправить"
   - key: in_progress
+    behaviors: [ensure_worktree]
     label: В работе
     alias: progress
     gate: developer
     stage_desc: "Фикс по TDD; код-ревью не проводится"
   - key: qa_ready
+    behaviors: [ensure_worktree]
     label: Готово к повторному тестированию
     alias: testing
     stage_desc: "Формируется чеклист повторного тестирования"
   - key: in_testing
+    behaviors: [ensure_worktree]
     label: На тестировании
     alias: testing
     gate: tester

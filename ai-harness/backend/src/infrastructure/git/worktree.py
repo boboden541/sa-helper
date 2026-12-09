@@ -108,7 +108,22 @@ async def ensure_task_worktree(
             base = await _git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=root)
         await _git(["branch", branch, base], cwd=root)
     await _git(["worktree", "add", str(wt), branch], cwd=root)
+    _link_node_modules(root, wt)
     return wt
+
+
+def _link_node_modules(root: Path, wt: Path) -> None:
+    """node_modules в свежий worktree — симлинком из главного checkout:
+    vitest/playwright в worktree без зависимостей падают, а полный npm ci
+    на каждую задачу — минуты и сотни мегабайт. Симлинк не критичен:
+    не создался (Windows-права, нет node_modules) — агент поставит сам."""
+    src = root / "node_modules"
+    dst = wt / "node_modules"
+    try:
+        if src.is_dir() and not dst.exists() and not dst.is_symlink():
+            dst.symlink_to(src, target_is_directory=True)
+    except OSError:
+        pass  # симлинк не критичен — fallback: npm ci внутри worktree
 
 
 def worktree_code(task_code: str) -> str:

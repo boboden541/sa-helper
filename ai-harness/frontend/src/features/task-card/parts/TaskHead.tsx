@@ -98,6 +98,15 @@ export function TaskHead({ code, card, liveRun, reload }: {
                 <option key={r.repoPath ?? ''} value={r.repoPath ?? ''}>{r.label}</option>)}
             </select></span>
         )}
+        {card.repoUrl && (
+          <span className="meta-item">
+            <a href={card.repoUrl} target="_blank" rel="noreferrer" className="story-link"
+               title={'Репозиторий проекта на GitHub' + (card.branch ? ` — ветка ${card.branch} (создаётся конвейером при входе в работу; на GitHub попадёт после слияния)` : '')}>
+              <span className="code">GitHub ↗</span>
+            </a>
+            {card.branch && <span className="muted mono" style={{ marginLeft: 4 }}>{card.branch}</span>}
+          </span>
+        )}
         <span className="meta-item"><span className="lbl">Создана</span> <time>{card.createdAt?.slice(0, 16).replace('T', ' ')}</time></span>
         <span className="meta-item"><span className="lbl">Обновлена</span> <time>{card.updatedAt?.slice(0, 16).replace('T', ' ')}</time></span>
         <span className="meta-item"><TypeChip t={card.type} /></span>

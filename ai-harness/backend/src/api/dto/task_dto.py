@@ -62,6 +62,11 @@ class TaskCardOut(BaseModel):
     repo_path: str | None = Field(default=None, alias="repoPath")
     # досье постановки: каталог документов этапов анализа
     dossier_path: str | None = Field(default=None, alias="dossierPath")
+    # ссылка на GitHub/GitLab-репозиторий проекта и ветка задачи
+    # (решение владельца 09.12.2026); ветка появляется после создания
+    # worktree прогона, репо-ссылка — у git-проектов с origin
+    repo_url: str | None = Field(default=None, alias="repoUrl")
+    branch: str | None = None
     tags: list[str] = []
     agent: dict | None = None
     tokens_used: int = Field(default=0, alias="tokensUsed")

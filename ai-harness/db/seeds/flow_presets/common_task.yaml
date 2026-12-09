@@ -6,28 +6,34 @@ statuses:
     entry: true
     stage_desc: "Ожидает ручной модерации"
   - key: todo
+    behaviors: [ensure_worktree]
     label: К работе
     alias: todo
     stage_desc: "Декомпозиция: smart-чеклист разработки и контекст"
   - key: in_progress
+    behaviors: [ensure_worktree]
     label: В работе
     alias: progress
     gate: developer
     stage_desc: "Разработка по TDD, ведение чеклиста разработчика"
   - key: review_ready
+    behaviors: [ensure_worktree]
     label: Готово к ревью
     alias: review
     stage_desc: "Ревьюер готовит чеклист проверки"
   - key: in_review
+    behaviors: [ensure_worktree]
     label: На ревью
     alias: review
     gate: reviewer
     stage_desc: "Проверка кода и отчёт о ревью"
   - key: qa_ready
+    behaviors: [ensure_worktree]
     label: Готово к тестированию
     alias: testing
     stage_desc: "Формируется чеклист тестирования"
   - key: in_testing
+    behaviors: [ensure_worktree]
     label: На тестировании
     alias: testing
     gate: tester

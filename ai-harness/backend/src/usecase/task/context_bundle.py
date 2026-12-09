@@ -36,6 +36,37 @@ def _squeeze(text: str, limit: int = 4000) -> str:
     return f"{head}\n…[сокращено]…\n{tail}"
 
 
+async def dossier_line(session: AsyncSession, task: Task) -> str:
+    """Строка контекста про досье. В worktree-режиме (у задачи есть ветка и
+    одноразовый worktree) путь делает АБСОЛЮТНЫМ в главный checkout: досье —
+    gitignored-документы, относительно cwd агента они ушли бы в worktree и
+    удалялись его уборкой безвозвратно; абсолют — все агенты всех worktree
+    читают и пишут документы в одном месте, у человека они не «пропадают»."""
+    from infrastructure.paths import host_to_container, task_repo_root
+    from repository.models import Project, TaskBranch
+
+    project = await session.get(Project, task.project_id)
+    base = None
+    if project is not None and project.path:
+        tb_row = (
+            await session.execute(sa.select(TaskBranch).where(TaskBranch.task_id == task.id))
+        ).scalar_one_or_none()
+        if tb_row is not None:
+            base = host_to_container(task_repo_root(project.path, task.repo_path)).rstrip("/")
+    if base:
+        return (
+            "Досье задачи — АБСОЛЮТНЫЙ путь в главном checkout проекта "
+            "(не внутри твоего рабочего каталога!): "
+            f"{base}/{task.dossier_path} — вход своего этапа и результаты предыдущих "
+            "этапов бери в нём, свои документы пиши туда же по этому абсолютному пути"
+        )
+    return (
+        "Досье задачи (каталог документов этапов, путь относительно корня проекта): "
+        f"{task.dossier_path} — вход своего этапа и результаты предыдущих этапов бери "
+        "в нём, свои документы пиши туда же"
+    )
+
+
 async def build_context_md(session: AsyncSession, task: Task) -> str:
     # ФТ-FNR15-08.3: изоляция контекста «ПСИ-редактора» — на psi_review агент видит
     # ТОЛЬКО документ и адреса/учётки стенда. Никаких исходников, Story Delta,
@@ -71,15 +102,7 @@ async def build_context_md(session: AsyncSession, task: Task) -> str:
             if task.repo_path
             else []
         ),
-        *(
-            [
-                "Досье задачи (каталог документов этапов, путь относительно корня проекта): "
-                f"{task.dossier_path} — вход своего этапа и результаты предыдущих этапов бери "
-                "в нём, свои документы пиши туда же"
-            ]
-            if task.dossier_path
-            else []
-        ),
+        *([await dossier_line(session, task)] if task.dossier_path else []),
         f"\n## Постановка\n{_squeeze(task.description_md or '(описание пусто)', 60000)}",
     ]
 

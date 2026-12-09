@@ -65,6 +65,8 @@ export interface TaskCard {
   psiPath?: string | null
   repoPath?: string | null
   dossierPath?: string | null
+  repoUrl?: string | null
+  branch?: string | null
   tags?: string[]
   agent?: { name: string } | null
   tokensUsed?: number

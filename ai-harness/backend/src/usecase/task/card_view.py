@@ -96,6 +96,17 @@ async def build_task_card(session: AsyncSession, code: str, actor: User) -> Task
         ).scalars()
     }
 
+    # ссылка на GitHub/GitLab и ветка задачи (09.12.2026): ветка появляется
+    # с worktree прогона (ensure_worktree), ссылка — у git-проектов с origin
+    from infrastructure.git.remote import origin_web_url
+    from repository.models import TaskBranch
+
+    tb_row = (
+        await session.execute(sa.select(TaskBranch).where(TaskBranch.task_id == task.id))
+    ).scalar_one_or_none()
+    branch = tb_row.branch_name if tb_row else None
+    repo_url = await origin_web_url(session, task.project_id, task.repo_path)
+
     from api.controllers.journal.verification import card_verification
 
     from usecase.settings.command_policy import allowed_commands
@@ -120,6 +131,8 @@ async def build_task_card(session: AsyncSession, code: str, actor: User) -> Task
         psiPath=task.psi_path,
         repoPath=task.repo_path,
         dossierPath=task.dossier_path,
+        repoUrl=repo_url,
+        branch=branch,
         tokensUsed=tokens_used,
         tokensInput=tokens_in,
         tokensOutput=tokens_out,
