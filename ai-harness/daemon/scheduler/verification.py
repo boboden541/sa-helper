@@ -440,9 +440,9 @@ class VerificationMixin:
                 task_code=task.code,
             )
             if res.get("answered") and res.get("answer"):
-                text = str(res["answer"]).strip().lower()
-                allow = text.startswith("разрешить")
-                always = "всегда" in text
+                from domain.verification.command_policy import consent_verdict
+
+                allow, always = consent_verdict(str(res["answer"]))
                 if allow and always:
                     await self._remember_command(task, command)
                 return {"allow": allow, "always": always, "answer": res["answer"]}
@@ -489,9 +489,21 @@ class VerificationMixin:
         return self_check
 
     async def _command_policy_for(self, session, task, cfg) -> dict:
+        from infrastructure.stand import settings_trusted_hosts, stand_path, stand_trusted_hosts
+        from repository.models import Project
+
         from daemon.command_policy import policy_from_settings
 
-        return policy_from_settings(cfg, await self._allowed_commands(session, task.project_id))
+        hosts: set[str] = set()
+        project = await session.get(Project, task.project_id)
+        if project is not None and project.path:
+            # адреса, которые конвейер сам вручил агенту (манифест стенда):
+            # только внутренние с портом — публичные только через настройку
+            hosts |= stand_trusted_hosts(stand_path(project.path, task.repo_path))
+        hosts |= settings_trusted_hosts(cfg.get("daemon.command_trusted_hosts"))
+        return policy_from_settings(
+            cfg, await self._allowed_commands(session, task.project_id), trusted_hosts=hosts
+        )
 
 
 def _checks_payload(outcomes: list[CheckOutcome]) -> dict:

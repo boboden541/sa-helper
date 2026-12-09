@@ -247,7 +247,9 @@ async def test_bash_hook_denies_refused_and_asks_for_risky():
     assert "AI-Harness" in denied["hookSpecificOutput"]["permissionDecisionReason"]
     asked = await hook({"tool_name": "Bash", "tool_input": {"command": "git push origin x"}})
     assert asked == {} and allowed == ["git push origin x"]
-    refused_by_human = await hook({"tool_name": "Bash", "tool_input": {"command": "rm -rf build"}})
+    refused_by_human = await hook(
+        {"tool_name": "Bash", "tool_input": {"command": "rm -rf src/legacy"}}
+    )
     assert refused_by_human["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert (
         "человек не разрешил" in refused_by_human["hookSpecificOutput"]["permissionDecisionReason"]

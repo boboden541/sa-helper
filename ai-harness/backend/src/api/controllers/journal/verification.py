@@ -228,16 +228,14 @@ async def question_answer(
     if q.status != "open":
         raise ApiError(409, f"Вопрос уже закрыт ({q.status})")
     text = payload.answer.strip()
-    lowered = text.lower()
     if q.kind == "command":
         # выбор из карточки: «Разрешить» / «Разрешить всегда» / «Запретить»;
-        # произвольный текст трактуем по первому слову
-        q.allow = (
-            payload.allow
-            if payload.allow is not None
-            else lowered.startswith(("разреш", "да", "yes", "allow"))
-        )
-        q.always = bool(payload.always or "всегда" in lowered)
+        # произвольный текст трактуем по первому слову — единый разбор с демоном
+        from domain.verification.command_policy import consent_verdict
+
+        parsed_allow, parsed_always = consent_verdict(text)
+        q.allow = payload.allow if payload.allow is not None else parsed_allow
+        q.always = bool(payload.always or parsed_always)
     else:
         q.allow = None
         q.always = False

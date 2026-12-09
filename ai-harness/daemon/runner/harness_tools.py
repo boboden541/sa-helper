@@ -11,7 +11,13 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
-from domain.verification.command_policy import ALLOW, ASK, MODE_OFF, decide_with_policy
+from domain.verification.command_policy import (
+    ALLOW,
+    ASK,
+    MODE_OFF,
+    decide_with_policy,
+    normalize_command,
+)
 
 if TYPE_CHECKING:
     from daemon.runner.agent_runner import RunRequest
@@ -48,10 +54,12 @@ def harness_tools_note(req: RunRequest) -> str:
 COMMAND_POLICY_NOTE = (
     "# Политика команд\n"
     "Bash-команды проверяет программа: разрушительные (принудительный push, сброс "
-    "истории, удаление вне проекта) отклоняются; рискованные (push, публикация, "
-    "удаление, привилегии, сеть) требуют согласия человека — спроси через "
-    "mcp__harness__ask_person или попроси человека сделать это самому. Коммиты, "
-    "тесты, сборка, установка зависимостей — свободно."
+    "истории, удаление вне проекта) отклоняются; на редкие рискованные (push, "
+    "публикация, привилегии, запросы на недоверенные хосты) хук сам запросит "
+    "согласие человека в карточке задачи — ЗАПУСКАЙ команду и жди ответа хука, "
+    "ask_person для команд НЕ вызывай (чтобы не спрашивать дважды). Если человек "
+    "выбрал «Разрешить всегда» — команда и её варианты уже разрешены. Коммиты, "
+    "тесты, сборка, установка зависимостей, обращения к API стенда — свободно."
 )
 
 
@@ -188,6 +196,10 @@ def bash_hook(req: RunRequest, policy: dict):
             await req.emit("policy", text=f"запрос согласия на команду: {cmd[:200]}")
             res = await req.command_ask(cmd)
             if res.get("allow"):
+                if res.get("always"):
+                    # «всегда» действует СРАЗУ в текущем прогоне: policy-словарь
+                    # общий с decide_with_policy (замыкание хука)
+                    policy["allowed"] = list(policy.get("allowed") or []) + [normalize_command(cmd)]
                 await req.emit("policy", text=f"человек разрешил: {cmd[:200]}")
                 return {}
             reason = "человек не разрешил команду"
@@ -226,6 +238,8 @@ def attach_harness(sdk, req: RunRequest, options, fields: set[str]) -> None:
     if matcher_cls is None:
         return
     # хук ждёт согласия человека — таймаут хука не должен обрывать ожидание
+    # (wait_minutes кладёт policy_from_settings из daemon.question_wait_minutes;
+    # раньше ключа в политике не было и таймаут всегда был 16 минут)
     timeout = float(policy.get("wait_minutes") or 15) * 60 + 60
     existing = dict(getattr(options, "hooks", None) or {})
     existing["PreToolUse"] = list(existing.get("PreToolUse", [])) + [

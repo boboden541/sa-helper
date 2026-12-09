@@ -36,6 +36,12 @@ _DEFAULTS = {
     "daemon.stall_runs": "2",
     "daemon.question_wait_minutes": "15",
     "daemon.command_policy": "enforce",
+    # политика Bash-команд: настроенные списки ask/refuse (regex по строке)
+    # заменяют дефолт; доверенные хосты «host:port» (через запятую/перевод
+    # строки) — адреса, на которые curl/wget POST/PATCH не спрашивают согласия
+    "daemon.command_ask": "",
+    "daemon.command_refuse": "",
+    "daemon.command_trusted_hosts": "",
     # предохранитель циклов автозеркала: столько автопереходов истории за
     # 10 минут — уведомление «mirror_flapping» (только сигнал: защёлки
     # движка останавливают сам цикл, это контроль «а вдруг что-то ещё»)

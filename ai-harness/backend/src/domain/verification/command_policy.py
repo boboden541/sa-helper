@@ -1,10 +1,25 @@
 """Политика команд агента: безопасные проходят сами, рискованные спрашивают
 человека, разрушительные отказывают с объяснением.
 
-Заимствовано у craft-anything (стратегия согласий): решение принимает программа
-по словам команды, а не по тексту промпта; составная команда («a && b»)
-оценивается по строгой из частей; «всегда разрешать» запоминается на точную
-команду. Режим: daemon.command_policy = enforce (по умолчанию) | off.
+Решение принимает программа по разобранной команде, а не по тексту промпта.
+Составная команда («a && b; c | d») разбирается на стадии с учётом кавычек и
+heredoc; вердикт — строгий из стадий. Принципы (аудит 09.12.2026, шторм из
+219 согласий за два дня):
+
+1. Явный скрипт — это данные: «curl … | python3 -c "<разбор JSON>"» — поток
+   данных через фиксированный код; спрашивает только интерпретатор/оболочка,
+   читающий КОД из конвейера («| sh», «| python3» без -c/-m/файла/heredoc,
+   «| xargs sh»). Риск определяет граница «код или данные», не наличие пайпа.
+2. Доверенные хосты: адреса, которые конвейер сам вручил агенту (манифест
+   стенда .harness/stand.json — только внутренние адреса, обязательно с
+   портом, + настройка daemon.command_trusted_hosts). curl/wget GET/POST/
+   PATCH/PUT на доверенный хост не спрашивают; DELETE спрашивает всегда.
+3. Рекурсивное удаление разрешено только для восстановимых артефактов
+   (node_modules, dist, …) и системного temp — остальное как прежде вопрос.
+4. «Разрешить всегда» действует сразу в текущем прогоне (хук пополняет
+   policy["allowed"]) и хранится на проект (usecase/settings/command_policy).
+
+Режим: daemon.command_policy = enforce (по умолчанию) | off.
 """
 
 from __future__ import annotations
@@ -47,11 +62,10 @@ REFUSE_DEFAULT: tuple[str, ...] = (
     r"^(python|python3|node)\s+-c\s+.*shutil\.rmtree\(\s*['\"]?/",
 )
 
-# Рискованные действия: спросить человека (публикация, сеть, удаление, привилегии)
+# Рискованные действия: спросить человека (публикация, сеть с записью, привилегии)
 ASK_DEFAULT: tuple[str, ...] = (
     r"^git\s+(push|remote\s+(add|remove|set-url|rename)|tag\s+-d|stash\s+(drop|clear)|"
     r"branch\s+-[dD]|config\b.*--global|submodule\s+(deinit|update|--remote))\b",
-    r"^rm\s+-[A-Za-z]*[rR]",
     r"^rmdir\b",
     r"^docker\s+(rm|rmi|volume|system|kill|cp|network\s+rm|load|import)\b",
     r"^(sudo|chmod|chown|pkill|killall|ssh|scp|rsync|systemctl|service|launchctl)\b",
@@ -59,21 +73,55 @@ ASK_DEFAULT: tuple[str, ...] = (
     r"^pip3?\s+uninstall\b",
     r"^(npm|pnpm|yarn)\s+(unpublish|deprecate|owner)\b",
     r"^(psql|mysql|mongo|mongosh|redis-cli)\b",
-    r"^(curl|wget)\b.*(\s-X\s*(POST|PUT|DELETE|PATCH)|--request\s*(POST|PUT|DELETE|PATCH))",
-    r"^(eval|exec)\b",
+    r"^(eval|exec|source)\b",
     r"^git\s+gc\b",
     r"^git\s+filter-(branch|repo)\b",
     r"^git\s+reflog\s+expire\b",
 )
 
-# Текст, влитый в оболочку/интерпретатор конвейером: «… | sh», «… | python»
-_PIPE_TO_SHELL = re.compile(r"\|\s*(ba|z|da)?sh\b|\|\s*python3?\b|\|\s*xargs\b")
 # «скачать и выполнить» — отказ без вариантов
 _CURL_PIPE_SHELL = re.compile(r"^(curl|wget)\b.*\|\s*(ba|z|da)?sh\b", re.S)
 
-_WRAPPERS = {"nohup", "time", "nice", "env", "command", "xargs"}
+_WRAPPERS = {"nohup", "time", "nice", "env", "command"}
 _ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=\S*\s+")
+_ASSIGN_ONLY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(\S*)$")
 _OPERATORS = {"&&", "||", ";", "|", "&"}
+_VAR_RE = re.compile(r"\$\{(\w+)\}|\$(\w+)")
+_HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+
+# интерпретаторы/оболочки: граница «код или данные»
+_SHELLS = {"sh", "bash", "zsh", "dash", "fish", "ksh"}
+_INTERPRETERS = {"python", "python3", "python3.11", "node", "deno", "bun", "ruby", "perl", "php"}
+_SCRIPT_FLAGS = {"-c", "--eval", "-e", "-m", "--module", "--stdin"}
+
+# восстановимые каталоги: rm -r разрешён — артефакт пересоздаётся сборкой/тестами
+_RECYCLABLE_DIRS = frozenset(
+    {
+        "node_modules",
+        "dist",
+        "build",
+        "out",
+        "coverage",
+        "test-results",
+        "playwright-report",
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        ".vite",
+        ".turbo",
+        ".next",
+        ".cache",
+        "htmlcov",
+        ".tox",
+        "snapshots",
+        "test-output",
+        "logs",
+        "tmp",
+    }
+)
+_RECYCLABLE_SUFFIX = (".egg-info",)
+_TEMP_DIRS = ("/tmp/", "/tmp", "/var/folders/", "$TMPDIR", "${TMPDIR}", "~/tmp/")
 
 
 def normalize_command(command: str) -> str:
@@ -98,8 +146,11 @@ def _shell_tokens(text: str) -> list[str]:
 
 
 def split_compound(command: str) -> list[str]:
-    """Разбивает «a && b; c | d» на простые команды с учётом кавычек."""
-    text = command.replace("\n", " ; ")
+    """Разбивает «a && b; c | d» на простые команды с учётом кавычек.
+    Тела heredoc вырезаются ДО разбора — иначе payload разрезался на «команды»
+    и ложные REFUSE/ASK приходили из текста данных."""
+    text = _blank_heredocs(command.replace("\r", ""))
+    text = text.replace("\n", " ; ")
     try:
         tokens = _shell_tokens(text)
     except ValueError:
@@ -114,6 +165,30 @@ def split_compound(command: str) -> list[str]:
     return [" ".join(p) for p in parts if p]
 
 
+def _blank_heredocs(text: str) -> str:
+    """Тело heredoc → пустые строки; на строке-головке остаётся маркер
+    __HEREDOC__ (явный скрипт). Закрывающее слово тоже пустится."""
+    if "<<" not in text:
+        return text
+    out: list[str] = []
+    word: str | None = None
+    for line in text.split("\n"):
+        if word is None:
+            m = _HEREDOC_RE.search(line)
+            if m:
+                word = m.group(2)
+                out.append(line[: m.end()] + " __HEREDOC__")
+            else:
+                out.append(line)
+            continue
+        if line.strip().lstrip("-") == word:
+            word = None
+            out.append("")
+        else:
+            out.append("")
+    return "\n".join(out)
+
+
 def _tokens(part: str) -> list[str]:
     try:
         return shlex.split(part, posix=True)
@@ -121,8 +196,89 @@ def _tokens(part: str) -> list[str]:
         return part.split()
 
 
-def classify_simple(part: str, refuse: tuple[str, ...], ask: tuple[str, ...]) -> tuple[str, str]:
-    """Решение по одной простой команде: (вердикт, причина)."""
+def _collect_env(part: str) -> dict[str, str]:
+    """Присваивания стадии («B=http://…») — для разворота $VAR в следующих."""
+    text = normalize_command(part)
+    m = _ASSIGN_ONLY_RE.match(text)
+    return {m.group(1): m.group(2).strip("'\"")} if m else {}
+
+
+def _expand_vars(part: str, env: dict[str, str]) -> str:
+    """$VAR и ${VAR} → значения присваиваний из предыдущих стадий той же
+    команды. Неизвестная переменная остаётся как есть (доверия не будет)."""
+
+    def repl(m: re.Match) -> str:
+        name = m.group(1) or m.group(2)
+        return env.get(name, m.group(0))
+
+    return _VAR_RE.sub(repl, part)
+
+
+def _rm_operands_recyclable(operands: list[str]) -> bool:
+    """Все операнды rm -r — восстановимые каталоги/суффиксы или temp."""
+    if not operands:
+        return False
+    for op in operands:
+        name = op.rstrip("/").rsplit("/", 1)[-1].lower()
+        if op.rstrip("/").endswith(_RECYCLABLE_SUFFIX):
+            continue
+        if name in _RECYCLABLE_DIRS:
+            continue
+        if any(op.startswith(t) for t in _TEMP_DIRS):
+            continue
+        return False
+    return True
+
+
+def _curl_method(tokens: list[str]) -> str:
+    """HTTP-метод curl/wget: -X METHOD или неявные флаги данных/загрузки."""
+    for i, t in enumerate(tokens):
+        if t in ("-X", "--request") and i + 1 < len(tokens):
+            return tokens[i + 1].upper()
+    data_flags = (
+        "-d",
+        "--data",
+        "--data-raw",
+        "--data-binary",
+        "--data-urlencode",
+        "--json",
+        "-F",
+        "--form",
+        "-T",
+        "--upload-file",
+    )
+    if any(t in data_flags for t in tokens):
+        return "POST"
+    return "GET"
+
+
+def _curl_host(tokens: list[str]) -> tuple[str, int] | None:
+    """(host, port) первого http(s)/схемного адреса в curl/wget."""
+    from urllib.parse import urlparse
+
+    for t in tokens:
+        if "://" not in t:
+            continue
+        parsed = urlparse(t)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+        if not host:
+            continue
+        if port is None:
+            port = 443 if parsed.scheme == "https" else 80
+        return host, port
+    return None
+
+
+def classify_simple(
+    part: str,
+    refuse: tuple[str, ...],
+    ask: tuple[str, ...],
+    trusted_hosts: frozenset[str] | set[str] = frozenset(),
+    stdin_script_ok: bool = False,
+) -> tuple[str, str]:
+    """Решение по одной простой команде (стадия конвейера без |): (вердикт, причина).
+    stdin_script_ok — стадия питает stdin явно-скриптовым heredoc."""
     text = normalize_command(part)
     if not text:
         return ALLOW, ""
@@ -130,7 +286,6 @@ def classify_simple(part: str, refuse: tuple[str, ...], ask: tuple[str, ...]) ->
     while tokens and tokens[0] in _WRAPPERS:
         tokens = tokens[1:]
         while tokens and tokens[0].startswith("-"):
-            # флаги обёртки (env -i, xargs -n1); у xargs следующее слово — команда
             if tokens[0] in ("-n", "-P", "-I", "-s", "-d", "-E", "-e"):
                 tokens = tokens[1:]
             tokens = tokens[1:]
@@ -140,20 +295,64 @@ def classify_simple(part: str, refuse: tuple[str, ...], ask: tuple[str, ...]) ->
     # повышение привилегий: всегда вопрос человеку, а вложенная команда
     # оценивается сама и побеждает строгий вердикт (sudo rm -rf / — отказ)
     if program in ("sudo", "doas") and len(tokens) > 1:
-        inner_verdict, inner_reason = decide_command(" ".join(tokens[1:]), refuse, ask)
+        inner_verdict, inner_reason = decide_command(
+            " ".join(tokens[1:]), refuse, ask, trusted_hosts=trusted_hosts
+        )
         rank = {ALLOW: 0, ASK: 1, REFUSE: 2}
         if rank[inner_verdict] >= rank[ASK]:
             return inner_verdict, f"под {program}: {inner_reason}"
         return ASK, f"{program}: повышение привилегий — нужно согласие человека"
     # shell-обёртки: решение принимает вложенная команда
-    if program in ("sh", "bash", "zsh", "dash", "fish") and "-c" in tokens:
+    if program in _SHELLS and "-c" in tokens:
         inner = " ".join(tokens[tokens.index("-c") + 1 :]).strip().strip("'\"")
-        verdict, reason = decide_command(inner, refuse=refuse, ask=ask)
+        verdict, reason = decide_command(inner, refuse=refuse, ask=ask, trusted_hosts=trusted_hosts)
         return verdict, (f"внутри {program} -c: {reason}" if reason else "")
+    if program == "xargs" and len(tokens) > 1:
+        # поток данных в аргументы вложенной команды; опасен только
+        # «код из stdin» (xargs sh) и rm с неизвестными операндами
+        inner_program = tokens[1].rsplit("/", 1)[-1].lower()
+        if inner_program in _SHELLS or inner_program in _INTERPRETERS:
+            return ASK, "xargs передаёт аргументы оболочке/интерпретатору"
+        if inner_program == "rm":
+            return ASK, "xargs rm: операнды неизвестны заранее"
+        return classify_simple(
+            " ".join(tokens[1:]), refuse, ask, trusted_hosts, stdin_script_ok=False
+        )
     body = program + " " + " ".join(tokens[1:])
     for pattern in refuse:
         if re.search(pattern, body):
             return REFUSE, f"{program}: разрушительная команда"
+    if program in _INTERPRETERS:
+        # явный скрипт (-c/-m/файл/heredoc) — тот же вердикт, что у автономной
+        # команды: код фиксирован и виден; stdin без скрипта — код из конвейера
+        has_script = (
+            any(t in _SCRIPT_FLAGS for t in tokens)
+            or stdin_script_ok
+            or any(t not in ("-",) and not t.startswith("-") for t in tokens[1:])
+        )
+        if not has_script and not stdin_script_ok:
+            return ASK, f"{program} читает код из stdin конвейера"
+        return ALLOW, ""
+    if program in _SHELLS:
+        has_script = any(t not in ("-",) and not t.startswith("-") for t in tokens[1:])
+        if not has_script and not stdin_script_ok:
+            return ASK, f"{program} читает код из stdin конвейера"
+        return ALLOW, ""
+    if program in ("curl", "wget"):
+        method = _curl_method(tokens)
+        if method == "DELETE":
+            return ASK, "curl/wget DELETE — нужно согласие человека"
+        host_port = _curl_host(tokens)
+        if host_port is not None and f"{host_port[0]}:{host_port[1]}" in trusted_hosts:
+            return ALLOW, f"доверенный хост стенда {host_port[0]}:{host_port[1]}"
+        if method in ("POST", "PUT", "PATCH"):
+            return ASK, f"{method}-запрос на недоверенный хост"
+        return ALLOW, ""
+    if program == "rm" and any(t.startswith("-") and re.search(r"[rR]", t[1:]) for t in tokens[1:]):
+        operands = [t for t in tokens[1:] if not t.startswith("-")]
+        if _rm_operands_recyclable(operands):
+            return ALLOW, "рекурсивное удаление восстановимых артефактов"
+        return ASK, "rm -r: не восстановимые операнды"
     for pattern in ask:
         if re.search(pattern, body):
             return ASK, f"{program}: рискованная команда — нужно согласие человека"
@@ -161,34 +360,74 @@ def classify_simple(part: str, refuse: tuple[str, ...], ask: tuple[str, ...]) ->
 
 
 def decide_command(
-    command: str, refuse: tuple[str, ...] = REFUSE_DEFAULT, ask: tuple[str, ...] = ASK_DEFAULT
+    command: str,
+    refuse: tuple[str, ...] = REFUSE_DEFAULT,
+    ask: tuple[str, ...] = ASK_DEFAULT,
+    trusted_hosts: frozenset[str] | set[str] = frozenset(),
 ) -> tuple[str, str]:
-    """Решение по команде целиком: строгий из частей (refuse > ask > allow)."""
+    """Решение по команде целиком: строгий из стадий (refuse > ask > allow).
+    Присваивания переменных разворачиваются в следующих стадиях («B=http://…;
+    curl "$B/x"»). Тела heredoc не анализируются как команды; heredoc-стадия
+    считается явно-скриптовой для интерпретатора/оболочки."""
     if _CURL_PIPE_SHELL.search((command or "").strip()):
         return REFUSE, "скачивание и выполнение скрипта из сети одной командой"
+    raw_command = command or ""
+    if "`" in raw_command or "$(" in raw_command:
+        # подстановка команды (`` / $()) не разбирается по стадиям — оценка
+        # могла бы солгать: спросить, за исключением разрушительного внутри
+        # подстановки (те отказываются как прежде; ищем в середине строки —
+        # «echo `git push --force`» — это выполнение force-push). Детект по
+        # СЫРОЙ строке: normalize съедает «RESP=$» как присваивание
+        sweep = re.sub(r"[`$()]", " ", normalize_command(raw_command))
+        for pattern in refuse:
+            pat = pattern[1:] if pattern.startswith("^") else pattern
+            if re.search(pat, sweep):
+                return REFUSE, "разрушительная команда внутри подстановки"
+        return ASK, "подстановка команды внутри строки — нужно согласие человека"
+    raw = normalize_command(raw_command)
     rank = {ALLOW: 0, ASK: 1, REFUSE: 2}
     verdict, reason = ALLOW, ""
-    if _PIPE_TO_SHELL.search(command or ""):
-        verdict, reason = ASK, "конвейер вливает текст в оболочку/интерпретатор"
-    for part in split_compound(command):
-        v, r = classify_simple(part, refuse, ask)
+    env: dict[str, str] = {}
+    for stage in split_compound(command):
+        v, r = _classify_stage(stage, refuse, ask, trusted_hosts, env)
         if rank[v] > rank[verdict]:
             verdict, reason = v, r
         if verdict == REFUSE:
             break
+        env.update(_collect_env(stage))
     return verdict, reason
 
 
-def policy_from_settings(cfg: dict[str, str], allowed_commands: list[str] | None = None) -> dict:
-    """Политика из настроек демона (app_setting): режим, списки, «всегда»."""
+def _classify_stage(
+    stage: str, refuse: tuple[str, ...], ask: tuple[str, ...], trusted_hosts, env: dict[str, str]
+) -> tuple[str, str]:
+    expanded = _expand_vars(stage, env)
+    stdin_script_ok = "__HEREDOC__" in expanded
+    expanded = expanded.replace("__HEREDOC__", "")
+    return classify_simple(expanded, refuse, ask, trusted_hosts, stdin_script_ok=stdin_script_ok)
+
+
+def policy_from_settings(
+    cfg: dict[str, str],
+    allowed_commands: list[str] | None = None,
+    trusted_hosts: frozenset[str] | set[str] = frozenset(),
+) -> dict:
+    """Политика из настроек демона (app_setting): режим, списки, «всегда»,
+    доверенные хосты и время ожидания согласия (для таймаута хука)."""
     mode = (cfg.get("daemon.command_policy") or MODE_ENFORCE).strip().lower()
     refuse = _patterns(cfg.get("daemon.command_refuse"), REFUSE_DEFAULT)
     ask = _patterns(cfg.get("daemon.command_ask"), ASK_DEFAULT)
+    try:
+        wait_minutes = float(cfg.get("daemon.question_wait_minutes") or 15)
+    except ValueError:
+        wait_minutes = 15.0
     return {
         "mode": mode if mode in (MODE_ENFORCE, MODE_OFF) else MODE_ENFORCE,
         "refuse": refuse,
         "ask": ask,
         "allowed": [normalize_command(c) for c in (allowed_commands or []) if c.strip()],
+        "trusted_hosts": frozenset(trusted_hosts),
+        "wait_minutes": wait_minutes,
     }
 
 
@@ -211,15 +450,28 @@ def _patterns(value: str | None, default: tuple[str, ...]) -> tuple[str, ...]:
 
 
 def decide_with_policy(command: str, policy: dict) -> tuple[str, str]:
-    """Решение с учётом режима и списка «всегда разрешать»."""
+    """Решение с учётом режима, «всегда разрешать» и доверенных хостов."""
     if policy.get("mode") == MODE_OFF:
         return ALLOW, ""
     normalized = normalize_command(command)
     if normalized and normalized in set(policy.get("allowed") or []):
         return ALLOW, "команда разрешена навсегда для этого проекта"
     return decide_command(
-        command, tuple(policy.get("refuse") or ()), tuple(policy.get("ask") or ())
+        command,
+        tuple(policy.get("refuse") or ()),
+        tuple(policy.get("ask") or ()),
+        trusted_hosts=policy.get("trusted_hosts") or frozenset(),
     )
+
+
+def consent_verdict(text: str) -> tuple[bool, bool]:
+    """Единый разбор ответа человека на согласие (API и демон — одна семантика):
+    (allow, always). «Разрешить», «да», «yes», «allow» — разрешить;
+    «всегда» в тексте — запомнить команду."""
+    t = (text or "").strip().lower()
+    allow = t.startswith(("разреш", "да", "yes", "allow"))
+    always = "всегда" in t
+    return allow, always
 
 
 def describe(verdict: str) -> str:
