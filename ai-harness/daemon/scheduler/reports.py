@@ -51,7 +51,8 @@ class ReportMixin:
         сбой посередине оставлял «чеклист закрыт, переход не сделан».
         Возвращает True, если отчёт закоммичен (блок tasks_create применяется
         только тогда); False — задача ушла со статусу прогона, отчёт чужой."""
-        from repository.models import Chronicle, Task
+        from infrastructure.git.worktree import GitError
+        from repository.models import Chronicle, Task, TaskRun
         from usecase.task.transition import TransitionDenied, apply_transition
 
         from daemon.questions import close_open_questions
@@ -59,36 +60,81 @@ class ReportMixin:
         task = (await session.execute(sa.select(Task).where(Task.code == task.code))).scalar_one()
         # прогон закончился: его открытые вопросы закрываются (человек не отвечает в пустоту)
         await close_open_questions(session, run_id)
-        # гвард параллельного режима: задача ушла со статуса прогона (человек,
-        # сосед-агент, зеркало) — отчёт чужого статуса не применяется
+        # гвард параллельного режима: задача ушла со статуса прогона. Статус
+        # прогона берём из БД (память процесса может не иметь записи). Кем
+        # уведено — решает судьбу отчёта: автомат (действие самого агента
+        # сработало автоправило зеркала) — отчёт применяется целиком; раньше
+        # он отбрасывался и весь этап повторялся заново. Уведено человеком/
+        # сосед-агентом — отчёт сохраняется комментарием, чеклист и переход
+        # не трогаются
+        run_row = None
+        if run_id:
+            run_row = (
+                await session.execute(sa.select(TaskRun).where(TaskRun.id == str(run_id)))
+            ).scalar_one_or_none()
         run_meta = self._runs.get(str(run_id)) or {}
-        if run_meta.get("status_key") and task.status_key != run_meta["status_key"]:
-            await release_reservation(
-                session,
-                task.id,
-                run_id,
-                "interrupted",
-                "задача ушла со статуса — прогон остановлен",
-                reason_code="stale_status",
-                commit=False,
+        run_status = (run_row.status_key if run_row else None) or run_meta.get("status_key")
+        stale = bool(run_status) and task.status_key != run_status
+        if stale:
+            from daemon.scheduler.helpers import left_by_auto
+
+            stolen_by_auto = bool(run_row) and await left_by_auto(
+                session, task.id, run_row.started_at
             )
-            await session.commit()
-            return False
+            if not stolen_by_auto:
+                if report.summary_md:
+                    from repository.models import TaskComment
+
+                    session.add(
+                        TaskComment(
+                            task_id=task.id,
+                            author_id=agent.id,
+                            body=(
+                                "[незавершённый отчёт] статус задачи изменился, пока агент "
+                                f"работал на «{run_status}» — переход и чеклист не применены:\n"
+                                + report.summary_md[:3500]
+                            ),
+                        )
+                    )
+                await release_reservation(
+                    session,
+                    task.id,
+                    run_id,
+                    "interrupted",
+                    "задача ушла со статуса — прогон остановлен",
+                    reason_code="stale_status",
+                    commit=False,
+                )
+                await session.commit()
+                return False
+            session.add(
+                Chronicle(
+                    task_id=task.id,
+                    event_type="agent",
+                    author_id=agent.id,
+                    author_kind="agent",
+                    message=(
+                        "Отчёт применён post factum: задачу уведело автозеркало "
+                        f"со статуса «{run_status}» — итоги этапа сохранены"
+                    ),
+                )
+            )
+        else:
+            session.add(
+                Chronicle(
+                    task_id=task.id,
+                    event_type="agent",
+                    author_id=agent.id,
+                    author_kind="agent",
+                    message=f"Отчёт агента: {report.summary_md[:300]}",
+                )
+            )
 
         if report.dossier_path and not task.dossier_path:
             # каталог документов этапа сообщает первый агент; следующие этапы
             # получают путь в контексте прогона (не ищут его в отчётах)
             task.dossier_path = report.dossier_path
             session.add(_chronicle(task.id, "dossier", f"Досье задачи: {report.dossier_path}"))
-        session.add(
-            Chronicle(
-                task_id=task.id,
-                event_type="agent",
-                author_id=agent.id,
-                author_kind="agent",
-                message=f"Отчёт агента: {report.summary_md[:300]}",
-            )
-        )
         # артефакт этапа (ФТ-ah-38): отчёт из JSON-отчёта агента получает новую
         # версию; без записи гейт cond_artifact честно отклонял переход — агент
         # делал работу, отчёт терялся (дефект 29.10.2026, нашли на AH-130)
@@ -124,6 +170,21 @@ class ReportMixin:
             )
         await self._apply_relations(session, task, report)
         await self._apply_checklist_updates(session, task, report)
+
+        if stale:
+            # уведено автоматом: артефакт/связи/чеклист применены выше,
+            # переход не делается — статус уже другой; попытка не сжигается
+            await release_reservation(
+                session,
+                task.id,
+                run_id,
+                "success",
+                "задачу уведело автозеркало — отчёт применён",
+                reason_code="stale_status",
+                commit=False,
+            )
+            await session.commit()
+            return True
 
         if report.outcome_code == "soft_turns":
             # плановая смена сессии: не дефект и не вина агента — попытку не
@@ -168,6 +229,30 @@ class ReportMixin:
                     graph, task.status_key, to, subject, await load_gate_data(session, task)
                 )
                 if not decision.allowed:
+                    # ребро исполняет автомат: агент сделал своё дело, переход
+                    # выполнит автозеркало. Отказ здесь сжигал попытку и
+                    # повторял этап целиком (декомпозитор историй предлагал
+                    # todo→in_progress, не зная, что ребро — auto). Для истории
+                    # пересчитываем зеркало прямо сейчас; не-истории остаётся
+                    # честный отказ (auto-рёбра с when живут на историях)
+                    if decision.code == "RUNNER_AGENT":
+                        edge = graph.edge(task.status_key, to)
+                        if edge is not None and edge.runner == "auto":
+                            from usecase.story.mirror import recompute_story_mirroring
+                            from usecase.story.reference import is_story
+
+                            if await is_story(session, task):
+                                await recompute_story_mirroring(session, task)
+                                await self._finish_staying(
+                                    session,
+                                    task,
+                                    cfg,
+                                    run_id,
+                                    "success",
+                                    "переход по auto-ребру выполнит автомат",
+                                    None,
+                                )
+                                return True
                     raise TransitionDenied(decision.reason, code=decision.code)
                 if to == "done" and task.task_type_id:
                     await self._merge_before_done(session, task)
@@ -176,6 +261,40 @@ class ReportMixin:
                 task = await apply_transition(
                     session, agent, task.code, to, comment=report.summary_md[:500], commit=False
                 )
+            except GitError as err:
+                # конфликт/грязная копия при слиянии: повтор бессмыслен, а
+                # ретрай-лестница жгла попытки и повторяла весь этап каждый
+                # раз — сразу блокируем с причиной для человека
+                from usecase.journal.notifications import raise_event
+                from usecase.task.transition import apply_blocked
+
+                await apply_blocked(
+                    session,
+                    task,
+                    agent,
+                    f"Слияние ветки задачи не удалось: {str(err)[:400]}",
+                    subject_kind="auto",
+                    rule_code="MERGE_FAILED",
+                    commit=False,
+                )
+                await raise_event(
+                    session,
+                    task.code,
+                    "merge_conflict",
+                    f"{task.code}: слияние ветки задачи не удалось — требуется участие человека",
+                    str(err)[:500],
+                )
+                await release_reservation(
+                    session,
+                    task.id,
+                    run_id,
+                    "blocked",
+                    str(err)[:500],
+                    reason_code="merge_failed",
+                    commit=False,
+                )
+                await session.commit()
+                return True
             except TransitionDenied as denied:
                 task.retry_count += 1
                 session.add(_chronicle(task.id, "engine", f"Переход отклонён: {denied.reason}"))
@@ -483,11 +602,12 @@ class ReportMixin:
             await s.commit()
 
     async def _merge_before_done(self, session, task) -> None:
-        """Слияние перед done (ФТ-ah-37); конфликт -> TransitionDenied (далее ретрай-лестница)."""
-        from infrastructure.git.worktree import GitError, merge_task_branch
+        """Слияние перед done (ФТ-ah-37). GitError (конфликт, грязная копия)
+        уходит вызывающему — тот блокирует задачу MERGE_FAILED вместо сжигания
+        попытки на ретрай-лестнице."""
+        from infrastructure.git.worktree import merge_task_branch
         from infrastructure.paths import host_to_container
         from repository.models import Project
-        from usecase.task.transition import TransitionDenied
 
         project = await session.get(Project, task.project_id)
         # ФТ-FNR15-09, сценарий А: корень проекта — контейнер репозиториев (не git).
@@ -508,46 +628,46 @@ class ReportMixin:
             )
             await session.commit()
             return
-        try:
-            # путь проекта в БД хранится как на хосте; git-операции идут в контейнере
-            git_info = await merge_task_branch(
-                host_to_container(project.path),
-                task.code,
-                project.base_branch,
-                repo_path=task.repo_path,
-                # ФТ-FNR15-09, сценарий Б: документация конвейера не блокирует слияние
-                keep_paths=[task.psi_path or "", ".harness"],
+        # путь проекта в БД хранится как на хосте; git-операции идут в контейнере
+        git_info = await merge_task_branch(
+            host_to_container(project.path),
+            task.code,
+            project.base_branch,
+            repo_path=task.repo_path,
+            # ФТ-FNR15-09, сценарий Б: документация конвейера не блокирует слияние
+            keep_paths=[task.psi_path or "", ".harness"],
+        )
+        if git_info.get("skipped") == "no_branch":
+            # ветки нет: разработка велась в основной ветке (общий checkout) —
+            # раньше это падало «not something we can merge» и повторяло этап
+            session.add(
+                _chronicle(
+                    task.id,
+                    "agent",
+                    "Слияние не требуется: у задачи нет ветки task/ — работа в основной ветке",
+                )
             )
-            if git_info:
-                # строка task_branch обязана существовать: раньше строку
-                # создавала только legacy-миграция (анализ 06.11 — «story git
-                # delta» была мёртва); теперь upsert и при слиянии
-                await self._upsert_task_branch(session, project, task)
-                from repository.models import TaskBranch
+            await session.commit()
+            return
+        if git_info:
+            # строка task_branch обязана существовать: раньше строку
+            # создавала только legacy-миграция (анализ 06.11 — «story git
+            # delta» была мёртва); теперь upsert и при слиянии
+            await self._upsert_task_branch(session, project, task)
+            from repository.models import TaskBranch
 
-                tb = (
-                    await session.execute(
-                        sa.select(TaskBranch).where(TaskBranch.task_id == task.id)
-                    )
-                ).scalar_one()
-                tb.head_commit = git_info.get("head_commit") or tb.head_commit
-                tb.diff_stats = git_info.get("diff_stats") or tb.diff_stats
-                merge_commit = git_info.get("merge_commit")
-                # None = «уже смёржено» — метаданные прошлого слияния не
-                # перезаписываем (иначе приходил чужой HEAD базы)
-                if merge_commit:
-                    tb.merge_commit = merge_commit
-                    tb.merged_at = sa.func.now()
-                await session.commit()
-        except GitError as err:
-            # str(GitError) уже включает stderr (диагностика шторма 29.10)
-            text = str(err)
-            if "не чиста" in text:
-                raise TransitionDenied(f"{text} Автомат повторит слияние.", status_code=200)
-            raise TransitionDenied(
-                f"Слияние не выполнено: {text} — распутайте вручную, автомат повторит.",
-                status_code=200,
-            )
+            tb = (
+                await session.execute(sa.select(TaskBranch).where(TaskBranch.task_id == task.id))
+            ).scalar_one()
+            tb.head_commit = git_info.get("head_commit") or tb.head_commit
+            tb.diff_stats = git_info.get("diff_stats") or tb.diff_stats
+            merge_commit = git_info.get("merge_commit")
+            # None = «уже смёржено» — метаданные прошлого слияния не
+            # перезаписываем (иначе приходил чужой HEAD базы)
+            if merge_commit:
+                tb.merge_commit = merge_commit
+                tb.merged_at = sa.func.now()
+            await session.commit()
         # уборка: чистый worktree после слияния больше не нужен (ветка сохраняется)
         try:
             from infrastructure.git.worktree import cleanup_task_worktree

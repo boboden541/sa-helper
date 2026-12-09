@@ -149,3 +149,15 @@ async def test_merge_non_repo_clear_error(tmp_path):
         await merge_task_branch(str(empty), "AH-99", "main")
     assert "не является git-репозиторием" in str(ei.value)
     assert "не чиста" not in str(ei.value)
+
+
+async def test_merge_without_branch_is_skipped(repo):
+    """Ветки задачи нет (разработка велась в основной ветке общего checkout):
+    слияние честно пропускается — раньше отсутствие ветки падало
+    «not something we can merge» и сжигало попытку тестирования."""
+    result = await merge_task_branch(str(repo), "AH-77", "main")
+    assert result.get("skipped") == "no_branch"
+    # грязная копия при отсутствии ветки: решает ветка, грязь не мешает пропуску
+    (repo / "README.md").write_text("human edits\n", encoding="utf-8")
+    result = await merge_task_branch(str(repo), "AH-77", "main")
+    assert result.get("skipped") == "no_branch"

@@ -142,6 +142,24 @@ async def _tracked_status_clean(root, keep_paths: list[str] | None = None) -> bo
     return True
 
 
+async def _tracked_dirty_paths(root, keep_paths: list[str] | None = None) -> list[str]:
+    """Пути изменённых отслеживаемых файлов (для причины отказа слияния):
+    человек должен видеть ЧТО именно мешает, а не искать по «не чиста»."""
+    try:
+        status = await _git(["status", "--porcelain", "--untracked-files=no"], cwd=root)
+    except GitError:
+        return []
+    keep = tuple(p.rstrip("/") for p in (keep_paths or []) if p)
+    out: list[str] = []
+    for line in status.splitlines():
+        path = line[3:].strip().strip('"')
+        parts = [q.strip().strip('"') for q in path.split(" -> ")] if " -> " in path else [path]
+        if all(any(q == k or q.startswith(k + "/") for k in keep) for q in parts):
+            continue
+        out.append(path)
+    return out
+
+
 async def merge_task_branch(
     project_path: str,
     task_code: str,
@@ -150,18 +168,38 @@ async def merge_task_branch(
     keep_paths: list[str] | None = None,
 ) -> dict[str, str | dict | None]:
     """Слияние task/<code> в базовую перед done; конфликт → GitError (→ blocked).
-    Возвращает словарь с head_commit, merge_commit, diff_stats (ФТ-FNR14-03)."""
+    Возвращает словарь с head_commit, merge_commit, diff_stats (ФТ-FNR14-03).
+    Ветки задачи нет → {"skipped": "no_branch"}: работа велась в основной
+    ветке (общий checkout), сливать нечего — раньше отсутствие ветки падало
+    «not something we can merge» и сжигало попытку тестирования."""
     root = Path(task_repo_root(project_path, repo_path))
     branch = f"task/{task_code}"
-    # Слияние идёт в живой checkout человека — сначала проверяем чистоту
+    # не-репозиторий — честная диагностика до ветки и чистоты: «не репозиторий»
+    # ≠ «не чиста» (VITRINA-1: каталог без .git маскировался под грязную копию)
+    try:
+        await _git(["rev-parse", "--git-dir"], cwd=root)
+    except GitError as err:
+        raise GitError(f"Каталог {root} не является git-репозиторием: {err}") from None
+    exists = ""
+    try:
+        exists = await _git(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=root)
+    except GitError:
+        exists = ""
+    if not exists.strip():
+        return {"skipped": "no_branch"}
+    # Слияние идёт в живой checkout человека — проверяем чистоту
     # отслеживаемых файлов: грязная рабочая копия превращала checkout/merge
     # в ложный «конфликт слияния» и сжигала попытки без вины агента
     # (анализ 30.10.2026). Untracked (в т.ч. .harness/worktrees внутри репо)
     # грязью не считаем.
     if not await _tracked_status_clean(root, keep_paths=keep_paths):
+        dirty = await _tracked_dirty_paths(root, keep_paths)
+        listing = ", ".join(dirty[:5])
+        more = f" (и ещё {len(dirty) - 5})" if len(dirty) > 5 else ""
         raise GitError(
-            "Рабочая копия проекта не чиста — закоммитьте или уберите "
-            "изменения, автомат повторит слияние"
+            "Рабочая копия проекта не чиста"
+            + (f": {listing}{more}" if listing else "")
+            + " — закоммитьте или уберите изменения, автомат повторит слияние"
         )
     # слияние через временный checkout базовой ветки в основном репозитории.
     # Мультирепозиторий: базовой ветки проекта может не быть в целевом репо

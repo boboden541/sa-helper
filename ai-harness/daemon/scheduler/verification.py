@@ -285,21 +285,28 @@ class VerificationMixin:
                 fresh = (
                     await s.execute(sa.select(type(task)).where(type(task).id == task.id))
                 ).scalar_one()
-                await self._record_checks(s, fresh.id, run_id, outcomes, origin="daemon")
-                if outcomes:
-                    passed_n = sum(1 for o in outcomes if o.passed and not o.unknowns)
-                    failed = [o.title for o in outcomes if not (o.passed and not o.unknowns)]
-                    if failed:
-                        session_msg = (
-                            f"Проверки: пройдено {passed_n}/{len(outcomes)}; не пройдено: "
-                            + ", ".join(failed[:6])
-                        )
-                    else:
-                        session_msg = f"Проверки: пройдено {len(outcomes)}/{len(outcomes)}"
-                    s.add(_chronicle(fresh.id, "agent", session_msg))
-                await self._record_claims(s, fresh, run_id, report, cwd)
+                # статус ушёл во время прогона: проверки и claims чужого статуса
+                # не пишем — «последняя пачка» гейтит переход на новом статусе
+                # и заблокировала бы чужую работу; неизвестности пишем всегда
+                # (знание о пробелах постановки не привязано к статусу)
+                status_left = fresh.status_key != status_key
+                if not status_left:
+                    await self._record_checks(s, fresh.id, run_id, outcomes, origin="daemon")
+                    if outcomes:
+                        passed_n = sum(1 for o in outcomes if o.passed and not o.unknowns)
+                        failed = [o.title for o in outcomes if not (o.passed and not o.unknowns)]
+                        if failed:
+                            session_msg = (
+                                f"Проверки: пройдено {passed_n}/{len(outcomes)}; не пройдено: "
+                                + ", ".join(failed[:6])
+                            )
+                        else:
+                            session_msg = f"Проверки: пройдено {len(outcomes)}/{len(outcomes)}"
+                        s.add(_chronicle(fresh.id, "agent", session_msg))
+                    await self._record_claims(s, fresh, run_id, report, cwd)
                 await self._record_unknowns(s, fresh, run_id, report)
-                await self._record_stall(s, fresh, fp, report, outcomes)
+                if not status_left:
+                    await self._record_stall(s, fresh, fp, report, outcomes)
                 await s.commit()
         except Exception:  # noqa: BLE001 — оракулы не должны ронять отчёт
             import logging

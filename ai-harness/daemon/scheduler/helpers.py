@@ -129,6 +129,29 @@ async def task_id_by_code(session, code):
     return (await session.execute(sa.select(Task.id).where(Task.code == code))).scalar_one()
 
 
+async def left_by_auto(session: AsyncSession, task_id, since) -> bool:
+    """Задачу уведено со статуса АВТОМАТОМ после момента `since`: есть хотя бы
+    один переход и все переходы сделаны субъектом auto (человек или сосед-агент
+    → False). Решает судьбу отчёта прогона, чей статус истёк: авто-увод —
+    действие самого агента сработало автоправило, отчёт применяется."""
+    from repository.models import Chronicle
+
+    kinds = (
+        (
+            await session.execute(
+                sa.select(Chronicle.author_kind).where(
+                    Chronicle.task_id == task_id,
+                    Chronicle.event_type.in_(("transition", "force")),
+                    Chronicle.created_at > since,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return bool(kinds) and all(k == "auto" for k in kinds)
+
+
 def blocked_reason_from_summary(summary: str, limit: int = 500) -> str:
     """Причина блокировки для карточки: агент начинает summary с отчёта о работе,
     а причину блокировки пишет в КОНЦЕ (VITRINA-37: «Итог: …» обрезалось ровно
