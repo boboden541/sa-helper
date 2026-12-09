@@ -341,13 +341,23 @@ class ReportMixin:
                 )
                 await session.commit()
                 return True
-            task.retry_count += 1
+            if report.outcome_code != "timeout_start":
+                task.retry_count += 1
             # run_id обязателен: легаси-вызов без него закрывает ВСЕ активные
             # прогоны задачи — в параллельной матрице гасил строку живого соседа
-            # и снимал резерв до его завершения (анализ 06.11.2026). А
-            # reason_code="no_transition" — честный код для bypass-запроса.
+            # и снимал резерв до его завершения (анализ 06.11.2026).
+            # reason_code — точный исход раннера (timeout_start/timeout_work/
+            # turns_limit/no_report): по нему resume и targeted-retry решают
+            # (раньше всё писалось generic-ом no_transition, и resume молча
+            # не находил обрывов для продолжения сессии)
             await self._finish_staying(
-                session, task, cfg, run_id, "failed", report.summary_md[:500], "no_transition"
+                session,
+                task,
+                cfg,
+                run_id,
+                "failed",
+                report.summary_md[:500],
+                report.outcome_code or "no_transition",
             )
             return True
 

@@ -212,10 +212,47 @@ def bash_hook(req: RunRequest, policy: dict):
                 "permissionDecision": "deny",
                 "permissionDecisionReason": (
                     f"AI-Harness: {reason}. Разрушительные команды выполняет человек "
-                    "сам; для рискованных попросите согласия инструментом ask_person."
+                    "сам; рискованные команды хук отправит на согласие сам."
                 ),
             }
         }
+
+    return hook
+
+
+def turn_guard_hook(req: RunRequest, threshold: int, soft: int):
+    """Хук PreToolUse на ВСЕ инструменты (matcher ".*"): счёт вызовов; на пороге
+    (~80 % мягкого лимита) — ОДИН deny с требованием зафиксировать прогресс и
+    вернуть отчёт. Раньше сессия обрывалась лимитом без предупреждения и
+    исследование (30–86 минут чтения) умирало без единого артефакта."""
+
+    async def hook(input_data, tool_use_id=None, context=None):
+        data = input_data if isinstance(input_data, dict) else {}
+        tool_name = str(data.get("tool_name") or "")
+        if tool_name.startswith("mcp__harness__"):
+            return {}  # инструменты конвейера не блокируем: отчёт и проверки — ими
+        state = req.turn_state
+        state["calls"] = int(state.get("calls") or 0) + 1
+        if state["calls"] == threshold and not state.get("warned"):
+            state["warned"] = True
+            await req.emit(
+                "system",
+                text=f"предупреждение о лимите ходов: {state['calls']} вызовов инструментов "
+                f"(мягкий лимит {soft})",
+            )
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": (
+                        f"AI-Harness: сессия близка к лимиту ходов ({state['calls']} из {soft}). "
+                        "Зафиксируйте прогресс СЕЙЧАС: запишите находки в досье задачи, "
+                        "закоммитьте работу, закройте выполненные пункты чеклиста и верните "
+                        "итоговый отчёт — на дальнейшие инструменты места почти нет."
+                    ),
+                }
+            }
+        return {}
 
     return hook
 
@@ -232,17 +269,28 @@ def attach_harness(sdk, req: RunRequest, options, fields: set[str]) -> None:
             f"mcp__harness__{n}" for n in names
         ]
     policy = req.command_policy
-    if not policy or policy.get("mode") == MODE_OFF or "hooks" not in fields:
-        return  # без политики (легаси-вызов) хук не крепится
+    policy_active = bool(policy) and policy.get("mode") != MODE_OFF
+    if (not policy_active and not req.soft_turns) or "hooks" not in fields:
+        return  # без политики и лимита ходов хуки не крепятся (легаси-вызов)
     matcher_cls = getattr(sdk, "HookMatcher", None)
     if matcher_cls is None:
         return
-    # хук ждёт согласия человека — таймаут хука не должен обрывать ожидание
-    # (wait_minutes кладёт policy_from_settings из daemon.question_wait_minutes;
-    # раньше ключа в политике не было и таймаут всегда был 16 минут)
-    timeout = float(policy.get("wait_minutes") or 15) * 60 + 60
     existing = dict(getattr(options, "hooks", None) or {})
-    existing["PreToolUse"] = list(existing.get("PreToolUse", [])) + [
-        matcher_cls(matcher="Bash", hooks=[bash_hook(req, policy)], timeout=timeout)
-    ]
+    if policy_active:
+        # хук ждёт согласия человека — таймаут хука не должен обрывать ожидание
+        # (wait_minutes кладёт policy_from_settings из daemon.question_wait_minutes;
+        # раньше ключа в политике не было и таймаут всегда был 16 минут)
+        timeout = float(policy.get("wait_minutes") or 15) * 60 + 60
+        existing["PreToolUse"] = list(existing.get("PreToolUse", [])) + [
+            matcher_cls(matcher="Bash", hooks=[bash_hook(req, policy)], timeout=timeout)
+        ]
+    if req.soft_turns:
+        # предупреждение о близости лимита ходов — matcher ".*" явно (SDK шлёт
+        # null для отсутствующего matcher, схема CLI ожидает строку)
+        threshold = max(1, int(req.soft_turns * 0.8))
+        existing["PreToolUse"] = list(existing["PreToolUse"]) + [
+            matcher_cls(
+                matcher=".*", hooks=[turn_guard_hook(req, threshold, req.soft_turns)], timeout=30
+            )
+        ]
     options.hooks = existing

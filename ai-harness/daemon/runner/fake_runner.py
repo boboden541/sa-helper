@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import asyncio
 
-from daemon.runner.agent_runner import RunReport, RunRequest, _build_prompt
+from daemon.runner.agent_runner import RunRequest, _build_prompt
+from daemon.runner.report_contract import RunReport
 
 
 class FakeRunner:

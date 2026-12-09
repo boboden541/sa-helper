@@ -138,7 +138,9 @@ class LaunchMixin:
                         _TR.task_id.in_([row.Task.id for row in rows]),
                         sa.or_(
                             _TR.reason_code.is_(None),
-                            _TR.reason_code.notin_(("soft_turns", "stale_status")),
+                            # timeout_start не сжигает попытку (reports.py) —
+                            # и бюджет прогонов задачи его не считает
+                            _TR.reason_code.notin_(("soft_turns", "stale_status", "timeout_start")),
                         ),
                         sa.or_(_T.runs_reset_at.is_(None), _TR.started_at > _T.runs_reset_at),
                     )
