@@ -10,6 +10,7 @@ import datetime as dt
 import logging
 
 import sqlalchemy as sa
+from domain.transition.engine import UNKNOWNS_OPEN
 from repository.models import TaskRun
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -163,21 +164,100 @@ def blocked_reason_from_summary(summary: str, limit: int = 500) -> str:
     return "…" + reason[-(limit - 1) :]
 
 
-def targeted_retry_block(denied_reason: str | None, open_items: list[dict]) -> str | None:
+def targeted_retry_block(
+    denied_reason: str | None, open_items: list[dict], denial_code: str | None = None
+) -> str | None:
     """Блок «прицельный перепрогон» для контекста: прошлый прогон упёрся в
-    чеклист-гейт — следующий агент верифицирует только открытое, не повторяет
-    полный регресс (экономия: 50 мин и ~11М кэша на повтор)."""
-    if not (denied_reason and open_items):
+    гейт — следующий агент устраняет ТОЛЬКО причину отказа, не повторяет
+    подтверждённое (экономия: десятки минут и мегакэш на повтор этапа).
+    Чеклист-коды получают перечень открытых пунктов; остальные — указание
+    работать по причине отказа."""
+    if not denied_reason:
         return None
-    lines = [f"{it['kind']}#{it['position']}: {it['text']} ({it['status']})" for it in open_items]
-    return (
+    head = (
         "## Прицельный перепрогон (важно)\n"
         f"Прошлый прогон выполнил работу, но переход отклонён гейтом: {denied_reason}.\n"
-        f"Единственное препятствие — открытые пункты чеклиста:\n"
+    )
+    if denial_code == UNKNOWNS_OPEN:
+        return (
+            head + "Закрой перечисленные неизвестности по id (unknowns отчёта со "
+            "status=resolved и resolution — чем закрыта каждая) или объясни в "
+            "claims, почему препятствие устранено; подтверждённое не повторяй."
+        )
+    if not open_items:
+        if not denial_code:
+            return None
+        return (
+            head + "Работа этапа уже сделана (отчёт и артефакт — выше в контексте): "
+            "устрани ТОЛЬКО причину отказа и предложи переход снова. Полный "
+            "регресс, перечитывание кода и повтор прогонов не нужны — "
+            "подтверждённое прошлым прогоном не переделывай."
+        )
+    lines = [f"{it['kind']}#{it['position']}: {it['text']} ({it['status']})" for it in open_items]
+    return (
+        head
+        + "Единственное препятствие — открытые пункты чеклиста:\n"
         + "\n".join(f"- {line}" for line in lines)
         + "\nВерифицируй ТОЛЬКО эти пункты (полный регресс не повторяй — он уже "
         "пройден прошлым прогоном), закрой их в checklist_updates и предложи переход."
     )
+
+
+# коды отказов гейтов, при которых повторный прогон получает прицельный блок
+# (строки «checklist…» — три чеклист-кода; остальные — домен/оракулы)
+GATE_RETRY_CODES = frozenset(
+    {
+        "checklist_not_closed",
+        "checklist_failed",
+        "checklist_not_created",
+        "links_blocked",
+        "psi_failed",
+        "plan_stale",
+        "artifact_missing",
+        "check_failed",
+        "evidence_mismatch",
+        "unknowns_open",
+        "runner_agent",
+    }
+)
+
+
+async def handoff_lines(session: AsyncSession, run_id: str, limit: int = 20) -> list[str]:
+    """Строки handoff-блока: последние действия прогона С КОМАНДАМИ — для Bash
+    берётся команда из data.input.command, для Edit/Write — file_path (раньше
+    в handoff уходили голые имена инструментов, и продолжать было не с чего)."""
+    rows = (
+        (
+            await session.execute(
+                sa.text(
+                    "SELECT kind, left(coalesce(text,''),300) AS txt, data "
+                    "FROM task_run_log "
+                    "WHERE run_id = :r AND kind IN ('tool', 'thinking') "
+                    "AND coalesce(text, '') <> '' "
+                    "ORDER BY seq DESC LIMIT :n"
+                ),
+                {"r": str(run_id), "n": limit},
+            )
+        )
+        .mappings()
+        .all()
+    )
+    lines: list[str] = []
+    for row in reversed(rows):
+        kind, txt = row["kind"], (row["txt"] or "").strip()
+        detail = ""
+        if kind == "tool":
+            data = row.get("data") or {}
+            inp = data.get("input") or {}
+            if isinstance(inp, dict):
+                command = inp.get("command")
+                path = inp.get("file_path") or inp.get("path")
+                if command:
+                    detail = f": {str(command)[:280]}"
+                elif path:
+                    detail = f": {str(path)[:280]}"
+        lines.append(f"- [{kind}] {txt}{detail}"[:400])
+    return lines
 
 
 def _chronicle(task_id, rule: str, message: str):
@@ -207,31 +287,18 @@ _HANDOFF_HEADLINES = {
 async def write_handoff_comment(maker, task_id, agent_id, run_id, headline: str) -> bool:
     """[handoff]-комментарий в карточку от имени агента: сессия кончилась без
     отчёта — следующий агент и человек видят по карточке, на чём остановились.
-    Источник — хвост лога прогона (те же события, что уходят в handoff-блок
-    контекста следующей сессии). Пустой лог (агент не начал работать) —
+    Источник — хвост лога прогона, тот же форматтер, что у handoff-блока
+    контекста (с командами). Пустой лог (агент не начал работать) —
     комментария нет: нечего докладывать. True — комментарий записан."""
     from repository.models import TaskComment
 
     async with maker() as s:
-        rows = (
-            (
-                await s.execute(
-                    sa.text(
-                        "SELECT kind, left(coalesce(text,''),160) AS txt FROM task_run_log "
-                        "WHERE run_id = :r AND kind IN ('tool', 'thinking') "
-                        "AND coalesce(text, '') <> '' ORDER BY seq DESC LIMIT 8"
-                    ),
-                    {"r": str(run_id)},
-                )
-            )
-            .mappings()
-            .all()
-        )
-        if not rows:
+        lines = await handoff_lines(s, str(run_id), limit=8)
+        if not lines:
             return False
-        lines = [f"[handoff] {headline}. Последние действия сессии:"]
-        lines += [f"- [{r['kind']}] {r['txt']}" for r in reversed(rows)]
-        lines.append("Следующий прогон продолжит с этого места.")
-        s.add(TaskComment(task_id=task_id, author_id=agent_id, body="\n".join(lines)[:4000]))
+        body = [f"[handoff] {headline}. Последние действия сессии:"]
+        body += lines
+        body.append("Следующий прогон продолжит с этого места.")
+        s.add(TaskComment(task_id=task_id, author_id=agent_id, body="\n".join(body)[:4000]))
         await s.commit()
         return True

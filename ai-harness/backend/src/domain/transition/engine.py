@@ -65,6 +65,10 @@ class GateData:
     failed_checks: tuple[tuple[str, str], ...] = ()  # (check, title)
     mismatched_claims: int = 0
     open_unknowns: int = 0
+    # образцы открытых неизвестностей «id: текст» — в причине отказа агенту
+    # (число без записей нельзя было закрыть: полный текст для хэша агент
+    # не видел, и «открытых: 3» висели вечно через 5 прогонов)
+    unknown_samples: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -204,10 +208,17 @@ def check_edge(
                 code=EVIDENCE_MISMATCH,
             )
     if target == "done" and gates.open_unknowns:
+        samples = "; ".join(gates.unknown_samples[:3])
+        more = (
+            f" (и ещё {gates.open_unknowns - len(gates.unknown_samples)})"
+            if gates.open_unknowns > len(gates.unknown_samples)
+            else ""
+        )
         return Decision(
             False,
-            f"открыты неизвестности высокой важности: {gates.open_unknowns} — "
-            "закрой их доказательствами (unknowns отчёта со status=resolved) "
+            "открыты неизвестности высокой важности: "
+            f"{gates.open_unknowns} — {samples}{more}. Закрой по id (unknowns "
+            "отчёта со status=resolved и resolution — чем закрыта запись) "
             "или снимет человек в карточке",
             code=UNKNOWNS_OPEN,
         )

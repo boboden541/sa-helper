@@ -63,7 +63,10 @@ async def test_create_tasks_tool_creates_children(_test_db):
     cb = await _create_tasks_cb(_test_db, code, agent_id)
     req = RunRequest(task_code=code, context_md="c", create_tasks=cb)
     tool, names = _tool(req)
-    assert names == ["create_tasks"], "колбэк один — только он и подключён"
+    assert "create_tasks" in names, "колбэк create_tasks подключён"
+    assert names == ["create_tasks", "verify_claims"], (
+        "колбэки + самопроверка claims (общий инструмент конвейера)"
+    )
     out = await tool(
         {
             "tasks": [

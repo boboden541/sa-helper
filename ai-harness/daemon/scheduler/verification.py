@@ -174,10 +174,50 @@ class VerificationMixin:
 
             items = parse_unknowns(items)
         for item in items:
+            item_hash = item.get("question_hash") or ""
+            if not item_hash and item.get("id"):
+                if item.get("status") != "resolved":
+                    continue  # id без закрытия — нечего применять
+                # закрытие по короткому id (U-xxxxxxxx из контекста/отказа):
+                # агент не мог воспроизвести полный текст записи для хэша
+                # закрытие по короткому id (U-xxxxxxxx из контекста/отказа):
+                # агент не мог воспроизвести полный текст записи для хэша
+                prefix = str(item["id"]).removeprefix("U-")
+                matches = (
+                    (
+                        await session.execute(
+                            sa.select(Unknown)
+                            .where(
+                                Unknown.task_id == task.id,
+                                Unknown.question_hash.like(prefix + "%"),
+                            )
+                            .limit(2)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                if len(matches) == 1:
+                    item = {**item, "question_hash": matches[0].question_hash}
+                    item_hash = matches[0].question_hash
+                else:
+                    session.add(
+                        _chronicle(
+                            task.id,
+                            "agent",
+                            f"Неизвестность {item['id']}: "
+                            + (
+                                "id неоднозначен — закрой полным текстом"
+                                if matches
+                                else "id не найден"
+                            ),
+                        )
+                    )
+                    continue
             existing = (
                 await session.execute(
                     sa.select(Unknown).where(
-                        Unknown.task_id == task.id, Unknown.question_hash == item["question_hash"]
+                        Unknown.task_id == task.id, Unknown.question_hash == item_hash
                     )
                 )
             ).scalar_one_or_none()

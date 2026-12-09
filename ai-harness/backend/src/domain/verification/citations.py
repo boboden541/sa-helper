@@ -223,6 +223,14 @@ def unknown_hash(text: object) -> str:
     return hashlib.sha256(normalize_unknown_question(text).encode("utf-8")).hexdigest()[:48]
 
 
+def unknown_id(question_hash: str) -> str:
+    """Короткий публичный id неизвестности («U-a1b2c3d4»): агент видит его в
+    контексте и причине отказа и закрывает запись ПО ID — дословно
+    воспроизвести полный текст для хэша (агенту показывались 240 знаков из
+    500+) он не мог, и «открытых неизвестностей: N» висели вечно."""
+    return "U-" + (question_hash or "")[:8]
+
+
 def normalize_severity(value: object) -> str:
     text = str(value or "").strip().lower()
     return text if text in ("low", "medium", "high", "critical") else "medium"
@@ -230,7 +238,9 @@ def normalize_severity(value: object) -> str:
 
 def parse_unknowns(items: object, max_items: int = 40) -> list[dict]:
     """Поле unknowns отчёта → список {question, severity, probes, evidence_for,
-    evidence_against, status, resolution} с нормализацией и без дублей."""
+    evidence_against, status, resolution, id} с нормализацией и без дублей.
+    Закрытие по короткому id (U-xxxxxxxx из контекста/причины отказа):
+    запись с id без вопроса — команда «закрой эту запись»."""
     if not isinstance(items, list):
         return []
     out: list[dict] = []
@@ -241,12 +251,14 @@ def parse_unknowns(items: object, max_items: int = 40) -> list[dict]:
         if not isinstance(raw, dict):
             continue
         question = str(raw.get("question") or "").strip()
-        if not question:
+        by_id = str(raw.get("id") or raw.get("unknown_id") or "").strip()
+        if not question and not by_id:
             continue
-        h = unknown_hash(question)
-        if h in seen:
+        h = unknown_hash(question) if question else ""
+        if h and h in seen:
             continue
-        seen.add(h)
+        if h:
+            seen.add(h)
         status = str(raw.get("status") or "open").strip().lower()
         if status not in ("open", "investigating", "blocked", "resolved"):
             status = "open"
@@ -257,6 +269,7 @@ def parse_unknowns(items: object, max_items: int = 40) -> list[dict]:
             {
                 "question": question[:2000],
                 "question_hash": h,
+                "id": by_id or (unknown_id(h) if h else ""),
                 "severity": normalize_severity(raw.get("severity")),
                 "status": status,
                 "probes": _str_list(raw.get("probes")),

@@ -95,16 +95,21 @@ async def verification_block(session: AsyncSession, task: Task) -> str | None:
 
     unknowns = (
         await session.execute(
-            sa.select(Unknown.question, Unknown.severity)
+            sa.select(Unknown.question, Unknown.severity, Unknown.question_hash)
             .where(Unknown.task_id == task.id, Unknown.status != "resolved")
             .order_by(Unknown.severity, Unknown.created_at)
             .limit(_MAX_ITEMS)
         )
     ).all()
     if unknowns:
-        lines = [f"- [{sev}] {q[:240]}" for q, sev in unknowns]
-        high = sum(1 for _q, sev in unknowns if sev in ("high", "critical"))
-        head = "## Открытые неизвестности (закрой доказательствами или снимет человек)"
+        # id записи в контексте: агент закрывает ПО ID (U-xxxxxxxx), а не
+        # дословным воспроизведением полного текста для хэша — раньше агенту
+        # показывались 240 знаков из 500+, и high-записи висели вечно
+        from domain.verification.citations import unknown_id
+
+        lines = [f"- [{sev}] {unknown_id(h)}: {q[:600]}" for q, sev, h in unknowns]
+        high = sum(1 for _q, sev, _h in unknowns if sev in ("high", "critical"))
+        head = "## Открытые неизвестности (закрой по id: unknowns отчёта со status=resolved, resolution — чем закрыто; или снимет человек)"
         if high:
             head += f" — {high} высокой важности блокируют done"
         parts.append(head + "\n" + "\n".join(lines))

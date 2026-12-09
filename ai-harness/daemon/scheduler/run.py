@@ -12,9 +12,11 @@ from repository.models import Task, User
 from daemon.runner.agent_runner import is_provider_unreachable
 from daemon.runner.reservation import release_reservation
 from daemon.scheduler.helpers import (
+    GATE_RETRY_CODES,
     HANDOFF_OUTCOMES,
     acceptance_work_timeout,
     active_run_id,
+    handoff_lines,
     log,
     targeted_retry_block,
     task_id_by_code,
@@ -128,83 +130,86 @@ class RunMixin:
                 # или таймаутом — продолжаем его SDK-сессию (наработка в разговоре
                 # сохраняется; бюджет ходов у запроса свой, лестница ретраев
                 # ограничивает цепочку). Инфра-сбои и обычные failed — свежий лист.
-                # прицельный перепрогон: прошлый failed — отказ чеклист-гейта?
-                # (по коду отказа, не подстроками в тексте — анализ 03.11.2026)
+                # прицельный перепрогон: прошлый failed — отказ ЛЮБОГО гейта
+                # (раньше только чеклист-коды; evidence/unknowns/artifact
+                # повторяли весь этап целиком ради одной причины отказа)
                 last_denied = (
                     await session.execute(
                         sa.text(
-                            "SELECT detail FROM task_run "
-                            "WHERE task_id = :t AND outcome = 'failed' AND reason_code IN "
-                            "('checklist_not_closed', 'checklist_failed', 'checklist_not_created') "
+                            "SELECT reason_code, detail FROM task_run "
+                            "WHERE task_id = :t AND outcome = 'failed' "
+                            "AND reason_code = ANY(:codes) "
                             "ORDER BY started_at DESC LIMIT 1"
                         ),
-                        {"t": str(task.id)},
+                        {"t": str(task.id), "codes": sorted(GATE_RETRY_CODES)},
                     )
-                ).scalar_one_or_none()
+                ).first()
                 # телеметрия стенда (ФТ-FNR14-05): факт доступности сервисов
                 # манифест stand.json — в БД до старта прогона (анализ 06.11:
                 # колонки были мёртвыми). НЕ гейтит запуск — решение за владельцем
                 await self._verify_stand(session, task)
                 base_ctx = await self._context_md(session, task)
-                if last_denied:
-                    open_items = (
-                        (
-                            await session.execute(
-                                sa.text(
-                                    "SELECT ci.kind AS kind, ci.position AS position, "
-                                    "ci.text AS text, ci.status AS status "
-                                    "FROM checklist_item ci "
-                                    "JOIN checklist c ON c.id = ci.checklist_id "
-                                    "WHERE c.task_id = :t AND ci.status NOT IN ('done', 'closed') "
-                                    "ORDER BY c.kind, ci.position"
-                                ),
-                                {"t": str(task.id)},
+                if last_denied is not None:
+                    open_items: list[dict] = []
+                    if (last_denied.reason_code or "").startswith("checklist"):
+                        open_items = [
+                            dict(r)
+                            for r in (
+                                await session.execute(
+                                    sa.text(
+                                        "SELECT ci.kind AS kind, ci.position AS position, "
+                                        "ci.text AS text, ci.status AS status "
+                                        "FROM checklist_item ci "
+                                        "JOIN checklist c ON c.id = ci.checklist_id "
+                                        "WHERE c.task_id = :t AND ci.status NOT IN ('done', 'closed') "
+                                        "ORDER BY c.kind, ci.position"
+                                    ),
+                                    {"t": str(task.id)},
+                                )
                             )
-                        )
-                        .mappings()
-                        .all()
+                            .mappings()
+                            .all()
+                        ]
+                    block = targeted_retry_block(
+                        (last_denied.detail or "").strip(),
+                        open_items,
+                        denial_code=last_denied.reason_code,
                     )
-                    block = targeted_retry_block(last_denied.strip(), [dict(r) for r in open_items])
                     if block:
                         base_ctx = base_ctx + "\n\n" + block
 
                 # handoff: микро-состояние последнего обрыва — последние действия
-                # предыдущего агента (разговор умер вместе с сессией, а чеклист
-                # про это не знает); ~12 записей лога прогона
+                # ПРЕДЫДУЩЕГО ПРОГОНА ЭТОГО ЖЕ агента на том же статусе (хвост
+                # чужого агента вводил в заблуждение); с командами из data.input
+                # (раньше только имена инструментов — продолжать не с чего)
                 last_run_id = (
                     await session.execute(
                         sa.text(
                             "SELECT id FROM task_run WHERE task_id = :t "
                             "AND outcome IN ('failed', 'interrupted') "
+                            "AND agent_id = :a AND status_key = :sk "
                             "ORDER BY started_at DESC LIMIT 1"
                         ),
-                        {"t": str(task.id)},
+                        {"t": str(task.id), "a": str(agent_id), "sk": status_key},
                     )
                 ).scalar_one_or_none()
-                if last_run_id:
-                    handoff_rows = (
-                        (
-                            await session.execute(
-                                sa.text(
-                                    "SELECT kind, left(coalesce(text,''),150) AS txt "
-                                    "FROM task_run_log "
-                                    "WHERE run_id = :r AND kind IN ('tool', 'thinking') "
-                                    "AND coalesce(text, '') <> '' "
-                                    "ORDER BY seq DESC LIMIT 12"
-                                ),
-                                {"r": str(last_run_id)},
-                            )
+                if last_run_id is None:
+                    last_run_id = (
+                        await session.execute(
+                            sa.text(
+                                "SELECT id FROM task_run WHERE task_id = :t "
+                                "AND outcome IN ('failed', 'interrupted') "
+                                "ORDER BY started_at DESC LIMIT 1"
+                            ),
+                            {"t": str(task.id)},
                         )
-                        .mappings()
-                        .all()
-                    )
-                    if handoff_rows:
+                    ).scalar_one_or_none()
+                if last_run_id:
+                    lines = await handoff_lines(session, str(last_run_id))
+                    if lines:
                         base_ctx += (
                             "\n\n## Handoff — последние действия предыдущего агента "
-                            "(сессия оборвана; продолжай с этого места)\n"
-                            + "\n".join(
-                                f"- [{r['kind']}] {r['txt']}" for r in reversed(handoff_rows)
-                            )
+                            "(сессия оборвана; продолжай с этого места)\n" + "\n".join(lines)
                         )
                 # resume — только при РАННЕМ обрыве (< 15 мин работы): короткую
                 # сессию продолжить дешевле, чем начинать заново; длинная уже

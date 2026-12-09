@@ -46,6 +46,11 @@ def harness_tools_note(req: RunRequest) -> str:
             "(список {title, description_md, priority, type_key}); демон вернёт коды — "
             "используй их для relations_updates."
         )
+    lines.append(
+        "- mcp__harness__verify_claims — ПРОВЕРЬ доказательства (claims) этим "
+        "инструментом ПЕРЕД отчётом: битые ссылки путь:строка чинятся сразу, "
+        "а не отклоняют переход гейтом и не сжигают прогон."
+    )
     if not lines:
         return ""
     return "# Инструменты конвейера (вызывай, не полагайся на текст)\n" + "\n".join(lines)
@@ -139,6 +144,45 @@ def create_tasks_impl(req: RunRequest):
     return create_tasks
 
 
+def verify_claims_impl(req: RunRequest):
+    """Инструмент verify_claims: самопроверка доказательств ДО отчёта —
+    агент чинит битые ссылки сам, вместо отказа гейта evidence_mismatch и
+    полного повтора этапа. В БД не пишет (официальная запись — у демона)."""
+
+    async def verify_claims(args, ctx=None):
+        from pathlib import Path
+
+        from domain.verification.citations import claims_summary, verify_claims
+
+        claims = (args or {}).get("claims")
+        if not isinstance(claims, list) or not claims:
+            return {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": 'claims обязателен: список {text, evidence: ["путь:строка", …]}',
+                    }
+                ]
+            }
+        root = str(req.cwd_path or req.worktree_path or ".")
+        verifications = verify_claims(claims[:60], Path(root))
+        payload = {
+            "summary": claims_summary(verifications),
+            "results": [
+                {
+                    "text": v.text,
+                    "status": v.status,
+                    "checks": [{"ref": c.ref, "ok": c.ok, "detail": c.detail} for c in v.checks],
+                }
+                for v in verifications
+            ],
+        }
+        await req.emit("check", text=f"самопроверка claims: {payload['summary']}", data=payload)
+        return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]}
+
+    return verify_claims
+
+
 def harness_server(sdk, req: RunRequest):
     """In-process MCP-сервер «harness»; None — SDK без поддержки или без инструментов."""
     tool = getattr(sdk, "tool", None)
@@ -177,6 +221,15 @@ def harness_server(sdk, req: RunRequest):
             )(create_tasks_impl(req))
         )
         names.append("create_tasks")
+    tools.append(
+        tool(
+            "verify_claims",
+            "Проверить доказательства (ссылки путь:строка) до отчёта: битые ссылки "
+            "чинятся сразу, а не отклоняют переход",
+            {"claims": list},
+        )(verify_claims_impl(req))
+    )
+    names.append("verify_claims")
     return create("harness", tools=tools), names
 
 

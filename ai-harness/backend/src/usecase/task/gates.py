@@ -92,7 +92,9 @@ async def load_gate_data(session: AsyncSession, task: Task) -> GateData:
         if dev is not None and dev < task.ref_version:
             plan_stale = (task.ref_version, dev)
 
-    failed_checks, mismatched, open_unknowns = await load_oracle_gate_data(session, task)
+    failed_checks, mismatched, open_unknowns, unknown_samples = await load_oracle_gate_data(
+        session, task
+    )
 
     return GateData(
         checklists=checklists,
@@ -103,14 +105,18 @@ async def load_gate_data(session: AsyncSession, task: Task) -> GateData:
         failed_checks=failed_checks,
         mismatched_claims=mismatched,
         open_unknowns=open_unknowns,
+        unknown_samples=unknown_samples,
     )
 
 
-async def load_oracle_gate_data(session: AsyncSession, task: Task) -> tuple[tuple, int, int]:
+async def load_oracle_gate_data(
+    session: AsyncSession, task: Task
+) -> tuple[tuple, int, int, tuple[str, ...]]:
     """Данные внешних оракулов (миграция 0021): последняя пачка программных
     проверок (строки одной batch_id — новые перекрывают старые), утверждения
-    последнего отчёта с битыми ссылками, открытые неизвестности high/critical.
-    Пусто — гейты не мешают (проект без checks.json и отчёты без claims)."""
+    последнего отчёта с битыми ссылками, открытые неизвестности high/critical
+    с образцами «id: текст». Пусто — гейты не мешают (проект без checks.json
+    и отчёты без claims)."""
     from repository.models import TaskCheck, TaskClaim, Unknown
 
     latest_batch = (
@@ -168,4 +174,19 @@ async def load_oracle_gate_data(session: AsyncSession, task: Task) -> tuple[tupl
             )
         )
     ).scalar_one()
-    return tuple(failed), int(mismatched or 0), int(open_unknowns or 0)
+    unknown_rows = (
+        await session.execute(
+            sa.select(Unknown.question, Unknown.question_hash)
+            .where(
+                Unknown.task_id == task.id,
+                Unknown.status != "resolved",
+                Unknown.severity.in_(("high", "critical")),
+            )
+            .order_by(Unknown.severity, Unknown.created_at)
+            .limit(5)
+        )
+    ).all()
+    from domain.verification.citations import unknown_id
+
+    samples = tuple(f"{unknown_id(h)}: {q[:150]}" for q, h in unknown_rows)
+    return tuple(failed), int(mismatched or 0), int(open_unknowns or 0), samples
