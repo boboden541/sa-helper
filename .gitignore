@@ -13,3 +13,5 @@ future-features.md
 node_modules/
 mongo_backup/
 *.egg-info/
+.harness
+.claude/settings.local.json
