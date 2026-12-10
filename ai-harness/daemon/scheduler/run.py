@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import sqlalchemy as sa
 from repository.models import Task, User
 
@@ -277,6 +279,11 @@ class RunMixin:
                 # создание подзадач истории по ходу работы (AH-196): инструмент
                 # «harness» подключается раннером только при непустом колбэке
                 req.create_tasks = self._create_tasks_factory(task, agent_id)
+                # канал доставки команды остановки (СТ §4.3.2, AH-287): хук
+                # остановки крепится раннером только при непустом колбэке опроса
+                if run_id:
+                    req.stop_requested = self._stop_requested_factory(run_id)
+                    req.stop_facts = self._stop_facts_factory(task, run_id, worktree)
         except Exception as err:  # noqa: BLE001 — демон не должен падать
             log.exception("run failed: %s", task_code)
             from domain.model.validators import DomainError
@@ -462,3 +469,109 @@ class RunMixin:
         finally:
             self._active.pop(run_id, None)
             self._runs.pop(run_id, None)
+
+    # --- фабрики канала остановки (СТ §4.3.2, AH-287) ---
+
+    def _stop_requested_factory(self, run_id: str):
+        """stop_requested() для раннера: опрос отметки остановки прогона —
+        SELECT stop_requested_at IS NOT NULL по PK (миграция 0025). Вызывается
+        хуком остановки на КАЖДЫЙ вызов инструмента, поэтому дешёвый; сессия
+        короткоживущая — открытых транзакций на время прогона не держим
+        (образец — on_event). Писателя отметки до AH-286 нет — тесты ставят её
+        строке прогона напрямую."""
+
+        async def stop_requested() -> bool:
+            async with self._maker() as s:
+                flag = (
+                    await s.execute(
+                        sa.text(
+                            "SELECT stop_requested_at IS NOT NULL "
+                            "FROM task_run WHERE id = :r"
+                        ),
+                        {"r": str(run_id)},
+                    )
+                ).scalar_one_or_none()
+                return bool(flag)
+
+        return stop_requested
+
+    def _stop_facts_factory(self, task, run_id: str, worktree):
+        """stop_facts() для раннера: 4 факта инструкции остановки (СТ §4.3.2.2
+        п.5) — (a) время прогона; (b) открытые пункты чеклиста; (c) ветка и
+        незакоммиченные изменения копии (нет worktree — «прогон идёт в корне
+        проекта»); (d) последние действия из лога. Каждый факт в собственном
+        try/except (AC-4.3.2.3): сбой одного не срывает доставку команды —
+        несобранный факт заменит пометка «не удалось получить»."""
+
+        async def stop_facts() -> dict:
+            facts: dict = {}
+            try:
+                async with self._maker() as s:
+                    seconds = (
+                        await s.execute(
+                            sa.text(
+                                "SELECT EXTRACT(EPOCH FROM (now() - started_at)) "
+                                "FROM task_run WHERE id = :r"
+                            ),
+                            {"r": str(run_id)},
+                        )
+                    ).scalar_one_or_none()
+                if seconds is not None:
+                    facts["run_elapsed"] = _fmt_elapsed(float(seconds))
+            except Exception:  # noqa: BLE001 — факт не собран, хук заменит пометкой
+                pass
+            try:
+                async with self._maker() as s:
+                    rows = (
+                        await s.execute(
+                            sa.text(
+                                "SELECT c.kind AS ckind, ci.position AS position, "
+                                "ci.text AS text, ci.status AS status "
+                                "FROM checklist_item ci "
+                                "JOIN checklist c ON c.id = ci.checklist_id "
+                                "WHERE c.task_id = :t "
+                                "AND ci.status NOT IN ('done', 'closed') "
+                                "ORDER BY c.kind, ci.position"
+                            ),
+                            {"t": str(task.id)},
+                        )
+                    )
+                facts["open_checklist"] = [
+                    f"[{r['ckind']}] №{r['position']}: "
+                    f"{(r['text'] or '').strip()[:200]} ({r['status']})"
+                    for r in rows.mappings().all()
+                ]
+            except Exception:  # noqa: BLE001 — факт не собран, хук заменит пометкой
+                pass
+            try:
+                if not worktree:
+                    facts["worktree"] = "прогон идёт в корне проекта"
+                else:
+                    from infrastructure.git.worktree import _git, worktree_is_clean
+
+                    wt = Path(worktree)
+                    dirty = not await worktree_is_clean(wt)
+                    branch = await _git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=wt)
+                    facts["worktree"] = f"ветка {branch}, " + (
+                        "есть незакоммиченные изменения" if dirty else "рабочая копия чиста"
+                    )
+            except Exception:  # noqa: BLE001 — факт не собран, хук заменит пометкой
+                pass
+            try:
+                async with self._maker() as s:
+                    facts["recent_actions"] = await handoff_lines(s, str(run_id))
+            except Exception:  # noqa: BLE001 — факт не собран, хук заменит пометкой
+                pass
+            return facts
+
+        return stop_facts
+
+
+def _fmt_elapsed(seconds: float) -> str:
+    """«Сколько идёт прогон» человеческим текстом: 1 ч 05 мин / 14 мин / 42 с."""
+    seconds = max(0, int(seconds))
+    if seconds >= 3600:
+        return f"{seconds // 3600} ч {(seconds % 3600) // 60:02d} мин"
+    if seconds >= 60:
+        return f"{seconds // 60} мин"
+    return f"{seconds} с"
