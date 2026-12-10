@@ -154,3 +154,41 @@ def test_report_contract_forbids_auto_edge_proposals():
     assert "Автоматически" in REPORT_CONTRACT
     assert "автозеркало" in REPORT_CONTRACT
     assert "сжигает попытку" in REPORT_CONTRACT
+
+
+def test_handoff_md_field_parsed_and_bad_type_dropped():
+    """Поле handoff_md (СТ FNR_17 §4.3.3): непустая строка разбирается строгим
+    парсером; битое значение (не строка/пустая) отбрасывается без падения."""
+    report = parse_report(
+        json.dumps(
+            {"status": "success", "summary_md": "ок", "handoff_md": "# Передача\n- что осталось"}
+        )
+    )
+    assert report.handoff_md == "# Передача\n- что осталось"
+
+    for bad in (42, "", "   ", None):
+        report = parse_report(
+            json.dumps({"status": "failed", "summary_md": "ок", "handoff_md": bad})
+        )
+        assert report.handoff_md is None
+
+
+def test_lenient_parser_does_not_extract_handoff_md():
+    """Мягкий парсер поле handoff_md НЕ извлекает — тот же принцип, что для
+    claims/tasks_create: при регэксп-разборе битого JSON документ целиком
+    лучше составить демону из фактов, чем сохранить обрывок."""
+    broken = (
+        '{"status": "failed", "summary_md": "обрыв", "handoff_md": "# Документ\\nнезакрытая кавычка'
+    )
+    report = parse_report(broken)
+    assert report.status == "failed"
+    assert report.handoff_md is None
+
+
+def test_report_contract_documents_handoff_md_rule():
+    """Контракт описывает handoff_md и правило: заполнять только при остановке
+    прогона по запросу остановки — иначе поле не включать (§4.3.3)."""
+    from daemon.runner.agent_runner import REPORT_CONTRACT
+
+    assert "handoff_md" in REPORT_CONTRACT
+    assert "запросу остановки" in REPORT_CONTRACT

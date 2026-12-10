@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from daemon.bridge import sync_bridge
 from daemon.config import load_daemon_settings
+from daemon.scheduler.handoff import HandoffMixin
 from daemon.scheduler.helpers import (
     _chronicle,
     _next_retry_at,
@@ -41,7 +42,15 @@ __all__ = [
 ]
 
 
-class Daemon(TicksMixin, LaunchMixin, RunMixin, SupportMixin, ReportMixin, VerificationMixin):
+class Daemon(
+    TicksMixin,
+    LaunchMixin,
+    RunMixin,
+    SupportMixin,
+    ReportMixin,
+    VerificationMixin,
+    HandoffMixin,
+):
     def __init__(self, sessionmaker, runner) -> None:
         self._maker = sessionmaker
         self.runner = runner

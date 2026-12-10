@@ -364,6 +364,13 @@ class RunMixin:
                         )
                     )
                     await sf.commit()
+            # СТ FNR_17 §4.3.3: прогон остановлен по запросу остановки (4.3.1
+            # ставит stop_requested_at) — приём документа передачи и закрытие
+            # прогона вместо обычного применения отчёта. Точка — после оракулов
+            # (_after_run) и ДО circuit-breaker: остановка по запросу не сбой
+            # провайдера и не успех; статус задачи и попытки не меняются
+            if await self._accept_stopped_run(task, agent, report, cfg, run_id, run_cwd):
+                return
             # комментарии агента к задаче (решение владельца 26.10.2026)
             if report.comments:
                 from repository.models import TaskComment
