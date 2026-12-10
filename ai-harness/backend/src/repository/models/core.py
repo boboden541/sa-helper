@@ -3,7 +3,16 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    func,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from repository.models.base import Base
@@ -21,6 +30,20 @@ class Project(Base):
     is_archived: Mapped[bool] = mapped_column(Boolean, default=False)
     next_number: Mapped[int] = mapped_column(Integer, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # Состояние конвейера (СТ FNR_17 §4.1.1, миграция 0025): пауза проекта
+    paused: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
+    paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # автор паузы; удаление учётной записи очищает автора, а не блокирует (СТ §4.1.1.2.5)
+    paused_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("user.id", ondelete="SET NULL")
+    )
+    pause_reason: Mapped[str | None] = mapped_column(Text)
+    # состояние пути проекта: ok|missing|readonly|unknown (заполняет демон — 4.2.1)
+    path_status: Mapped[str] = mapped_column(
+        String(16), default="unknown", server_default=text("'unknown'")
+    )
+    path_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    path_detail: Mapped[str | None] = mapped_column(Text)
 
 
 class DeadMnemonic(Base):
