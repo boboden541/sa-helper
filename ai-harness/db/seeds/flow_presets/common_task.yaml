@@ -1,49 +1,58 @@
 # Встроенный пресет flow: обычная задача (постановка, «Задача (type = common_task)»)
 statuses:
   - key: pending
+    kind: decomposition
     label: На рассмотрении
     alias: pending
     entry: true
     stage_desc: "Ожидает ручной модерации"
   - key: todo
+    kind: decomposition
     behaviors: [ensure_worktree]
     label: К работе
     alias: todo
     stage_desc: "Декомпозиция: smart-чеклист разработки и контекст"
   - key: in_progress
+    kind: work
     behaviors: [ensure_worktree]
     label: В работе
     alias: progress
     gate: developer
     stage_desc: "Разработка по TDD, ведение чеклиста разработчика"
   - key: review_ready
+    kind: review
     behaviors: [ensure_worktree]
     label: Готово к ревью
     alias: review
     stage_desc: "Ревьюер готовит чеклист проверки"
   - key: in_review
+    kind: review
     behaviors: [ensure_worktree]
     label: На ревью
     alias: review
     gate: reviewer
     stage_desc: "Проверка кода и отчёт о ревью"
   - key: qa_ready
+    kind: acceptance
     behaviors: [ensure_worktree]
     label: Готово к тестированию
     alias: testing
     stage_desc: "Формируется чеклист тестирования"
   - key: in_testing
+    kind: acceptance
     behaviors: [ensure_worktree]
     label: На тестировании
     alias: testing
     gate: tester
     stage_desc: "Тестирование по чеклисту"
   - key: done
+    kind: closed
     label: Готово
     alias: done
     terminal: true
     stage_desc: "Реализована и протестирована"
   - key: canceled
+    kind: closed
     label: Отменено
     alias: canceled
     terminal: true

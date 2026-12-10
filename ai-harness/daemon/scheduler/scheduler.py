@@ -10,7 +10,7 @@ import asyncio
 import logging
 
 import sqlalchemy as sa
-from repository.models import Assignment, Task, TaskType, User
+from repository.models import Assignment, FlowStatus, Task, TaskType, User
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from daemon.bridge import sync_bridge
@@ -134,17 +134,36 @@ class Daemon(TicksMixin, LaunchMixin, RunMixin, SupportMixin, ReportMixin, Verif
     # --- блокировки и автоматика -------------------------------------------
 
     async def _block_unassigned(self, session: AsyncSession) -> int:
-        """Задача на «рабочем» статусе без назначенного агента → blocked (ФТ-ah-63)."""
-        # истории не автоблокируются: их статус выводится зеркалом M1–M6
-        # (решение владельца 28.10.2026 — правило только для задач-исполнителей)
+        """Задача на «рабочем» статусе без назначенного агента → blocked (ФТ-ah-63).
+
+        «Рабочий» статус определяют ДАННЫЕ flow: класс стадии (kind) —
+        decomposition/review/acceptance ждут агента, остальные (final,
+        незаданные) — нет. Статусы не зашиты в код: владелец добавляет
+        терминальные/приёмочные статусы в редакторе flow, и правило
+        применяется без правок демона (инцидент 09.12.2026: пользовательский
+        терминальный «Завершено» ловил AUTO_BLOCK, т.к. литеральный список
+        «не-рабочих» статусов его не знал). Статусы историй управляются
+        зеркалом M1–M6 — истории не автоблокируются (решение 28.10.2026)."""
+        from domain.flow.behaviors import (
+            K_ACCEPTANCE,
+            K_REVIEW,
+            K_WORK,
+        )
+
+        agent_stage_kinds = (K_WORK, K_REVIEW, K_ACCEPTANCE)
         rows = (
             await session.execute(
                 sa.select(Task, TaskType.key.label("type_key"))
                 .join(TaskType, TaskType.id == Task.task_type_id)
-                .where(
-                    Task.status_key.notin_(
-                        ("pending", "backlog", "todo", "blocked", "done", "canceled")
+                .join(
+                    FlowStatus,
+                    sa.and_(
+                        FlowStatus.flow_version_id == Task.flow_version_id,
+                        FlowStatus.status_key == Task.status_key,
                     ),
+                )
+                .where(
+                    FlowStatus.kind.in_(agent_stage_kinds),
                     TaskType.key != "story",
                 )
             )
