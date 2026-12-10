@@ -99,9 +99,7 @@ async def test_project_conveyor_state_columns(session):
         actual = await _columns(session, table)
         for column, spec in expected.items():
             assert column in actual, f"{table}.{column} отсутствует после 0025"
-            assert actual[column] == spec, (
-                f"{table}.{column}: {actual[column]} != ожидаемых {spec}"
-            )
+            assert actual[column] == spec, f"{table}.{column}: {actual[column]} != ожидаемых {spec}"
     # task_artifact.kind остаётся varchar(16) (четыре вида укладываются)
     arts = await _columns(session, "task_artifact")
     assert "kind" in arts and arts["kind"][0] == "character varying"
