@@ -5,6 +5,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { api } from '../../../api/client'
 import { toast } from '../../../shared/toast'
+import { isPlaceholderKey, renameStatusKey, slugifyStatus, uniqueSlug } from '../flowSlug'
 import { FLOW_TYPES } from '../shared'
 
 interface Fs { key: string; label: string; stageDesc?: string; gate?: string; entry: boolean; terminal: boolean; blocking: boolean; aliasColumnId: string; kind?: string; behaviors?: string[] }
@@ -199,7 +200,20 @@ export function FlowEditor({ reload }: { reload: () => void }) {
                   <input className="mono" value={selectedStatus.key} disabled /></div>
                 <div className="f-field"><label>Название на интерфейсе</label>
                   <input value={selectedStatus.label} maxLength={64}
-                    onChange={(e) => statusField(selectedStatus.key, { label: e.target.value })} /></div>
+                    onChange={(e) => {
+                      const label = e.target.value
+                      statusField(selectedStatus.key, { label })
+                      // ключ-плейсхолдер выводится из названия slug'ом
+                      // (опубликованный ключ неизменяем — ремап не требуется)
+                      if (!isPlaceholderKey(selectedStatus.key)) return
+                      const slug = slugifyStatus(label)
+                      if (!slug) return
+                      const newKey = uniqueSlug(slug, data.statuses.map((s) => s.key).filter((k) => k !== selectedStatus.key))
+                      if (newKey === selectedStatus.key) return
+                      setData((d) => renameStatusKey({ ...d, statuses: d.statuses.map((s) => s.key === selectedStatus.key ? { ...s, label } : s) }, selectedStatus.key, newKey))
+                      setPositions((p) => { const n = { ...p }; if (n[selectedStatus.key]) { n[newKey] = n[selectedStatus.key]; delete n[selectedStatus.key] } return n })
+                      setSel({ kind: 'status', id: newKey })
+                    }} /></div>
                 <div className="f-field"><label>Что происходит на этом этапе</label>
                   <textarea rows={3} value={selectedStatus.stageDesc ?? ''}
                     onChange={(e) => statusField(selectedStatus.key, { stageDesc: e.target.value })} /></div>
