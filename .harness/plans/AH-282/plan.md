@@ -169,7 +169,7 @@
 | 4.2.1.1 | `test_ok_state_written` | существующий каталог на запись → ok, path_checked_at обновлён, detail='' |
 | 4.2.1.2 | `test_missing_raises_notification_once` | tmpdir удалён → missing + деталь с host-путём; уведомление (код=мнемоника); второй тик — уведомлений по-прежнему 1 |
 | 4.2.1.3 | `test_recovery_resolves_notification` | missing → каталог создан → ok, открытых уведомлений нет, resolved_at заполнен |
-| 4.2.1.4 | `test_readonly_raises_notification` | каталог chmod 0500 → readonly + уведомление |
+| 4.2.1.4 | `test_readonly_raises_notification` | подмена `os.access`/`check_directory` на «нет права записи» → readonly + уведомление (chmod от root не работает — см. root-нюанс ниже) |
 | 4.2.1.5 | `test_timeout_marks_unknown_and_tick_finishes` | подменённая проверка спит 60 с → unknown с деталью «Проверка не завершилась за 5 секунд»; длительность тика ≤ 6 с; остальные шаги тика отработали (запуск/зеркала не сломаны) |
 | 4.2.1.6 | `test_archived_project_not_checked` | is_archived=true → два тика: path_checked_at и path_status не изменились |
 | 4.2.1.7 | `test_step_runs_on_global_pause` | `daemon.paused=true` → тик обновляет состояние пути |
@@ -181,9 +181,17 @@ teardown), а не голый `sleep(60)` — иначе негdaemonовый п
 удержит завершение pytest на 60 с. Утверждение по СТ — про длительность ТИКА (≤ 6 с),
 а не теста.
 
-chmod на tmpfs/Linux: 0500 каталог владельцем читается, но `os.access(W_OK)` = False —
-readonly-ветка воспроизводима в контейнере тестов; запускать от root нельзя
-(root игнорирует W_OK) — проверить, под кем гоняет тесты CI (сейчас — не root).
+**Root-нюанс (проверено в окружении 10.12.2026: тесты и демон живут от root).**
+`os.access(dir_0500, W_OK)` от root возвращает True (root обходит права: эксперимент
+`id -u`=0 → True). Значит:
+- тест readonly (AC-4.2.1.4) НЕ делать через chmod — подменять `os.access` в модуле
+  проверки (или подменять саму `check_directory`): формула СТ не меняется;
+- на живом стенде демон-контейнер тоже root (`docker-compose.yml:93-97` без `user:`,
+  `Dockerfile.daemon` без USER) → `readonly` наблюдаем только для read-only маунтов
+  (`access()` даёт EROFS → False) — chmod-каталог на стенде состояние не сменит.
+  Это свойство формулы СТ, оно уже и в текущей проверке бэкенда (`pipeline.py:44`) —
+  поведение не ухудшается; для ПСИ readonly воспроизводить ro-маунтом или на стенде
+  с не-root демоном.
 
 ## 8. Стенд
 
