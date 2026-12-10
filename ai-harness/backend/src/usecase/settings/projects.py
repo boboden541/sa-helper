@@ -144,6 +144,73 @@ async def set_archived(session: AsyncSession, project_id: uuid.UUID, archived: b
     return project
 
 
+async def set_paused(
+    session: AsyncSession,
+    project_id: uuid.UUID,
+    actor_id: uuid.UUID,
+    *,
+    paused: bool,
+    reason: str | None,
+) -> dict:
+    """Пауза одного проекта (СТ FNR_17 §4.5.1.2.3–5): признак, время, автор и
+    причина + запись журнала с сущностью «проект». Прогоны не закрываются —
+    остановку выполняет демон (4.3.1); возвращается число незавершённых
+    не-чат прогонов задач проекта. Архив не проверяется: пауза на общих
+    основаниях (СТ §4.5.1.2.8)."""
+    import datetime as dt
+
+    from repository.models import Task, TaskRun, User
+
+    from usecase.journal.settings_journal import record_and_commit
+
+    project = await session.get(Project, project_id)
+    if project is None:
+        raise DomainError("Проект не найден")  # → 400 (AC-4.5.1.5)
+    if reason is not None and len(reason) > 500:
+        # отказ с указанием поля (СТ §4.5.1.2.9, AC-4.5.1.6)
+        raise DomainError("Причина длиннее 500 знаков", field="reason")
+    old = project.paused
+    if paused:
+        project.paused = True
+        project.paused_at = dt.datetime.now(dt.timezone.utc)
+        project.paused_by = actor_id  # автор — человек, от имени которого запрос (СТ §4.5.1.5)
+        project.pause_reason = reason
+        summary = f"Проект {project.mnemonic} приостановлен: {reason or 'причина не указана'}"
+    else:
+        # CHECK ck_project_pause_state требует согласованности — все 4 поля
+        # меняются до commit (paused=false ↔ paused_at IS NULL)
+        project.paused = False
+        project.paused_at = None
+        project.paused_by = None
+        project.pause_reason = None
+        summary = f"Проект {project.mnemonic} возобновлён"
+    # stopRequested: при установке — счёт незавершённых не-чат прогонов задач
+    # проекта; при снятии — всегда 0 (решение досье §3.7, AC-4.5.1.2-стиль)
+    stop_requested = 0
+    if paused:
+        stop_requested = (
+            await session.execute(
+                sa.select(sa.func.count())
+                .select_from(TaskRun)
+                .join(Task, Task.id == TaskRun.task_id)
+                .join(User, User.id == TaskRun.agent_id)
+                .where(
+                    TaskRun.finished_at.is_(None),
+                    Task.project_id == project_id,
+                    User.is_chat_bot.is_(False),
+                )
+            )
+        ).scalar_one()
+    await record_and_commit(
+        session,
+        actor_id,
+        "project",
+        summary,
+        [{"field": "paused", "old": old, "new": project.paused}],
+    )
+    return {"ok": True, "paused": paused, "stopRequested": stop_requested}
+
+
 async def delete_project(session: AsyncSession, project_id: uuid.UUID) -> None:
     """Жёсткое удаление — только без задач; мнемоника не переиспользуется (ФТ-ah-47)."""
     project = await session.get(Project, project_id)

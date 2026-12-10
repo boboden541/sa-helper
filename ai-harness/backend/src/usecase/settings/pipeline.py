@@ -56,12 +56,19 @@ async def status(session: AsyncSession) -> dict:
 
 
 async def pause(session: AsyncSession, actor: User, *, paused: bool, reason: str | None) -> dict:
-    """Пауза конвейера: демон не запускает новых агентов; активные прогоны
-    прерываются перехватом (ФТ-ah-32). Чат Eve не затрагивается — он идёт
-    через API, а не через демон; прогоны чат-ботов исключены из прерывания."""
-    import datetime as dt
+    """Пауза конвейера: демон не запускает новых агентов (ФТ-ah-32).
 
-    from repository.models import AppSetting, Chronicle, Task, TaskRun
+    СТ FNR_17 §4.5.1.2.2: сценарий только ставит/снимает флаг и пишет журнал —
+    прогоны НЕ закрывает и резерв НЕ снимает, остановкой агентов занимается
+    демон на следующем тике (задачи 4.3.1–4.3.3). Прогоны чат-ботов в счёт
+    не идут — Eve работает через API, а не через демон."""
+    from domain.model.validators import DomainError
+    from repository.models import AppSetting, TaskRun
+
+    # причина длиннее предела — отказ с указанием поля (СТ §4.5.1.2.9, AC-4.5.1.6);
+    # DomainError → глобальный обработчик 400 с полем
+    if reason is not None and len(reason) > 500:
+        raise DomainError("Причина длиннее 500 знаков", field="reason")
 
     row = (
         await session.execute(sa.select(AppSetting).where(AppSetting.key == "daemon.paused"))
@@ -73,40 +80,24 @@ async def pause(session: AsyncSession, actor: User, *, paused: bool, reason: str
         session.add(AppSetting(key="daemon.paused", value=val))
     from usecase.journal.settings_journal import record_and_commit
 
-    interrupted = 0
+    # stopRequested: число незавершённых не-чат прогонов, поставленных на
+    # остановку; при возобновлении — всегда 0 (решение досье §3.7, AC-4.5.1.2)
+    stop_requested = 0
     if paused:
-        now = dt.datetime.now(dt.timezone.utc)
-        runs = (
+        stop_requested = (
             await session.execute(
-                sa.select(TaskRun, Task)
-                .join(Task, Task.id == TaskRun.task_id)
+                sa.select(sa.func.count())
+                .select_from(TaskRun)
                 .join(User, User.id == TaskRun.agent_id)
                 .where(TaskRun.finished_at.is_(None), User.is_chat_bot.is_(False))
             )
-        ).all()
-        for run, task in runs:
-            run.finished_at = now
-            run.outcome = "interrupted"
-            run.detail = (f"конвейер остановлен владельцем: {reason or 'пауза конвейера'}")[:500]
-            task.reserved_by = None
-            task.reserved_at = None
-            task.heartbeat_at = None
-            session.add(
-                Chronicle(
-                    task_id=task.id,
-                    event_type="agent",
-                    author_id=actor.id,
-                    author_kind="human",
-                    message="Прогон прерван: конвейер остановлен владельцем",
-                )
-            )
-            interrupted += 1
+        ).scalar_one()
     await record_and_commit(
         session,
         actor.id,
         "flow",
-        f"Конвейер {'приостановлен' if paused else 'возобновлен'}"
-        + (f": {reason}" if reason else ""),
+        f"Конвейер {'приостановлен' if paused else 'возобновлён'}: "
+        f"{reason or 'причина не указана'}",
         [{"field": "paused", "new": val}],
     )
-    return {"ok": True, "paused": paused, "interrupted": interrupted}
+    return {"ok": True, "paused": paused, "stopRequested": stop_requested}

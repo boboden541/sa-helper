@@ -212,7 +212,7 @@ export const api = {
   validateFlow: (typeKey: string) =>
     request<{ errors: string[]; warnings: string[]; ok: boolean }>(`/api/v1/flows/${typeKey}/validate`),
   pipelinePause: (paused: boolean, reason?: string) =>
-    request<{ ok: boolean; interrupted: number }>('/api/v1/pipeline-pause', {
+    request<{ ok: boolean; paused: boolean; stopRequested: number }>('/api/v1/pipeline-pause', {
       method: 'POST', body: JSON.stringify({ paused, reason: reason || null }),
     }),
   pipelineStatus: () =>
