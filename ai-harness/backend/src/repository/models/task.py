@@ -183,7 +183,7 @@ class TaskArtifact(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     task_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("task.id", ondelete="CASCADE"))
-    kind: Mapped[str] = mapped_column(String(16))  # dev_report|review_report|qa_report
+    kind: Mapped[str] = mapped_column(String(16))  # dev_report|review_report|qa_report|handoff
     version: Mapped[int] = mapped_column(Integer, default=1)
     body_md: Mapped[str] = mapped_column(Text)
     created_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("user.id"))
@@ -249,6 +249,10 @@ class TaskRun(Base):
     session_id: Mapped[str | None] = mapped_column(
         String(64)
     )  # SDK-сессия прогона — для resume (30.10.2026)
+    # отметки остановки (СТ FNR_17 §4.1.1, миграция 0025): время запроса
+    # на остановку (демон 4.3.1) и время фактической остановки прогона
+    stop_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 # Ссылки на UUID-диалект используются миграциями; держим импорт живым для mypy-полноты

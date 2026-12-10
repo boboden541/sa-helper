@@ -97,3 +97,49 @@ async def test_decomposition_stage_is_not_blocked(_test_db):
     async with maker() as s:
         task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
         assert task.status_key == "todo", "стадия декомпозиции не блокируется"
+
+
+async def test_tick_unblock_does_not_crash_on_open_blocker(_test_db):
+    """Регрессия 10.12.2026: ветка «есть открытые blocked_by» выполнялась
+    впервые, когда появилась blocked-задача со связями — latent await-баг
+    (coroutine.scalar_one) валил весь тик демона."""
+    agent_id, code = await _ready_task(_test_db)
+    maker = _maker(_test_db)
+    daemon = Daemon(maker, runner=None)
+    async with maker() as s:
+        await s.execute(
+            sa.text(
+                "UPDATE task SET status_key='blocked', blocked_rule='LINKS', "
+                "blocked_reason='blocked by AH-999' WHERE code = :c"
+            ),
+            {"c": code},
+        )
+        # открытый блокер: связь на незакрытую задачу-соседа
+        other = (
+            await s.execute(
+                sa.text(
+                    "INSERT INTO task (id, project_id, code, task_type_id, title, "
+                    "description_md, status_key, flow_version_id, priority, author_id) "
+                    "SELECT gen_random_uuid(), p.id, 'AH-999', t.id, 'Блокер', '', 'todo', "
+                    "fv.id, 'low', u.id FROM project p, task_type t, flow_version fv, "
+                    "\"user\" u WHERE p.mnemonic='AH' AND t.key='common_task' "
+                    "AND fv.task_type_id=t.id AND fv.is_current AND u.name='Алексей' "
+                    "RETURNING id"
+                )
+            )
+        ).scalar_one()
+        me = (
+            await s.execute(sa.text("SELECT id FROM task WHERE code = :c"), {"c": code})
+        ).scalar_one()
+        await s.execute(
+            sa.text(
+                "INSERT INTO task_relation (id, from_task, to_task, kind) "
+                "VALUES (gen_random_uuid(), :me, :other, 'blocked_by')"
+            ),
+            {"me": str(me), "other": str(other)},
+        )
+        await s.commit()
+        # не должно упасть: latent await-баг валил весь тик
+        await daemon._tick_unblock(s)
+        task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        assert task.status_key == "blocked", "открытый блокер — задача не двигается"

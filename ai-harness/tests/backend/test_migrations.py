@@ -41,6 +41,65 @@ async def _pg_exec(sql: str) -> None:
         await conn.close()
 
 
+# AC-4.1.1.4: какие столбцы 0025 обязаны появляться/исчезать, и как ограничения
+# называются в БД (конвенция добавляет префикс таблицы: ck_task_artifact_kind
+# живёт в базе как ck_task_artifact_ck_task_artifact_kind — анализ AH-280 §2)
+STATE_COLUMNS = [
+    ("project", "paused"),
+    ("project", "paused_at"),
+    ("project", "paused_by"),
+    ("project", "pause_reason"),
+    ("project", "path_status"),
+    ("project", "path_checked_at"),
+    ("project", "path_detail"),
+    ("task_run", "stop_requested_at"),
+    ("task_run", "stopped_at"),
+]
+
+
+async def _conveyor_state():
+    """Срез схемы MIG_DB: версия, столбцы 0025, тексты CHECK (types.SimpleNamespace)."""
+    from types import SimpleNamespace
+
+    import asyncpg
+
+    conn = await asyncpg.connect(MIG_URL.replace("+asyncpg", ""))
+    try:
+        version = await conn.fetchval("SELECT version_num FROM alembic_version")
+        present, missing = [], []
+        for table, column in STATE_COLUMNS:
+            found = await conn.fetchval(
+                "SELECT 1 FROM information_schema.columns "
+                "WHERE table_schema='public' AND table_name=$1 AND column_name=$2",
+                table,
+                column,
+            )
+            (present if found else missing).append(f"{table}.{column}")
+
+        async def cdef(short: str, table: str):
+            name = f"ck_{table}_{short}"
+            return await conn.fetchval(
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                "WHERE conrelid = ($1 || '.' || $2)::regclass AND conname = $3",
+                "public",
+                table,
+                name,
+            )
+
+        kind_def = await cdef("ck_task_artifact_kind", "task_artifact")
+        return SimpleNamespace(
+            version=version,
+            present_columns=present,
+            missing_columns=missing,
+            pause_state_def=await cdef("ck_project_pause_state", "project"),
+            stop_state_def=await cdef("ck_task_run_stop_state", "task_run"),
+            handoff_len_def=await cdef("ck_task_artifact_handoff_len", "task_artifact"),
+            kind_def=kind_def,
+        )
+    finally:
+        await conn.close()
+
+
 @pytest.mark.skipif(
     importlib.util.find_spec("alembic") is None, reason="alembic недоступен интерпретатору"
 )
@@ -63,8 +122,32 @@ async def test_upgrade_downgrade_reupgrade():
 
     up1 = run("upgrade", "head")
     assert up1.returncode == 0, up1.stderr
+    # AC-4.1.1.4: после подъёма столбцы состояния и новые ограничения на месте
+    state = await _conveyor_state()
+    assert state.version == "0025", state.version
+    assert state.missing_columns == [], state.missing_columns
+    assert state.pause_state_def, "ck_project_pause_state не поднят"
+    assert state.stop_state_def, "ck_task_run_stop_state не поднят"
+    assert state.handoff_len_def, "ck_task_artifact_handoff_len не поднят"
+    assert "handoff" in state.kind_def, state.kind_def
     up2 = run("upgrade", "head")
     assert up2.returncode == 0 and "Running upgrade" not in up2.stdout, up2.stdout
+    down = run("downgrade", "0024")
+    assert down.returncode == 0, down.stderr
+    # AC-4.1.1.4: понижение на шаг до головы снимает столбцы и ограничения 0025
+    state = await _conveyor_state()
+    assert state.version == "0024", state.version
+    assert state.present_columns == [], state.present_columns
+    assert len(state.missing_columns) == len(STATE_COLUMNS), state.missing_columns
+    assert state.pause_state_def is None, state.pause_state_def
+    assert state.stop_state_def is None, state.stop_state_def
+    assert state.handoff_len_def is None, state.handoff_len_def
+    assert state.kind_def is not None and "handoff" not in state.kind_def, state.kind_def
+    # повторное поднятие — без ошибки, состояние восстановлено
+    up3 = run("upgrade", "head")
+    assert up3.returncode == 0, up3.stderr
+    state = await _conveyor_state()
+    assert state.version == "0025" and state.missing_columns == []
     down = run("downgrade", "base")
     assert down.returncode == 0, down.stderr
     up3 = run("upgrade", "head")

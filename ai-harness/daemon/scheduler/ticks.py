@@ -119,14 +119,16 @@ class TicksMixin:
             )
             if not blockers:
                 continue  # природа блокера не зависимости — человеку (СТ)
-            still_open = await session.execute(
-                sa.select(sa.func.count())
-                .select_from(TaskRelation)
-                .join(Task, Task.id == TaskRelation.to_task)
-                .where(
-                    TaskRelation.from_task == task.id,
-                    TaskRelation.kind == "blocked_by",
-                    Task.status_key.notin_(("done", "canceled")),
+            still_open = (
+                await session.execute(
+                    sa.select(sa.func.count())
+                    .select_from(TaskRelation)
+                    .join(Task, Task.id == TaskRelation.to_task)
+                    .where(
+                        TaskRelation.from_task == task.id,
+                        TaskRelation.kind == "blocked_by",
+                        Task.status_key.notin_(("done", "canceled")),
+                    )
                 )
             ).scalar_one()
             if still_open:

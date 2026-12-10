@@ -48,7 +48,7 @@ statuses:
   - key: approve
     label: На утверждении
     alias: approve
-    kind: acceptance
+    kind: closed
     stage_desc: "Спецификация прошла ревью; агент не работает — человек утверждает или возвращает"
   - key: done
     label: Спецификация утверждена
