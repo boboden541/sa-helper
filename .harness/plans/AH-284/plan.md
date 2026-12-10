@@ -32,11 +32,11 @@
 | № | Факт | Где |
 |---|---|---|
 | 1 | `pause()` закрывает прогоны сама: finished_at=outcome=interrupted, снимает резерв, пишет Chronicle за каждый прогон, возвращает `interrupted` | `ai-harness/backend/src/usecase/settings/pipeline.py:58-112` |
-| 2 | Контроллер глобальной паузы: `POST /pipeline-pause`, `PipelinePauseIn` c `extra="forbid"`, reason без ограничения длины | `ai-harness/backend/src/api/controllers/settings/pipeline.py:55-88` |
-| 3 | Флаг паузы — строка `daemon.paused` в `app_setting`; ни автора, ни времени, ни причины | `ai-harness/backend/src/usecase/settings/pipeline.py:64-73` |
+| 2 | Контроллер глобальной паузы: `POST /pipeline-pause`, `PipelinePauseIn` c `extra="forbid"`, reason без ограничения длины | `ai-harness/backend/src/api/controllers/settings/pipeline.py:58-61`, `:77-88` |
+| 3 | Флаг паузы — строка `daemon.paused` в `app_setting`; ни автора, ни времени, ни причины | `ai-harness/backend/src/usecase/settings/pipeline.py:67-73` |
 | 4 | Журнал настроек пишется через `record_and_commit(session, who_id, entity, summary, diff)`; глобальная пауза пишет entity `"flow"` | `ai-harness/backend/src/usecase/journal/settings_journal.py:16-20`, `pipeline.py:105-110` |
 | 5 | Сущности журнала: `flow|connection|agent|matrix|project|board` — «project» предусмотрено | `ai-harness/backend/src/repository/models/journal.py:129` |
-| 6 | `Project` УЖЕ хранит паузу: `paused` (bool, server_default false), `paused_at`, `paused_by` (FK user, ondelete SET NULL), `pause_reason`; CHECK `ck_project_pause_state`: paused=false ↔ paused_at IS NULL | `ai-harness/backend/src/repository/models/core.py:33-40`, миграция `ai-harness/db/migrations/versions/0025_project_conveyor_state.py:20-48` |
+| 6 | `Project` УЖЕ хранит паузу: `paused` (bool, server_default false), `paused_at`, `paused_by` (FK user, ondelete SET NULL), `pause_reason`; CHECK `ck_project_pause_state`: paused=false ↔ paused_at IS NULL | `ai-harness/backend/src/repository/models/core.py:33-40`, миграция `ai-harness/db/migrations/versions/0025_project_conveyor_state.py:39-63` |
 | 7 | `TaskRun.finished_at` (NULL = незавершён), `Task.project_id` — есть; текущий запрос закрытия отбирает незавершённые не-чат прогоны join'ом TaskRun→Task→User | `ai-harness/backend/src/repository/models/task.py:212-248`, `:26-40`, `pipeline.py:78-86` |
 | 8 | Маршрут-образец по-проектного действия: `POST /projects/{project_id}/archive` — `project_id: str` + `uuid_or_400(project_id)`, `DomainError` → `ApiError(400, err.message)` | `ai-harness/backend/src/api/controllers/settings/projects.py:117-129` |
 | 9 | Сценарий-образец: `set_archived` — `session.get(Project)`, `raise DomainError("Проект не найден")`, commit | `ai-harness/backend/src/usecase/settings/projects.py:138-144` |
@@ -50,7 +50,7 @@
 | 17 | Слово «pause» в тестах демона — только retry_pauses (нерелевантно); единственный тест с `daemon.paused` — test_pause_freeze.py (демон, freeze-автоматика) | `ai-harness/tests/daemon/test_pause_freeze.py:1` |
 | 18 | Seed: «Алексей» — человек; «Eve» — is_chat_bot=True | `ai-harness/db/seeds/seed_dev.py:243-255` |
 | 19 | Фикстуры тестов: `session` (тестовая БД), `client` (httpx ASGI), `actor_id`, `_test_db` | `ai-harness/tests/conftest.py:95-119` |
-| 20 | Клиент-тест создаёт задачу через `create_task(...)` + `TaskRun(...)` руками (без finished_at = незавершённый) | `ai-harness/tests/backend/test_pipeline_health.py:12-46` |
+| 20 | Клиент-тест создаёт задачу через `create_task(...)` + `TaskRun(...)` руками (без finished_at = незавершённый) | `ai-harness/tests/backend/test_pipeline_health.py:9-46` |
 
 ## 3. Отступления/уточнения СТ (решено планом, исполнителю не переобсуждать)
 
@@ -90,11 +90,11 @@
 | Система | Файлы | Роль / что смотреть |
 |---|---|---|
 | Сценарии паузы | `ai-harness/backend/src/usecase/settings/pipeline.py:58-112` (MODIFY), `ai-harness/backend/src/usecase/settings/projects.py:138-144` (ADD рядом) | убрать закрытие прогонов, добавить счёт; проектная пауза — новая функция |
-| Контроллеры | `ai-harness/backend/src/api/controllers/settings/pipeline.py:55-88` (MODIFY), `ai-harness/backend/src/api/controllers/settings/projects.py:117-129` (ADD рядом) | модели запроса, маршруты, uuid_or_400 |
+| Контроллеры | `ai-harness/backend/src/api/controllers/settings/pipeline.py:58-88` (MODIFY), `ai-harness/backend/src/api/controllers/settings/projects.py:117-129` (ADD рядом) | модели запроса, маршруты, uuid_or_400 |
 | Журнал | `ai-harness/backend/src/usecase/journal/settings_journal.py:16-20`, `repository/models/journal.py:125-133` | record_and_commit, entity=project |
 | Модель ответа/ошибок | `api/middleware/errors.py:9-36`, `api/_params.py`, `main.py:45-46` | 400 с field, 400 на мусорный UUID |
 | Клиент фронтенда | `frontend/src/api/client.ts:214-217` | тип ответа: interrupted → stopRequested (App.tsx значение не потребляет — UI не трогаем) |
-| Тесты | `tests/backend/test_project_conveyor_state.py` (схема уже проверена), `tests/backend/test_pipeline_health.py:12-46` (образец TaskRun), `tests/backend/test_settings_rest.py:150-176` (образец client-теста), `tests/conftest.py:95-119` | новые тесты AC по §8 |
+| Тесты | `tests/backend/test_project_conveyor_state.py` (схема уже проверена), `tests/backend/test_pipeline_health.py:9-46` (образец TaskRun), `tests/backend/test_settings_rest.py:150-176` (образец client-теста), `tests/conftest.py:95-119` | новые тесты AC по §8 |
 
 ## 5. Golden Reference (писать «по образцу»)
 
@@ -103,15 +103,15 @@
 - **Маршрут по-проектного действия с uuid_or_400** —
   `ai-harness/backend/src/api/controllers/settings/projects.py:117-129` (archive).
 - **Модель запроса с extra="forbid"** —
-  `ai-harness/backend/src/api/controllers/settings/pipeline.py:55-58` (PipelinePauseIn).
+  `ai-harness/backend/src/api/controllers/settings/pipeline.py:58-61` (PipelinePauseIn).
 - **Журнал настроек одной строкой** —
-  `ai-harness/backend/src/usecase/settings/pipeline.py:105-110` (record_and_commit).
+  `ai-harness/backend/src/usecase/settings/pipeline.py:104-110` (record_and_commit).
 - **Отбор незавершённых не-чат прогонов** —
-  `ai-harness/backend/src/usecase/settings/pipeline.py:78-86` (join TaskRun→Task→User,
+  `ai-harness/backend/src/usecase/settings/pipeline.py:79-90` (join TaskRun→Task→User,
   `finished_at IS NULL`, `is_chat_bot IS FALSE`) — переиспользовать как счётчик.
 - **REST-тест на эндпоинт с телом** — `tests/backend/test_settings_rest.py:150-176`
   (client без логина при auth.required=false).
-- **Фикстура «задача + незавершённый прогон»** — `tests/backend/test_pipeline_health.py:12-46`.
+- **Фикстура «задача + незавершённый прогон»** — `tests/backend/test_pipeline_health.py:9-46`.
 
 ## 6. Рецепт: глобальная пауза — `usecase/settings/pipeline.py` (MODIFY pause())
 
