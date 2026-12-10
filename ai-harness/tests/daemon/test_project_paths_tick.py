@@ -25,11 +25,11 @@ import uuid
 
 import pytest
 import sqlalchemy as sa
+from repository.models import Project
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from daemon.config import load_daemon_settings
 from daemon.scheduler.scheduler import Daemon
-from repository.models import Project
 
 PATH_CHECK = "daemon.path_check"
 

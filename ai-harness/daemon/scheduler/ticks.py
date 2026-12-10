@@ -93,9 +93,10 @@ class TicksMixin:
         """
         import asyncio
 
-        from daemon import path_check
         from repository.models import Project
         from usecase.journal.notifications import raise_event, resolve
+
+        from daemon import path_check
 
         rows = (
             (
