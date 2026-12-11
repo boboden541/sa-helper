@@ -57,6 +57,12 @@ _DEFAULTS = {
     "qa.orphan_sweep_enabled": "true",
     "qa.orphan_age_hours": "24",
     "qa.orphan_protected_names": "fnr8,uatdb",
+    # стековые операции (FNR_18 4.2.5): легальный рестарт живого демона из
+    # отчёта QA — демон исполняет сам при пустом конвейере; TTL отложенной
+    # операции (минуты). Демонтаж после перевода планов QA на песок — ключ
+    # выключается (критерий демонтажа СТ 4.3.3)
+    "daemon.stack_op_enabled": "true",
+    "daemon.stack_op_ttl_minutes": "30",
     # глобальная папка инструментов (одна на все проекты) — приоритет ниже,
     # чем свой agent_dir агента; ключ пишет backend (usecase/settings/tools.py)
     "agents.tools_dir": "",

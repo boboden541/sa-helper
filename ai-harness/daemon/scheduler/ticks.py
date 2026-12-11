@@ -60,6 +60,89 @@ class TicksMixin:
 
         return await nightly_orphan_sweep(session)
 
+    async def _tick_stack_ops(self, session: AsyncSession, cfg: dict[str, str]) -> int:
+        """Стековые операции (FNR_18 4.2.5): окно рестарта — исполнение при
+        пустом конвейере, TTL отложенных, реконсиляция executing (рестарт убил
+        процесс демона; оживший демон подтверждает операцию как done). Одна
+        операция за тик. Рестарт — отчуждённый процесс: переживает смерть демона."""
+        import asyncio as aio
+        import datetime as dt
+
+        from infrastructure.paths import host_to_container
+        from repository.models import Project, QaStackOp, Task, TaskRun
+
+        if (cfg.get("daemon.stack_op_enabled") or "true") == "false":
+            return 0
+        try:
+            ttl = int(cfg.get("daemon.stack_op_ttl_minutes") or 30)
+        except ValueError:
+            ttl = 30
+        now = dt.datetime.now(dt.timezone.utc)
+        ops = (
+            await session.execute(
+                sa.select(QaStackOp)
+                .where(QaStackOp.status.in_(("requested", "deferred", "executing")))
+                .order_by(QaStackOp.created_at)
+            )
+        ).scalars()
+        active = (
+            await session.execute(sa.select(sa.func.count()).select_from(TaskRun).where(TaskRun.finished_at.is_(None)))
+        ).scalar_one()
+        handled = 0
+        for op in ops:
+            if op.status == "executing":
+                # реконсиляция: executing старше 3 минут + этот демон жив =
+                # рестарт состоялся (иначе бы тик не шёл)
+                if op.updated_at and now - op.updated_at > dt.timedelta(minutes=3):
+                    op.status = "done"
+                    op.executed_at = now
+                    await self._stack_op_chronicle(session, op.task_id, "Рестарт демона выполнен (окно рестарта)")
+                    await session.commit()
+                    handled += 1
+                continue
+            if now - op.created_at > dt.timedelta(minutes=ttl):
+                op.status = "expired"
+                await self._stack_op_chronicle(session, op.task_id, f"Стековая операция истекла (TTL {ttl} мин) — вопрос владельцу")
+                await session.commit()
+                continue
+            if active > 0:
+                if op.status == "requested":
+                    op.status = "deferred"
+                    await self._stack_op_chronicle(session, op.task_id, f"Стековая операция отложена: конвейер непуст ({active} активных)")
+                    await session.commit()
+                continue
+            # окно: конвейер пуст — исполняем; отчуждённый дочерний процесс
+            # переживает смерть демона (рестарт гасит контейнер прямо сейчас)
+            task_row = await session.get(Task, op.task_id)
+            project = await session.get(Project, task_row.project_id) if task_row else None
+            repo_container = host_to_container(project.path) if project and project.path else None
+            if not repo_container:
+                op.status = "failed"
+                await self._stack_op_chronicle(session, op.task_id, "Стековая операция не удалась: путь проекта трекера не найден")
+                await session.commit()
+                continue
+            op.status = "executing"
+            op.updated_at = now
+            await session.commit()
+            compose_dir = f"{str(repo_container).rstrip('/')}/ai-harness"
+            script = f"sleep 2 && cd '{compose_dir}' && docker compose up -d daemon"
+            aio.create_subprocess_exec(
+                "/bin/sh", "-c", script,
+                stdout=aio.subprocess.DEVNULL, stderr=aio.subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            await self._stack_op_chronicle(session, op.task_id, "Окно рестарта: конвейер пуст — исполняется рестарт демона")
+            handled += 1
+            return handled  # одна операция за тик
+        return handled
+
+    @staticmethod
+    async def _stack_op_chronicle(session: AsyncSession, task_id, text: str) -> None:
+        from daemon.scheduler.helpers import _chronicle
+
+        session.add(_chronicle(task_id, "auto", text))
+        await session.commit()
+
     async def _tick_settings_audit(self, session: AsyncSession) -> int:
         """Детектор внешних мутаций критических настроек демона. Ключи,
         журналируемые собственными usecase-ами (daemon.paused, runlog.retention_days,

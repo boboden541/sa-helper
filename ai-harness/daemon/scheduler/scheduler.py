@@ -164,6 +164,15 @@ class Daemon(
                     "мост LiteLLM: sync не удался (%s) — повтор следующим тиком", err
                 )
                 summary["bridge"] = "error"
+            # стековые операции (FNR_18 4.2.5) — ДО запуска новых агентов:
+            # окно = пустой конвейер, запуск новых в этом же тике закрыл бы окно
+            try:
+                summary["stack_ops"] = await self._tick_stack_ops(session, cfg)
+            except Exception as err:  # noqa: BLE001 — шаг не роняет тик
+                logging.getLogger("daemon").warning(
+                    "стековые операции не удались (%s) — повтор следующим тиком", err
+                )
+                summary["stack_ops"] = "error"
             summary["launched"] = await self._launch_ready(session, cfg)
             summary["interrupted"] = await self._check_interrupts(session)
             # ночной дозор осиротевших ресурсов проб (FNR_18 4.2.4): раз в сутки,
