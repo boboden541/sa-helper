@@ -79,6 +79,15 @@ class RunRequest:
     create_tasks: Callable[..., Awaitable[dict]] | None = None
     command_policy: dict | None = None
     command_ask: Callable[[str], Awaitable[dict]] | None = None
+    # канал доставки команды остановки (СТ §4.3.2, AH-287): опрос отметки
+    # stop_requested() -> bool (SELECT по PK на каждый вызов инструмента) и
+    # факты stop_facts() -> dict; None — канал не подключён (легаси-вызовы,
+    # тесты) — по образцу ask_person/command_ask
+    stop_requested: Callable[[], Awaitable[bool]] | None = None
+    stop_facts: Callable[[], Awaitable[dict]] | None = None
+    # общее состояние канала остановки: пишут хуки (stop_hook/bash_hook),
+    # guard bash_hook не зависит от порядка вызова хуков SDK
+    stop_state: dict = field(default_factory=lambda: {"active": False, "instruction": None})
     # состояние счётчика ходов для turn_guard-хука (ведёт раннер, читает хук)
     turn_state: dict = field(default_factory=lambda: {"calls": 0, "warned": False})
 
@@ -201,6 +210,11 @@ class ClaudeCodeRunner:
     system (старт сессии) → thinking (текст/размышления ассистента, целиком)
     → tool (вызов) → tool_result (хвост результата) → report (итог).
     """
+
+    # умеет доставлять отказ на вызов инструмента (СТ §4.3.2.2 п.2): хуки
+    # PreToolUse крепятся в attach_harness. Имя флага закреплено планом AH-286 —
+    # их тик читает getattr(runner, "can_deliver_stop", False); не переименовывать
+    can_deliver_stop = True
 
     def __init__(self, sdk_module=None) -> None:
         if sdk_module is not None:
