@@ -80,7 +80,7 @@ async def pipeline_pause(
     session: AsyncSession = Depends(get_session),
     actor: User = Depends(get_actor),
 ):
-    """Пауза конвейера: демон не запускает новых агентов; активные прогоны
-    прерываются перехватом (ФТ-ah-32). Чат Eve не затрагивается — он идёт
-    через API, а не через демон; прогоны чат-ботов исключены из прерывания."""
+    """Пауза конвейера: демон не запускает новых агентов (ФТ-ah-32); прогоны
+    не закрываются — остановку выполняет демон на следующем тике (СТ FNR_17
+    §4.5.1.4). В ответе stopRequested — число незавершённых не-чат прогонов."""
     return await pipeline_uc.pause(session, actor, paused=payload.paused, reason=payload.reason)
