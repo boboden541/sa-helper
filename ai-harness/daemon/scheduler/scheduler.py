@@ -27,6 +27,7 @@ from daemon.scheduler.helpers import (
 from daemon.scheduler.launch import LaunchMixin
 from daemon.scheduler.reports import ReportMixin
 from daemon.scheduler.run import RunMixin
+from daemon.scheduler.stops import StopsMixin
 from daemon.scheduler.support import SupportMixin
 from daemon.scheduler.ticks import TicksMixin
 from daemon.scheduler.verification import VerificationMixin
@@ -50,6 +51,7 @@ class Daemon(
     ReportMixin,
     VerificationMixin,
     HandoffMixin,
+    StopsMixin,
 ):
     def __init__(self, sessionmaker, runner) -> None:
         self._maker = sessionmaker
@@ -72,6 +74,14 @@ class Daemon(
             }
             await self._touch_active(session)
             summary["heartbeat_lost"] = await self._sweep_dead_runs(session, cfg)
+            # шаг остановки прогонов (СТ FNR_17 §4.3.1, AH-286): до ветки
+            # глобальной паузы — работает в обоих ветках, и до отбора
+            # кандидатов (_launch_ready). Ключи — плоские int: лог главного
+            # цикла печатает summary при любом truthy значении
+            (
+                summary["stop_requested"],
+                summary["stopped"],
+            ) = await self._tick_stops(session, cfg)
             # глобальный пульс демона для compose-healthcheck (анализ 06.11:
             # у daemon-контейнера healthcheck не было вовсе)
             await session.execute(

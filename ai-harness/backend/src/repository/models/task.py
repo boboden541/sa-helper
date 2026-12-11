@@ -267,6 +267,10 @@ class TaskRun(Base):
     # на остановку (демон 4.3.1) и время фактической остановки прогона
     stop_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # признак «проект удаляется» (СТ §4.3.1.2 п.2/8, миграция 0027): пишет
+    # сценарий удаления (4.7.3), читает шаг остановки прогонов (4.3.1) —
+    # такие прогоны останавливаются без срока ожидания
+    project_deleting: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
 
 
 # Ссылки на UUID-диалект используются миграциями; держим импорт живым для mypy-полноты

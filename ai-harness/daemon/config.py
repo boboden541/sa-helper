@@ -35,6 +35,10 @@ _DEFAULTS = {
     "daemon.check_timeout_seconds": "600",
     "daemon.stall_runs": "2",
     "daemon.question_wait_minutes": "15",
+    # срок ожидания агента после запроса на остановку (СТ FNR_17 §4.3.1.2 п.14,
+    # AH-286): 0 — сразу принудительная остановка; нечисловое/отрицательное —
+    # по умолчанию; отдельного экрана нет — меняется в базе
+    "daemon.stop_grace_seconds": "180",
     "daemon.command_policy": "enforce",
     # политика Bash-команд: настроенные списки ask/refuse (regex по строке)
     # заменяют дефолт; доверенные хосты «host:port» (через запятую/перевод
@@ -76,3 +80,16 @@ def retry_pauses_minutes(cfg: dict[str, str]) -> list[int]:
     if not pauses:
         pauses = [int(x) for x in _DEFAULTS["daemon.retry_pauses_minutes"].split(",")]
     return pauses
+
+
+def stop_grace_seconds(cfg: dict[str, str]) -> int:
+    """Срок ожидания агента после запроса на остановку (СТ FNR_17 §4.3.1.2 п.14).
+    0 — сразу принудительная остановка; нечисловое или отрицательное значение —
+    дефолт 180 (мусор в app_setting не роняет тик — образец retry_pauses_minutes)."""
+    try:
+        value = int(float(cfg.get("daemon.stop_grace_seconds")))
+    except (TypeError, ValueError):
+        return int(_DEFAULTS["daemon.stop_grace_seconds"])
+    if value < 0:
+        return int(_DEFAULTS["daemon.stop_grace_seconds"])
+    return value

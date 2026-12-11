@@ -103,11 +103,11 @@ async def test_project_conveyor_state_columns(session):
     # task_artifact.kind остаётся varchar(16) (четыре вида укладываются)
     arts = await _columns(session, "task_artifact")
     assert "kind" in arts and arts["kind"][0] == "character varying"
-    # версия схемы — голова цепочки миграций (0026 добавляет AH-298, столбцы 0025 остаются)
+    # версия схемы — голова цепочки миграций (0027 добавляет AH-286, столбцы 0025/0026 остаются)
     version = (
         await session.execute(sa_text("SELECT version_num FROM alembic_version"))
     ).scalar_one()
-    assert version == "0026"
+    assert version == "0027"
     # автор паузы ссылается на user с очисткой при удалении (СТ §4.1.1.2.5)
     fk_def = await _constraint_def(session, "project", "fk_project_paused_by_user")
     assert fk_def is not None, "fk_project_paused_by_user отсутствует"
