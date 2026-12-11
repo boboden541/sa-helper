@@ -122,14 +122,9 @@ async def _add_projects(
 
 async def _project_row(eng, project_id) -> dict:
     async with _maker(eng)() as s:
-        row = (
-            await s.execute(
-                sa.text(
-                    "SELECT path_status, path_checked_at, path_detail "
-                    "FROM project WHERE id = :i"
-                ),
-                {"i": project_id},
-            )
+        row = await s.execute(
+            sa.text("SELECT path_status, path_checked_at, path_detail FROM project WHERE id = :i"),
+            {"i": project_id},
         )
         if row.rowcount == 0:
             return {}
@@ -140,23 +135,31 @@ async def _notifications(eng, mnemonic: str | None = None) -> list[dict]:
     async with _maker(eng)() as s:
         if mnemonic:
             rows = (
-                await s.execute(
-                    sa.text(
-                        "SELECT code, event_key, message, tech_detail, resolved_at "
-                        "FROM notification WHERE code = :m ORDER BY created_at"
-                    ),
-                    {"m": mnemonic},
-                )
-            ).mappings().all()
-        else:
-            rows = (
-                await s.execute(
-                    sa.text(
-                        "SELECT code, event_key, message, tech_detail, resolved_at "
-                        "FROM notification ORDER BY created_at"
+                (
+                    await s.execute(
+                        sa.text(
+                            "SELECT code, event_key, message, tech_detail, resolved_at "
+                            "FROM notification WHERE code = :m ORDER BY created_at"
+                        ),
+                        {"m": mnemonic},
                     )
                 )
-            ).mappings().all()
+                .mappings()
+                .all()
+            )
+        else:
+            rows = (
+                (
+                    await s.execute(
+                        sa.text(
+                            "SELECT code, event_key, message, tech_detail, resolved_at "
+                            "FROM notification ORDER BY created_at"
+                        )
+                    )
+                )
+                .mappings()
+                .all()
+            )
     return [dict(r) for r in rows]
 
 
@@ -300,8 +303,7 @@ async def test_ac_421_2_missing_raises_notification_once(hengine):
         assert n["event_key"] == "provider_or_path_down"
         assert n["code"] == proj["mnemonic"]
         assert n["message"] == (
-            f"Путь проекта {proj['mnemonic']} недоступен: "
-            f"Каталог не существует: {gone}"
+            f"Путь проекта {proj['mnemonic']} недоступен: Каталог не существует: {gone}"
         )
         assert n["resolved_at"] is None
 
@@ -353,9 +355,7 @@ async def test_unknown_transition_keeps_notification_open(hengine, monkeypatch):
         assert len(await _notifications(hengine, proj["mnemonic"])) == 1
 
         # проверка не завершилась (здесь — быстрый unknown вместо 5-с таймаута)
-        monkeypatch.setattr(
-            pc, "check_directory", lambda p: ("unknown", pc.UNKNOWN_TIMEOUT_DETAIL)
-        )
+        monkeypatch.setattr(pc, "check_directory", lambda p: ("unknown", pc.UNKNOWN_TIMEOUT_DETAIL))
         await daemon.tick()
         notifs = await _notifications(hengine, proj["mnemonic"])
         assert len(notifs) == 1 and notifs[0]["resolved_at"] is None
@@ -558,6 +558,7 @@ async def test_ac_421_8_project_deleted_between_read_and_write(hengine, monkeypa
 
         def deleting_check(host_path: str) -> tuple[str, str]:
             if host_path == victim_path:
+
                 async def _delete():
                     eng2 = create_async_engine(_url())
                     try:
