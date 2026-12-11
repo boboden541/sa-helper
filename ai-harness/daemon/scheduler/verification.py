@@ -508,6 +508,45 @@ class VerificationMixin:
             await remember_command(s, task.project_id, command)
             await s.commit()
 
+    def _resource_register_factory(self, task, run_id):
+        """resource_register(kind, ref, note) для раннера (FNR_18 4.2.2): запись
+        реестра ресурсов проб qa_resource. Колбэк открывает свою сессию; задача
+        и прогон подставляются из контекста прогона. Пара «тип + ссылка»
+        уникальна: повторная регистрация обновляет note/прогон (updated=true).
+        Вне прогона (run_id нет) — отказ: реестр без прогона не осмыслен."""
+
+        async def resource_register(kind: str, ref: str, note: str | None) -> dict:
+            from repository.models import QaResource
+
+            if run_id is None:
+                raise ValueError("регистрация ресурса доступна только в прогоне")
+            async with self._maker() as s:
+                existing = (
+                    await s.execute(
+                        sa.select(QaResource).where(
+                            QaResource.kind == kind, QaResource.ref == ref
+                        )
+                    )
+                ).scalar_one_or_none()
+                if existing is not None:
+                    existing.note = note
+                    existing.run_id = run_id
+                    existing.task_id = task.id
+                    await s.commit()
+                    return {"ok": True, "id": str(existing.id), "updated": True}
+                row = QaResource(
+                    task_id=task.id,
+                    run_id=run_id,
+                    kind=kind,
+                    ref=ref,
+                    note=note,
+                )
+                s.add(row)
+                await s.commit()
+                return {"ok": True, "id": str(row.id), "updated": False}
+
+        return resource_register
+
     async def _allowed_commands(self, session, project_id) -> list[str]:
         from usecase.settings.command_policy import allowed_commands
 
