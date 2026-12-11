@@ -64,9 +64,7 @@ async def projects_cleanup(session):
     )
     # задачи проектов + чужие задачи, ссылающиеся на наши истории (группа b)
     await session.execute(
-        sa.delete(Task).where(
-            sa.or_(Task.project_id.in_(ids_sq), Task.story_id.in_(task_ids_sq))
-        )
+        sa.delete(Task).where(sa.or_(Task.project_id.in_(ids_sq), Task.story_id.in_(task_ids_sq)))
     )
     await session.execute(sa.delete(Project).where(Project.mnemonic.in_(mnemonics)))
     await session.commit()
