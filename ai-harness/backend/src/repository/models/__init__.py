@@ -35,6 +35,7 @@ from repository.models.task import (
     TaskRunLog,
     TaskTag,
 )
+from repository.models.qa_entities import QaResource, QaStackOp
 from repository.models.verification import TaskCheck, TaskClaim, TaskQuestion, Unknown
 
 __all__ = [
@@ -64,6 +65,8 @@ __all__ = [
     "Connection",
     "ProviderPreset",
     "ToolArtifact",
+    "QaResource",
+    "QaStackOp",
     "Checklist",
     "ChecklistItem",
     "Task",
