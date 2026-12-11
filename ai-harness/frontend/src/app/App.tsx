@@ -44,6 +44,19 @@ function commandTaskType(content: string): string | undefined {
   return fm ? /^task_type:\s*([a-z0-9_]+)\s*$/m.exec(fm[1])?.[1] : undefined
 }
 
+// «⋯» в строке фильтров появляется, когда окно уже ~1200px; порог держится
+// в одном месте — CSS-медиазапрос для этого меню не используется сознательно
+export function useNarrowFilters(): boolean {
+  const [narrow, setNarrow] = useState(() => window.matchMedia('(max-width: 1200px)').matches)
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 1200px)')
+    const h = (e: MediaQueryListEvent) => setNarrow(e.matches)
+    mq.addEventListener('change', h)
+    return () => mq.removeEventListener('change', h)
+  }, [])
+  return narrow
+}
+
 export function App() {
   const { view, theme, toggleTheme, applyHash, navigate, eveOpen, setEve } = useApp()
   const isTaskPage = view === 'task' && window.location.hash.endsWith('/page')
@@ -55,13 +68,15 @@ export function App() {
   const [createPrefill, setCreatePrefill] = useState<CreatePrefill | undefined>()
   const [cmdOpen, setCmdOpen] = useState(false)
   const [cmds, setCmds] = useState<{ name: string; description?: string | null }[]>([])
+  const fetchCmds = () => {
+    if (cmds.length > 0) return
+    void fetch('/api/v1/tools').then((r) => r.json()).then((d) => {
+      setCmds((d.items ?? []).filter((i: { kind: string }) => i.kind === 'command').map(
+        (i: { name: string; description?: string | null }) => ({ name: i.name, description: i.description })))
+    }).catch(() => {})
+  }
   const toggleCmds = () => {
-    if (!cmdOpen && cmds.length === 0) {
-      void fetch('/api/v1/tools').then((r) => r.json()).then((d) => {
-        setCmds((d.items ?? []).filter((i: { kind: string }) => i.kind === 'command').map(
-          (i: { name: string; description?: string | null }) => ({ name: i.name, description: i.description })))
-      }).catch(() => {})
-    }
+    fetchCmds()
     setCmdOpen((v) => !v)
   }
   const runCommand = (name: string) => {
@@ -78,6 +93,7 @@ export function App() {
   const [projects, setProjects] = useState<{ mnemonic: string; name: string; isArchived: boolean; openCount?: number }[]>([])
   const [needLogin, setNeedLogin] = useState(false)
   const [boardEdit, setBoardEdit] = useState(false)
+  const narrowFilters = useNarrowFilters()
   const [, force] = useState(0)
 
   useEffect(() => {
@@ -185,6 +201,22 @@ export function App() {
 
   if (needLogin) return <Login onDone={() => { setNeedLogin(false); reload() }} />
 
+  // строки реестра команд: общий вид для «⚡ Команда» (широкий экран) и «⋯» (узкий)
+  const cmdRows = (closeMenu: boolean) => (
+    <>
+      {cmds.length === 0 && <div className="muted" style={{ fontSize: 12 }}>Реестр пуст — просканируйте папку в «Настройки → Инструменты»</div>}
+      {cmds.map((c) => (
+        <div key={c.name} className="rel" onClick={(e) => {
+          if (closeMenu) e.currentTarget.closest('details')?.removeAttribute('open')
+          runCommand(c.name)
+        }}>
+          <span className="code">/{c.name}</span>
+          <span className="rt">{(c.description ?? '').slice(0, 70)}</span>
+        </div>
+      ))}
+    </>
+  )
+
   const filters = (
     <div className="filters" role="group" aria-label="Фильтр по типам задач — можно выбрать несколько">
       {TYPE_FILTERS.map(([key, label]) => key === '' ? (
@@ -203,26 +235,40 @@ export function App() {
         title="Терминальные статусы («Завершено», «Отменено») не показываются"
         onClick={() => setHideTerminal(!hideTerminal)}>скрыть завершённые</button>
       <span className="cnt">{tasks.length} задач</span>
-      {view === 'board' && (
+      {view === 'board' && !narrowFilters && (
         <button className={`btn small ${boardEdit ? 'primary' : ''}`}
           title="Создавайте колонки, меняйте названия, цвета и порядок"
           onClick={() => setBoardEdit(!boardEdit)}>✎ Правка доски</button>
       )}
       <button className="btn small primary" onClick={() => setCreateOpen(true)}>+ Задача</button>
-      <div style={{ position: 'relative' }}>
-        <button className="btn small" onClick={toggleCmds} title="Команды из папки инструментов">⚡ Команда</button>
-        {cmdOpen && (
-          <div className="proj-drop" style={{ right: 0 }}>
-            {cmds.length === 0 && <div className="muted" style={{ fontSize: 12 }}>Реестр пуст — просканируйте папку в «Настройки → Инструменты»</div>}
-            {cmds.map((c) => (
-              <div key={c.name} className="rel" onClick={() => runCommand(c.name)}>
-                <span className="code">/{c.name}</span>
-                <span className="rt">{(c.description ?? '').slice(0, 70)}</span>
-              </div>
-            ))}
+      {narrowFilters ? (
+        // «⋯» собирает редкие действия доски; «+ Задача» видна на любой ширине
+        <details className="pop filters-more"
+          onToggle={(e) => { if ((e.target as HTMLDetailsElement).open) fetchCmds() }}>
+          <summary className="icon-btn" title="Правка доски и команды"
+            aria-label="Дополнительные действия доски">⋯</summary>
+          <div className="pop-body">
+            {view === 'board' && (
+              <button className={`btn small ${boardEdit ? 'primary' : ''}`}
+                onClick={(e) => {
+                  setBoardEdit(!boardEdit)
+                  e.currentTarget.closest('details')?.removeAttribute('open')
+                }}>✎ Правка доски</button>
+            )}
+            <div className="ph">Команды</div>
+            {cmdRows(true)}
           </div>
-        )}
-      </div>
+        </details>
+      ) : (
+        <div style={{ position: 'relative' }}>
+          <button className="btn small" onClick={toggleCmds} title="Команды из папки инструментов">⚡ Команда</button>
+          {cmdOpen && (
+            <div className="proj-drop" style={{ right: 0 }}>
+              {cmdRows(false)}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   )
 
@@ -273,12 +319,12 @@ export function App() {
           </label>
           {connInfo !== null ? (
             <span className="conn" title={`Активное ИИ-подключение: ${connInfo?.name} (${connInfo?.model})`}>
-              <span className="dot" style={{ background: '#25935b' }} /> {connInfo?.name}
+              <span className="dot" style={{ background: '#25935b' }} /> <span className="conn-label">{connInfo?.name}</span>
             </span>
           ) : (
             <button className="conn off" title="Активное ИИ-подключение не выбрано — нажмите, чтобы перейти к настройкам"
               onClick={() => navigate('#settings/providers')}>
-              <span className="dot" style={{ background: '#c07d1e' }} /> Подключение не настроено
+              <span className="dot" style={{ background: '#c07d1e' }} /> <span className="conn-label">Подключение не настроено</span>
             </button>
           )}
           <details className="pop">
