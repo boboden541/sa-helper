@@ -157,3 +157,104 @@ async def reap_recently_closed(session: AsyncSession, maker, window_seconds: int
         for key in ("reaped", "skipped", "failed"):
             summary[key].extend(partial[key])
     return summary
+
+
+async def nightly_orphan_sweep(session: AsyncSession) -> dict:
+    """Ночной дозор (СТ FNR_18 4.2.4), раз в сутки: осиротевшие записи реестра
+    (прогон закрыт или удалён, отметки уборки нет, возраст сверх порога) и
+    незарегистрированный мусор по конвенциям имён (Exited-контейнеры проектов
+    задач harness-*). Живой контур, demo_data и защищённые имена не трогаются;
+    сомнительное остаётся открытым. Ключ qa.orphan_sweep_enabled=false — спит."""
+    import datetime as dt
+
+    async def get_setting(key: str, default: str) -> str:
+        val = (
+            await session.execute(sa.text("SELECT value FROM app_setting WHERE key = :k"), {"k": key})
+        ).scalar_one_or_none()
+        return val if val is not None else default
+
+    if await get_setting("qa.orphan_sweep_enabled", "true") == "false":
+        return {"disabled": True}
+    today = dt.datetime.now(dt.timezone.utc).date().isoformat()
+    if await get_setting("qa.orphan_sweep_last", "") == today:
+        return {"skipped_today": True}
+    try:
+        age_hours = int(await get_setting("qa.orphan_age_hours", "24"))
+    except ValueError:
+        age_hours = 24
+    protected = [
+        p.strip().lower()
+        for p in (await get_setting("qa.orphan_protected_names", "fnr8,uatdb")).split(",")
+        if p.strip()
+    ]
+    result: dict = {"registry": [], "containers": [], "skipped": [], "failed": []}
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=age_hours)
+
+    # 1) осиротевшие записи реестра
+    rows = (
+        await session.execute(
+            sa.select(QaResource).where(
+                QaResource.reaped_at.is_(None),
+                QaResource.registered_at < cutoff,
+                sa.or_(
+                    QaResource.run_id.is_(None),
+                    sa.text(
+                        "EXISTS (SELECT 1 FROM task_run tr WHERE tr.id = qa_resource.run_id "
+                        "AND tr.finished_at IS NOT NULL)"
+                    ),
+                ),
+            )
+        )
+    ).scalars()
+    for row in rows:
+        if is_live_contour(row.ref) or row.kind == "demo_data":
+            result["skipped"].append(row.ref)
+            continue
+        try:
+            await run_reap_command(row.kind, row.ref)
+        except Exception as err:  # noqa: BLE001 — неудачный остаётся открытым
+            result["failed"].append(row.ref)
+            await session.execute(
+                sa.text(
+                    "UPDATE qa_resource SET note = :n WHERE id = :i AND reaped_at IS NULL"
+                ),
+                {"n": f"дозор: уборка не удалась: {str(err)[:160]}", "i": str(row.id)},
+            )
+            await session.commit()
+            continue
+        row.reaped_at = sa.func.now()
+        row.reaped_by = "nightly"
+        await session.commit()
+        result["registry"].append(row.ref)
+
+    # 2) незарегистрированный мусор: Exited-контейнеры проектов задач harness-*
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "docker", "ps", "-a", "--filter", "name=harness-",
+            "--filter", "status=exited", "--format", "{{.Names}}",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        names_out, _ = await asyncio.wait_for(proc.communicate(), 30)
+        names = [n.strip() for n in names_out.decode().splitlines() if n.strip()]
+    except Exception:  # noqa: BLE001 — docker недоступен: контейнерный шаг пропускается
+        names = []
+    for name in names:
+        low = name.lower()
+        if any(p in low for p in protected) or is_live_contour(name):
+            result["skipped"].append(name)
+            continue
+        try:
+            await run_reap_command("container", name)
+            result["containers"].append(name)
+        except Exception as err:  # noqa: BLE001
+            result["failed"].append(f"{name}: {str(err)[:80]}")
+
+    await session.execute(
+        sa.text(
+            "INSERT INTO app_setting (key, value) VALUES ('qa.orphan_sweep_last', :v) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+        ),
+        {"v": today},
+    )
+    await session.commit()
+    return result

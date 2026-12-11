@@ -51,6 +51,12 @@ _DEFAULTS = {
     # уборка ресурсов проб по реестру qa_resource (FNR_18 4.2.3): false —
     # режим диагностики, записи копятся открытыми, ресурсы не гасятся
     "qa.cleanup_enabled": "true",
+    # ночной дозор (FNR_18 4.2.4): осиротевшие записи реестра и Exited-контейнеры
+    # проектов задач harness-*; возраст осиротевшего (часы) и защищённые имена
+    # (чужие рабочие контуры — через запятую)
+    "qa.orphan_sweep_enabled": "true",
+    "qa.orphan_age_hours": "24",
+    "qa.orphan_protected_names": "fnr8,uatdb",
     # глобальная папка инструментов (одна на все проекты) — приоритет ниже,
     # чем свой agent_dir агента; ключ пишет backend (usecase/settings/tools.py)
     "agents.tools_dir": "",

@@ -53,6 +53,13 @@ class TicksMixin:
 
         return await reap_recently_closed(session, session.get_bind, window_seconds=300)
 
+    async def _tick_qa_orphan_sweep(self, session: AsyncSession) -> dict:
+        """Ночной дозор (FNR_18 4.2.4): раз в сутки — осиротевшие записи реестра
+        и Exited-контейнеры проектов задач. Сбой шага не роняет тик."""
+        from usecase.qa.cleanup import nightly_orphan_sweep
+
+        return await nightly_orphan_sweep(session)
+
     async def _tick_settings_audit(self, session: AsyncSession) -> int:
         """Детектор внешних мутаций критических настроек демона. Ключи,
         журналируемые собственными usecase-ами (daemon.paused, runlog.retention_days,

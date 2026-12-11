@@ -166,6 +166,18 @@ class Daemon(
                 summary["bridge"] = "error"
             summary["launched"] = await self._launch_ready(session, cfg)
             summary["interrupted"] = await self._check_interrupts(session)
+            # ночной дозор осиротевших ресурсов проб (FNR_18 4.2.4): раз в сутки,
+            # по образцу ретеншна; сбой не роняет тик
+            try:
+                sweep = await self._tick_qa_orphan_sweep(session)
+                summary["orphan_sweep"] = (
+                    len(sweep.get("registry") or []) + len(sweep.get("containers") or [])
+                )
+            except Exception as err:  # noqa: BLE001 — шаг не роняет тик
+                logging.getLogger("daemon").warning(
+                    "ночной дозор не удался (%s) — повтор следующим тиком", err
+                )
+                summary["orphan_sweep"] = "error"
             await self._retention_tick(session)
             return summary
 
