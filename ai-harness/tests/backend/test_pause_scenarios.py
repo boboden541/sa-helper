@@ -23,9 +23,7 @@ PROJECT_REASON = "Заморозка зависимостей"
 async def _actor(session):
     from repository.models import User
 
-    return (
-        await session.execute(sa.select(User).where(User.name == "Алексей"))
-    ).scalar_one()
+    return (await session.execute(sa.select(User).where(User.name == "Алексей"))).scalar_one()
 
 
 async def _user_id(session, name: str):
@@ -81,10 +79,7 @@ async def _clear_global_flag(session):
 async def _project_row(session, project_id):
     return (
         await session.execute(
-            sa.text(
-                "SELECT paused, paused_at, paused_by, pause_reason "
-                "FROM project WHERE id = :i"
-            ),
+            sa.text("SELECT paused, paused_at, paused_by, pause_reason FROM project WHERE id = :i"),
             {"i": project_id},
         )
     ).one()
@@ -96,7 +91,7 @@ async def _journal(session, summary_prefix: str) -> dict:
         await session.execute(
             sa.text(
                 "SELECT j.entity, j.summary, u.name FROM settings_journal j "
-                "JOIN \"user\" u ON u.id = j.who_id "
+                'JOIN "user" u ON u.id = j.who_id '
                 "WHERE j.summary LIKE :p || '%' ORDER BY j.created_at DESC LIMIT 1"
             ),
             {"p": summary_prefix},
@@ -124,9 +119,7 @@ async def test_global_pause_sets_flag_without_closing_runs(client, session, acto
     eve_id = await _user_id(session, "Eve")
     eve_task, eve_run = await _task_with_run(session, actor, "PA", agent_id=eve_id)
 
-    r = await client.post(
-        "/api/v1/pipeline-pause", json={"paused": True, "reason": GLOBAL_REASON}
-    )
+    r = await client.post("/api/v1/pipeline-pause", json={"paused": True, "reason": GLOBAL_REASON})
     assert r.status_code == 200
     data = r.json()
     assert data["paused"] is True
@@ -134,9 +127,7 @@ async def test_global_pause_sets_flag_without_closing_runs(client, session, acto
 
     # флаг стоит
     flag = (
-        await session.execute(
-            sa.text("SELECT value FROM app_setting WHERE key = 'daemon.paused'")
-        )
+        await session.execute(sa.text("SELECT value FROM app_setting WHERE key = 'daemon.paused'"))
     ).scalar_one()
     assert flag == "true"
 
@@ -151,9 +142,7 @@ async def test_global_pause_sets_flag_without_closing_runs(client, session, acto
         assert fresh.finished_at is None, "сценарий не закрывает прогоны (демон — 4.3.1)"
         assert fresh.outcome is None
     reserved = (
-        await session.execute(
-            sa.text("SELECT reserved_by FROM task WHERE id = :i"), {"i": task.id}
-        )
+        await session.execute(sa.text("SELECT reserved_by FROM task WHERE id = :i"), {"i": task.id})
     ).scalar_one()
     assert str(reserved) == str(actor.id), "сценарий не снимает резерв задачи"
 
@@ -188,9 +177,7 @@ async def test_global_resume_clears_flag_zero_requested(client, session, actor_i
     assert data["stopRequested"] == 0, "при снятии — всегда 0 (решение досье §3.7)"
 
     flag = (
-        await session.execute(
-            sa.text("SELECT value FROM app_setting WHERE key = 'daemon.paused'")
-        )
+        await session.execute(sa.text("SELECT value FROM app_setting WHERE key = 'daemon.paused'"))
     ).scalar_one()
     assert flag == "false"
     entry = await _journal(session, "Конвейер возобновлён")
@@ -263,9 +250,7 @@ async def test_project_resume_clears_fields(client, session, actor_id, tmp_path)
 async def test_project_pause_unknown_id_400(client, session):
     import uuid as uuid_mod
 
-    r = await client.post(
-        f"/api/v1/projects/{uuid_mod.uuid4()}/pause", json={"paused": True}
-    )
+    r = await client.post(f"/api/v1/projects/{uuid_mod.uuid4()}/pause", json={"paused": True})
     assert r.status_code == 400
     assert r.json()["message"] == "Проект не найден"
 
@@ -337,8 +322,6 @@ async def test_global_pause_reason_501_rejected(client, session):
     assert r.json()["field"] == "reason"
     # флаг не записан после отказа
     flag = (
-        await session.execute(
-            sa.text("SELECT value FROM app_setting WHERE key = 'daemon.paused'")
-        )
+        await session.execute(sa.text("SELECT value FROM app_setting WHERE key = 'daemon.paused'"))
     ).scalar_one_or_none()
     assert flag != "true"
