@@ -1,0 +1,44 @@
+[17:35:10] === STP2-B проба старт (pid 37942) ===
+[17:35:11] preflight: paused=false, stop_grace_seconds='5'
+[17:35:11] preflight: незавершённых прогонов=4, из них чат-ботов=0 (ожидаю 0 до вставки фикстуры)
+[17:35:11] STP2-B task_id=8357bf3c-2747-4587-b749-1c4f2c392702
+[17:35:11] страховка: stop_grace_seconds=3600
+[17:35:11] Eve-прогон вставлен: id=543881ce-34d4-4cf8-973b-acdd8db1b968
+INSERT 0 1 (heartbeat свежий)
+[17:35:11] daemon.paused -> true (flip_ts=2026-12-11 17:35:11.183404+00)
+[17:35:33] тик разметил прогонов: 4 (итерация 12, ~24 с после флипа)
+[17:35:33] итог ожидания: размечено 4 не-чат прогонов
+[17:35:33] === НАБЛЮДЕНИЯ ===
+[17:35:33] -- незавершённые прогоны (код | агент | is_chat_bot | stop_requested_at | stopped_at):
+STP2-B | Тестировщик | false | 2026-12-11 17:35:32.815913+00 | NULL
+STP2-C | Тестировщик | false | 2026-12-11 17:35:32.815913+00 | NULL
+STP2-D | Тестировщик | false | 2026-12-11 17:35:32.815913+00 | NULL
+STP2-E | Тестировщик | false | 2026-12-11 17:35:32.815913+00 | NULL
+STP2-B | Eve | true | NULL | NULL
+[17:35:33] -- состояние Eve-прогона:
+[17:35:33] -- ВЕРДИКТ: Eve-прогон размечен= (ожидаю 0 — чат-бот исключён фильтром stops.py:74)
+[17:35:33] -- хроника с момента флипа (код | сообщение):
+STP2-D | Работа остановлена человеком: пауза конвейера
+STP2-C | Работа остановлена человеком: пауза конвейера
+STP2-B | Работа остановлена человеком: пауза конвейера
+STP2-E | Работа остановлена человеком: пауза конвейера
+[17:35:33] -- хвост журнала демона:
+2026-12-11 17:23:01,794 claude_agent_sdk._internal.transport.subprocess_cli INFO Using bundled Claude Code CLI: /usr/local/lib/python3.11/site-packages/claude_agent_sdk/_bundled/claude
+2026-12-11 17:23:01,804 claude_agent_sdk._internal.transport.subprocess_cli INFO Using bundled Claude Code CLI: /usr/local/lib/python3.11/site-packages/claude_agent_sdk/_bundled/claude
+[claude-code:unrecognized_model] {"model":"glm-5.3-flash","query_source":"generate_session_title"}
+[claude-code:unrecognized_model] {"model":"glm-5.3-flash","query_source":"generate_session_title"}
+[claude-code:unrecognized_model] {"model":"glm-5.3-flash","query_source":"generate_session_title"}
+2026-12-11 17:35:32,832 root INFO тик: {'launched': 0, 'blocked_no_agent': 0, 'mirrored': 0, 'heartbeat_lost': 0, 'paused': True, 'bridge': None, 'stop_requested': 4, 'stopped': 0, 'interrupted': 0}
+[17:35:33] -- ВЕРДИКТ: Eve-прогон закрыт кем-то в окне= (ожидаю 0 — фаза B его не трогает, очистка 300 с не наступила)
+[17:35:33] === завершение наблюдений, откат через trap EXIT ===
+[17:35:33] === ОТКАТ (гарантия EXIT) ===
+[17:35:33] daemon.paused -> false
+[17:35:34] stop_requested_at снят со всех незавершённых прогонов
+[17:35:34] daemon.stop_grace_seconds -> '5' (исходное)
+[17:35:34] ОШИБКА: не закрыл Eve-прогон 543881ce-34d4-4cf8-973b-acdd8db1b968
+INSERT 0 1
+[17:35:34] === СОСТОЯНИЕ ПОСЛЕ ОТКАТА ===
+paused=false
+grace=5
+unfinished_marked=0
+eve_unfinished=1
