@@ -32,10 +32,6 @@ def test_routine_commands_are_allowed():
         "docker exec -it x sh",
         "git checkout task/AH-1",
         "git apply patch.diff",
-        "git push origin task/AH-1",
-        "git push -u origin task/AH-289",
-        "git push --set-upstream origin task/AH-289",
-        "git push task/AH-1",
     ):
         assert decide_command(cmd)[0] == ALLOW, cmd
 
@@ -66,16 +62,19 @@ def test_destructive_commands_are_refused():
         "git push origin main",
         "git push origin master",
         "git push origin HEAD:main",
+        "git push origin task/AH-1",
+        "git push -u origin task/AH-289",
+        "git push task/AH-1",
+        "git push",
+        "git push origin",
+        "git push origin HEAD",
+        "git push origin feature/foo",
     ):
         assert decide_command(cmd)[0] == REFUSE, cmd
 
 
 def test_risky_commands_ask_human():
     for cmd in (
-        "git push",
-        "git push origin",
-        "git push origin HEAD",
-        "git push origin feature/foo",
         "rm -rf src/legacy",
         "git stash drop",
         "docker rm x",
@@ -255,7 +254,7 @@ def test_policy_mode_off_and_always_allow():
     on = policy_from_settings({"daemon.command_policy": "enforce"}, ["pytest -q"])
     assert decide_with_policy("pytest -q", on)[0] == ALLOW
     assert decide_with_policy("  FOO=1   pytest -q ", on)[0] == ALLOW  # нормализация
-    assert decide_with_policy("pytest -q && git push", on)[0] == ASK  # составная — не «всегда»
+    assert decide_with_policy("pytest -q && git push", on)[0] == REFUSE  # составная — не «всегда»
 
 
 def test_normalize_strips_env_assignments():
