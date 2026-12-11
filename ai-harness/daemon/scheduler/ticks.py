@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import datetime as dt
 
 import sqlalchemy as sa
@@ -75,12 +76,36 @@ class TicksMixin:
             )
         await session.commit()
 
+    def _path_check_pool(self, projects: int) -> concurrent.futures.ThreadPoolExecutor:
+        """Выделенный пул потоков шага проверки пути (ревью AH-282, B1).
+
+        task.cancel() не прерывает УЖЕ ЗАПУЩЕННЫЙ поток, а default executor
+        у единственного цикла демона один и общий: мост sync_bridge (bridge.py,
+        to_thread) ждёт его await-ом без таймаута — зависшие проверки сетевых
+        каталогов (stale NFS/SMB-маунт) в общем пуле насыщают воркеров и
+        останавливают весь тик, heartbeat протухает при живом процессе
+        (restart: unless-stopped выход процесса не ловит). Воркеры шага
+        запирают деградацию внутри шага (все проекты уходят в unknown —
+        штатное поведение по СТ §4.2.1.2.4), мост и остальные шаги продолжают
+        работать на default executor. Размер — с запасом по числу проектов,
+        потолок 32.
+        """
+        pool = getattr(self, "_path_check_executor", None)
+        if pool is None:
+            pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(max(4, projects), 32),
+                thread_name_prefix="path-check",
+            )
+            self._path_check_executor = pool
+        return pool
+
     async def _tick_project_paths(self, session: AsyncSession, cfg: dict[str, str]) -> dict:
         """Проверка пути всех не-архивных проектов (СТ FNR_17 §4.2.1.2).
 
         Каждый тик, в том числе на глобальной паузе (AC-4.2.1.7); архивные
         не проверяются (AC-4.2.1.6). Проверки каталогов — вне основного потока
-        тика (asyncio.to_thread) под ОБЩИМ лимитом 5 с на все проекты
+        тика (выделенный пул _path_check_pool — ревью B1) под ОБЩИМ лимитом
+        5 с на все проекты
         (НФТ §4.2.1.5.1): по таймауту проекты без результата получают unknown,
         позднее завершившаяся проверка результат не перезаписывает — задача
         отменена до записи (п. 5). Запись результатов — одним executemany-
@@ -112,11 +137,13 @@ class TicksMixin:
             return {}
 
         results: dict = {}
+        loop = asyncio.get_running_loop()
+        pool = self._path_check_pool(len(rows))
 
         async def _check_one(project_id, host_path: str) -> None:
             try:
-                results[project_id] = await asyncio.to_thread(
-                    path_check.check_directory, host_path
+                results[project_id] = await loop.run_in_executor(
+                    pool, path_check.check_directory, host_path
                 )
             except Exception as err:  # noqa: BLE001 — неожиданный отказ → unknown, тик живёт
                 results[project_id] = ("unknown", str(err))
