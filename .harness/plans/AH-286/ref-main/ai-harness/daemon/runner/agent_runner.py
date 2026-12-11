@@ -1,0 +1,519 @@
+"""Контракт раннера агента (риск R7, СТ §4.3.1 + решение владельца: Claude Agent SDK).
+
+Вход: скилл + контекст задачи + worktree. Выход: RunReport (статус, summary,
+обновления чеклистов, артефакт, предложенный переход). Heartbeat и прерывание —
+зона ответственности scheduler (_touch_active/_sweep_dead_runs) и
+reservation.release_reservation.
+
+Живой лог (решение владельца 26.10.2026): раннер отдаёт каждое событие SDK
+через req.on_event(kind, text=None, data=None) — промт, размышления,
+вызовы инструментов, результаты, отчёт. Панель «вкладка Агент» стримит их
+в реальном времени; демон пишет строки в task_run_log.
+
+Токены (решение владельца 27.10.2026): usage каждого хода SDK накапливается
+и отдаётся событием req.emit("usage", data={input, output, cache}) —
+накопительные абсолютные значения за прогон; демон пишет их в task_run,
+а интерфейс показывает живой счётчик (например «1300К»).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from daemon.runner.harness_tools import COMMAND_POLICY_NOTE, attach_harness, harness_tools_note
+from daemon.runner.tools_link import (
+    _link_agent_dir,
+    link_tools_for_cwd,
+    unlink_tools_for_cwd,
+)
+
+EventFn = Callable[..., Awaitable[None]]
+
+# Старый SDK без поля env у опций: ANTHROPIC_* ставятся в os.environ всего
+# процесса — два параллельных прогона с разными подключениями могли уйти
+# с чужим токеном/моделью. Такие прогоны сериализуются локом; современный
+# путь (options.env) работает без локи — параллелизм сохраняется.
+_ENV_LOCK = asyncio.Lock()
+
+# лимит SDK на вызов MCP-инструмента, когда прогон умеет спрашивать человека
+# (по умолчанию у CLI он короче ожидания ответа — вопрос обрывался бы таймаутом).
+# Значение в МИЛЛИСЕКУНДАХ (CLI парсит duration-строки вида «2h» как число —
+# «2» миллисекунд роняло вопрос «timed out after 1s»); 1 час покрывает
+# daemon.question_wait_minutes с запасом
+ASK_TOOL_TIMEOUT = "3600000"
+
+
+@dataclass
+class RunRequest:
+    task_code: str
+    context_md: str
+    persona: str | None = None  # «Имя — роль»: единственная персона-строка от агента
+    worktree_path: Path | None = None
+    # cwd прогона без worktree (папка проекта); при worktree cwd = worktree_path
+    cwd_path: str | None = None
+    provider: dict | None = None  # {protocol,url,model,token} расшифрован только здесь
+    timeouts: dict = field(default_factory=lambda: {"start": 300, "work": 1800})
+    allowed_tools: tuple[str, ...] = ("Read", "Grep", "Glob", "Edit", "Write", "Bash")
+    model: str | None = None  # модель прогона (иначе модель подключения)
+    mcp_servers: dict | None = None  # {имя: {url|command, …}} — MCP-серверы
+    agent_dir: str | None = None  # папка агентов (.claude); путь уже в координатах контейнера
+    skills_md: tuple[str, ...] = ()  # содержимое явно назначенных скиллов (реестр инструментов)
+    skills: tuple[str, ...] = ()  # имена скиллов; первый — вызовом /имя первой строкой промта
+    max_turns: int = 100  # ходов SDK; демон всегда передаёт app_setting daemon.max_turns
+    resume_session_id: str | None = None  # продолжить прошлую сессию (лимит ходов/таймаут)
+    soft_turns: int | None = None  # мягкий лимит ходов: смена сессии до деградации контекста
+    on_event: EventFn | None = None  # async (kind, text=None, data=None)
+    # инструменты прогона «harness» (in-process MCP) и политика команд (0021):
+    # ask_person(question, choices) -> dict, self_check() -> dict,
+    # command_ask(command) -> dict; None — инструмент недоступен в этом прогоне
+    ask_person: Callable[..., Awaitable[dict]] | None = None
+    self_check: Callable[[], Awaitable[dict]] | None = None
+    # создание подзадач истории ПО ХОДУ РАБОТЫ (AH-196): create_tasks(tasks) ->
+    # {created: [{code, title}], skipped: [title], failed: [причина]}; None —
+    # инструмент недоступен. Та же доменная логика, что у блока tasks_create
+    # отчёта (AH-195): идемпотентность по title — общий хелпер с ним
+    create_tasks: Callable[..., Awaitable[dict]] | None = None
+    command_policy: dict | None = None
+    command_ask: Callable[[str], Awaitable[dict]] | None = None
+    # канал доставки команды остановки (СТ §4.3.2, AH-287): опрос отметки
+    # stop_requested() -> bool (SELECT по PK на каждый вызов инструмента) и
+    # факты stop_facts() -> dict; None — канал не подключён (легаси-вызовы,
+    # тесты) — по образцу ask_person/command_ask
+    stop_requested: Callable[[], Awaitable[bool]] | None = None
+    stop_facts: Callable[[], Awaitable[dict]] | None = None
+    # общее состояние канала остановки: пишут хуки (stop_hook/bash_hook),
+    # guard bash_hook не зависит от порядка вызова хуков SDK
+    stop_state: dict = field(default_factory=lambda: {"active": False, "instruction": None})
+    # состояние счётчика ходов для turn_guard-хука (ведёт раннер, читает хук)
+    turn_state: dict = field(default_factory=lambda: {"calls": 0, "warned": False})
+
+    async def emit(self, kind: str, text: str | None = None, data: dict | None = None) -> None:
+        if self.on_event is None:
+            return
+        try:
+            await self.on_event(kind, text=text, data=data)
+        except Exception:  # noqa: BLE001 — лог не должен ронять прогон
+            pass
+
+
+def _build_prompt(req: RunRequest) -> str:
+    """Промт прогона: персона + вызов скилла + контекст задачи + контракт отчёта.
+
+    Скилл-первый запуск (решение владельца 09.11.2026): сессия начинается
+    явным вызовом /имя-скилла — методология активируется командой, а не
+    подкладывается пассивным текстом (пассивный текст модель вольна
+    недоиспользовать). Первый скилл из списка — вызовом, остальные —
+    приложенным текстом. Персона — только имя агента."""
+    parts = [f"Ты — {req.persona or 'исполнитель этапа конвейера'}."]
+    if req.skills:
+        parts.append(f"/{req.skills[0]}")
+    parts.append(f"# Контекст задачи\n{req.context_md}")
+    if req.skills:
+        secondary = req.skills_md[1:]
+        if secondary:
+            parts.append("# Дополнительные скиллы (справочно)\n" + "\n\n".join(secondary))
+    elif req.skills_md:
+        parts.append("# Подключённые скиллы (реестр инструментов)\n" + "\n\n".join(req.skills_md))
+    parts.append(REPORT_CONTRACT)
+    note = harness_tools_note(req)
+    if note:
+        parts.append(note)
+    if req.command_policy and req.command_policy.get("mode") != "off":
+        parts.append(COMMAND_POLICY_NOTE)
+    return "\n\n".join(parts)
+
+
+def _options_cls(sdk) -> type:
+    """Класс опций: в SDK 0.2+ это ClaudeAgentOptions, в старых версиях — ClaudeCodeOptions."""
+    cls = getattr(sdk, "ClaudeAgentOptions", None) or getattr(sdk, "ClaudeCodeOptions", None)
+    if cls is None:
+        raise RuntimeError(
+            "claude-agent-sdk: не найден класс опций (ClaudeAgentOptions/ClaudeCodeOptions)"
+        )
+    return cls
+
+
+def _options_kwargs(req: RunRequest, fields: set[str]) -> dict:
+    """Опции вызова SDK — только те, что поддерживаются данной версией пакета.
+
+    Неизвестные данной версии опции тихо отбрасываются: старый SDK не падает
+    от новых полей профиля агента."""
+    kwargs: dict = {
+        "cwd": str(req.cwd_path or req.worktree_path or ""),
+        "allowed_tools": list(req.allowed_tools),
+        "permission_mode": "acceptEdits",
+        "max_turns": int(getattr(req, "max_turns", 100) or 100),
+    }
+    if req.model:
+        kwargs["model"] = req.model
+    if req.mcp_servers:
+        kwargs["mcp_servers"] = req.mcp_servers
+    if req.agent_dir:
+        # подхват .claude из worktree: скиллы, команды, субагенты, настройки
+        kwargs["setting_sources"] = ["project"]
+    if getattr(req, "resume_session_id", None):
+        # продолжение оборванной сессии (лимит ходов/таймаут); старый SDK без
+        # поля resume тихо отбросит опцию и начнёт свежую сессию
+        kwargs["resume"] = req.resume_session_id
+    return {k: v for k, v in kwargs.items() if k in fields}
+
+
+def _sdk_env(provider: dict | None) -> dict[str, str]:
+    """ANTHROPIC_* из расшифрованного подключения.
+
+    anthropic — напрямую (совместимый прокси: Anthropic, z.ai, …).
+    openai — через мост LiteLLM (сайдкар переводит /v1/messages в
+    chat/completions): адрес моста и мастер-ключ берутся из окружения,
+    ключ провайдера внутрь SDK-процесса не попадает."""
+    if not provider:
+        return {}
+    import os
+
+    if provider.get("protocol") == "openai":
+        model = provider.get("bridge_model") or provider.get("model") or ""
+        return {
+            "ANTHROPIC_BASE_URL": os.getenv("LITELLM_URL", "http://litellm:4000"),
+            "ANTHROPIC_AUTH_TOKEN": os.getenv("LITELLM_MASTER_KEY", "sk-harness-bridge"),
+            "ANTHROPIC_MODEL": model,
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
+        }
+    if provider.get("protocol") not in (None, "anthropic"):
+        return {}
+    env: dict[str, str] = {}
+    if provider.get("token"):
+        env["ANTHROPIC_AUTH_TOKEN"] = provider["token"]
+    if provider.get("url"):
+        env["ANTHROPIC_BASE_URL"] = provider["url"]
+    if provider.get("model"):
+        env["ANTHROPIC_MODEL"] = provider["model"]
+        env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = provider["model"]
+    return env
+
+
+class RunnerTimeout(Exception):
+    """SDK/process did not produce messages within configured timeouts."""
+
+
+class RunnerSoftLimit(Exception):
+    """Сессия достигла мягкого лимита ходов: контекст вырос, продуктивность
+    хода падает — завершаем и продолжаем в СВЕЖЕЙ сессии (handoff из лога)."""
+
+
+class ClaudeCodeRunner:
+    """Реальный раннер: headless Claude Agent SDK в worktree задачи.
+
+    Каждое сообщение SDK превращается в событие req.on_event:
+    system (старт сессии) → thinking (текст/размышления ассистента, целиком)
+    → tool (вызов) → tool_result (хвост результата) → report (итог).
+    """
+
+    # умеет доставлять отказ на вызов инструмента (СТ §4.3.2.2 п.2): хуки
+    # PreToolUse крепятся в attach_harness. Имя флага закреплено планом AH-286 —
+    # их тик читает getattr(runner, "can_deliver_stop", False); не переименовывать
+    can_deliver_stop = True
+
+    def __init__(self, sdk_module=None) -> None:
+        if sdk_module is not None:
+            self._sdk = sdk_module  # подменный SDK для тестов
+            return
+        try:
+            import claude_agent_sdk as sdk  # noqa: F401
+
+            self._sdk = sdk
+        except ImportError as err:  # pragma: no cover
+            raise RuntimeError(
+                "claude-agent-sdk не установлен: pip install 'ai-harness[daemon]'"
+                " (и CLI Claude Code: npm i -g @anthropic-ai/claude-code)"
+            ) from err
+
+    async def _iterate_sdk(self, req, prompt, options, collected, usage):
+        """Iterates SDK messages with per-message timeout and process cleanup.
+
+        The old code iterated without timeouts: a hung SDK = an eternal asyncio
+        task, an unkilled process, and a task stuck forever in _active.
+        """
+        import asyncio
+
+        loop = asyncio.get_running_loop()
+        t = req.timeouts or {}
+        start_to = float(t.get("start", 300))
+        work_to = float(t.get("work", 1800))
+        deadline = loop.time() + work_to
+        gen = self._sdk.query(prompt=prompt, options=options)
+        started = False
+        turns = 0
+        try:
+            while True:
+                remaining = start_to if not started else max(0.0, deadline - loop.time())
+                try:
+                    message = await asyncio.wait_for(gen.__anext__(), timeout=remaining)
+                except StopAsyncIteration:
+                    break
+                except asyncio.TimeoutError:
+                    raise RunnerTimeout("start" if not started else "work") from None
+                started = True
+                # ход = сообщение АССИСТЕНТА; tool-результаты (UserMessage с
+                # ToolResultBlock) и служебные сообщения ходами не считаются.
+                # Прежняя проверка bool(content) считала и tool-результаты —
+                # лимит тратился вдвое быстрее (аудит 09.12: в оборванных
+                # прогонах thinking+tool+tool_result = ровно soft_turns)
+                turns += await self._emit_message(req, message, collected, usage)
+                if req.soft_turns and turns >= req.soft_turns:
+                    # мягкий лимит: сессия длинная — ход дорожает (кэш = ходы x
+                    # префикс), внимание размывается. Завершаем; прогресс — в
+                    # чеклисте/коммитах; следующий прогон = свежая сессия + handoff
+                    await req.emit(
+                        "system", text=f"мягкий лимит ходов ({req.soft_turns}) — смена сессии"
+                    )
+                    raise RunnerSoftLimit(str(req.soft_turns)) from None
+        finally:
+            try:
+                await gen.aclose()
+            except Exception:
+                pass
+        return turns
+
+    async def run(self, req: RunRequest) -> RunReport:
+        prompt = _build_prompt(req)
+        await req.emit("prompt", text=prompt)
+        opts_cls = _options_cls(self._sdk)
+        fields = {f.name for f in dataclasses.fields(opts_cls)}
+        if req.agent_dir and req.worktree_path:
+            mode = _link_agent_dir(req.agent_dir, req.worktree_path)
+            note: str | None = f"папка инструментов подключена ({mode}): {req.agent_dir} → .claude"
+        else:
+            # прогон без worktree (анализ, QA): временная ссылка в корне проекта
+            note = await link_tools_for_cwd(req.agent_dir, req.cwd_path)
+        if note:
+            await req.emit("system", text=note)
+        try:
+            return await self._run(req, prompt, opts_cls, fields)
+        finally:
+            await unlink_tools_for_cwd(req.agent_dir, req.cwd_path)
+
+    async def _run(self, req, prompt, opts_cls, fields) -> RunReport:
+        options = opts_cls(**_options_kwargs(req, fields))
+        attach_harness(self._sdk, req, options, fields)
+        env = _sdk_env(req.provider)
+        if req.ask_person is not None:
+            # инструмент ask_person ждёт человека минутами: лимит на вызов MCP-инструмента
+            # не должен обрывать ожидание (craft-anything поднимает его для длинных сборок)
+            env = {**env, "MCP_TOOL_TIMEOUT": env.get("MCP_TOOL_TIMEOUT") or ASK_TOOL_TIMEOUT}
+        if env and "env" in fields:
+            # современный путь: окружение живёт ТОЛЬКО в опциях этого SDK-вызова,
+            # os.environ процесса не трогается — параллельные прогоны с разными
+            # подключениями не перезаписывают токены/модели друг у друга
+            # (раньше env всегда шёл в os.environ без локи: второй прогон
+            # уводил первый на чужой токен, анализ 11.11.2026)
+            options.env = env
+            return await self._run_env(req, prompt, options, None)
+        if env:
+            # legacy-SDK без поля env у опций: окружение ставится в os.environ
+            # всего процесса — сериализуем такие прогоны, иначе два параллельных
+            # прогона с разными подключениями уйдут с чужим токеном (анализ 30.10)
+            async with _ENV_LOCK:
+                return await self._run_env(req, prompt, options, env)
+        return await self._run_env(req, prompt, options, None)
+
+    async def _run_env(self, req: RunRequest, prompt: str, options, env: dict | None) -> RunReport:
+        """Сам прогон: окружение провайдера в os.environ только на время
+        прогона (legacy-путь — под _ENV_LOCK), таймауты, сбор текста отчёта."""
+        import os
+
+        saved_env = None
+        if env:
+            saved_env = {k: os.environ.get(k) for k in env}
+            os.environ.update(env)
+        collected: list[str] = []
+        usage: dict = {"input": 0, "output": 0, "cache": 0, "total": 0}
+        turns = 0
+        try:
+            turns = await self._iterate_sdk(req, prompt, options, collected, usage)
+        except RunnerTimeout as err:
+            await req.emit("system", text=f"timeout: {err.args[0]}")
+            phase = "старт" if err.args and err.args[0] == "start" else "работа"
+            return RunReport(
+                status="failed",
+                summary_md=f"Таймаут прогона ({phase}) — процесс агента остановлен демоном",
+                outcome_code="timeout_start" if phase == "старт" else "timeout_work",
+            )
+        except RunnerSoftLimit as err:
+            # не failed-дефект: плановая смена сессии до деградации длинного
+            # контекста; прогресс в чеклисте/коммитах, handoff уйдёт в контекст
+            await req.emit("system", text="смена сессии (мягкий лимит ходов)")
+            return RunReport(
+                status="failed",
+                summary_md=f"Мягкий лимит ходов ({err}) — плановая смена сессии: "
+                f"прогресс в чеклисте и коммитах, следующий прогон "
+                f"продолжит с открытых пунктов",
+                outcome_code="soft_turns",
+            )
+        finally:
+            if saved_env is not None:
+                import os
+
+                for k, v in saved_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+        report = parse_report("\n".join(collected))
+        if report.status == "failed" and (
+            req.turn_state.get("max_turns_hit") or turns >= req.max_turns
+        ):
+            # исчерпание жёсткого лимита ходов: код для resume-логики демона
+            # (раньше распознавалось подстрокой "Reached maximum number of turns")
+            report.outcome_code = "turns_limit"
+        await req.emit(
+            "report",
+            text=report.summary_md,
+            data={"status": report.status, "proposed_transition": report.proposed_transition},
+        )
+        return report
+
+    async def _emit_message(
+        self, req: RunRequest, message, collected: list[str], usage: dict
+    ) -> bool:
+        """Обработка сообщения SDK; True = это был ХОД ассистента (для мягкого
+        лимита — tool-результаты и служебные сообщения ходами не считаются:
+        раньше лимит втрое агрессивнее задуманного — VITRINA-1, 02.11)."""
+        subtype = getattr(message, "subtype", None)
+        if subtype == "error_max_turns":
+            # исчерпан жёсткий лимит ходов — точный исход для resume-логики
+            req.turn_state["max_turns_hit"] = True
+        if subtype == "init":
+            # SDK >= 0.2.x: данные init лежат в message.data (словарь), а не в
+            # атрибутах — раньше session_id всегда читался как None, resume
+            # молча не включался, и каждый ретрай стартовал с чистого листа
+            init = getattr(message, "data", None) or {}
+            await req.emit(
+                "system",
+                text="сессия агента запущена",
+                data={
+                    "model": init.get("model", getattr(message, "model", None)),
+                    "cwd": init.get("cwd", getattr(message, "cwd", None)),
+                    "tools": init.get("tools", getattr(message, "tools", None)),
+                    "session_id": init.get("session_id", getattr(message, "session_id", None)),
+                },
+            )
+            return False
+        _accumulate_usage(message, usage)
+        if usage.get("total"):
+            await req.emit("usage", data=dict(usage))
+        content = getattr(message, "content", None)
+        if content is None and getattr(message, "result", None) is not None:
+            # ResultMessage: итоговый текст (не ход); subtype несёт исход сессии
+            # (error_max_turns — исчерпан жёсткий лимит ходов)
+            collected.append(str(message.result))
+            return False
+        assistant_turn = _is_assistant_message(message)
+        for block in content or []:
+            btype = type(block).__name__
+            text = getattr(block, "text", None)
+            thinking = getattr(block, "thinking", None)
+            name = getattr(block, "name", None)
+            if name and hasattr(block, "input"):  # ToolUseBlock
+                await req.emit(
+                    "tool", text=name, data={"input": _short_input(getattr(block, "input", None))}
+                )
+            elif (
+                btype == "ToolResultBlock"
+                or hasattr(block, "content")
+                and text is None
+                and name is None
+            ):
+                await req.emit("tool_result", text=_tail(str(getattr(block, "content", ""))))
+            elif thinking:
+                await req.emit("thinking", text=thinking)
+            elif text:
+                collected.append(text)
+                await req.emit("thinking", text=text)
+        return assistant_turn
+
+
+def _is_assistant_message(message) -> bool:
+    """Ход = сообщение ассистента. SDK-сообщения различаются по имени класса
+    (AssistantMessage / UserMessage / ResultMessage) или полю type; фолбэк —
+    роль во вложенном message и эвристика по контенту (тестовые фейки):
+    сообщение, состоящее только из tool-результатов, ходом не считается."""
+
+    def _is_result_block(block) -> bool:
+        # тот же предикат, что в разборе блоков (_emit_message)
+        return type(block).__name__ == "ToolResultBlock" or (
+            getattr(block, "text", None) is None
+            and getattr(block, "name", None) is None
+            and hasattr(block, "content")
+        )
+
+    mtype = getattr(message, "type", None)
+    if mtype is not None:
+        return str(mtype) == "assistant"
+    cls = type(message).__name__
+    if cls in ("AssistantMessage", "SDKAssistantMessage"):
+        return True
+    if cls in (
+        "UserMessage",
+        "SDKUserMessage",
+        "SystemMessage",
+        "SDKSystemMessage",
+        "ResultMessage",
+        "SDKResultMessage",
+    ):
+        return False
+    inner = getattr(message, "message", None)
+    role = inner.get("role") if isinstance(inner, dict) else getattr(inner, "role", None)
+    if role:
+        return str(role) == "assistant"
+    content = getattr(message, "content", None)
+    if isinstance(content, str):
+        return True
+    if isinstance(content, list) and content:
+        return not all(_is_result_block(block) for block in content)
+    return bool(content)
+
+
+def _uget(usage, key: str) -> int:
+    """usage бывает dict (ResultMessage) и объектом anthropic (AssistantMessage.message)."""
+    if usage is None:
+        return 0
+    val = usage.get(key, 0) if isinstance(usage, dict) else getattr(usage, key, 0)
+    return int(val or 0)
+
+
+def _accumulate_usage(message, acc: dict) -> None:
+    """Прибавляет usage хода к накопителю; сумма — input+output+cache («потрачено токенов»)."""
+    u = getattr(message, "usage", None)
+    if u is None:  # у AssistantMessage usage внутри исходного Message (message.message)
+        u = getattr(getattr(message, "message", None), "usage", None)
+    raw_in = _uget(u, "input_tokens")
+    raw_out = _uget(u, "output_tokens")
+    raw_cache = _uget(u, "cache_read_input_tokens") + _uget(u, "cache_creation_input_tokens")
+    if not (raw_in or raw_out or raw_cache):
+        return
+    acc["input"] += raw_in
+    acc["output"] += raw_out
+    acc["cache"] += raw_cache
+    acc["total"] = acc["input"] + acc["output"] + acc["cache"]
+
+
+def _short_input(inp, n: int = 400) -> dict | None:
+    """Краткая форма аргументов инструмента для лога (без сырья целиком)."""
+    if isinstance(inp, dict):
+        return {k: _tail(str(v), 200) for k, v in list(inp.items())[:6]}
+    if inp is None:
+        return None
+    return {"raw": _tail(str(inp), n)}
+
+
+from daemon.runner.fake_runner import FakeRunner  # noqa: F401 — реэкспорт (DAEMON_DEMO и fallback демона; тесты)
+from daemon.runner.report_contract import (  # noqa: F401 — реэкспорт: демон и тесты импортируют отсюда
+    REPORT_CONTRACT,
+    RunReport,
+    _tail,  # разбор блоков сообщений
+    is_provider_unreachable,
+    parse_report,
+)

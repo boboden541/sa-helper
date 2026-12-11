@@ -1,0 +1,38 @@
+{
+  "project": "AH",
+  "note": "Манифест тестового стенда AI-Harness (AH-185). Адреса — как видны из контейнера агента/демона: сервисы опубликованы compose на localhost хоста, из контейнеров доступны как host.docker.internal. Порты взяты из docker-compose.yml (backend 8000, postgres 5433, frontend 8088). Исключение из правила «не использовать порты трекера 8000/8088/5433»: проект ai-harness — это и ЕСТЬ трекер (self-hosted, docker-compose.yml в корне проекта), отдельного стенда на портах 21000–29999 у него нет; выделять новые порты значило бы поднимать второй экземпляр трекера. Демон проверяет TCP-доступность каждого base_url/dsn перед прогоном (daemon/scheduler/support.py:81 _verify_stand).",
+  "services": {
+    "backend": {
+      "type": "api",
+      "base_url": "http://host.docker.internal:8000",
+      "health": "/api/v1/healthz",
+      "description": "REST API трекера (FastAPI). Доска: GET /api/v1/alias-columns, PATCH /api/v1/alias-columns/{id}; задачи: GET /api/v1/tasks (фильтры project, type, status — multi-value; q, excludeTerminal, limit≤200, offset)"
+    },
+    "frontend": {
+      "type": "web",
+      "base_url": "http://host.docker.internal:8088",
+      "description": "Канбан-доска (собранный фронт, nginx). BASE_URL по умолчанию для Playwright: frontend/playwright.config.ts. Образ собирается вручную и может отставать от main: свежие фичи могут отсутствовать в бандле :8088 — штамп сборки виден в подсказке логотипа (__APP_BUILD__ = git rev-parse HEAD); проверено 08.12.2026 (AH-192): образ 11:47 не содержал фичу, смерженную в 12:34, — смоук гонять на preview свежего dist (USE_PREVIEW=1, :4173) или пересобрать образ"
+    },
+    "postgres": {
+      "type": "db",
+      "dsn": "postgresql://harness:harness@host.docker.internal:5433/ai_harness",
+      "test_dsn": "postgresql://harness:harness@host.docker.internal:5433/ai_harness_test",
+      "description": "База трекера: таблицы alias_column, flow_status, task. Схема кода — голова миграций 0027 (AH-286, СТ FNR_17 §4.3.1; 0025 паузa конвейера AH-280, 0026 каскадное удаление AH-284): у project — пауза конвейера (paused, paused_at, paused_by → user, pause_reason) и состояние пути (path_status ok|missing|readonly|unknown, path_checked_at, path_detail); у task_run — отметки остановки (stop_requested_at, stopped_at) и признак project_deleting (0027, boolean NOT NULL default false — ставит сценарий удаления 4.7.3, читает шаг остановки 4.3.1); task_artifact.kind — 4-й вид отчёта handoff (body_md ≤ 20000 знаков). Живая БД получает 0027 применением миграции после слияния ветки задачи (до применения — 0026). Тестовая БД — для pytest (TEST_DATABASE_URL в .env.example)"
+    }
+  },
+  "e2e": {
+    "runner": "npx playwright test",
+    "cwd": "frontend",
+    "base_url_env": "PLAYWRIGHT_BASE_URL",
+    "default_base_url": "http://host.docker.internal:8088",
+    "specs": {
+      "board-columns.spec.ts": "Сквозной смоук доски AH-192 (T6 истории AH-185) одной цепочкой: фильтр колонок в «Правке доски» → DnD заголовка → сохранение (перезагрузка, порядок с сервера) → свёрнутая «Отменено» → side-page → закрыть"
+    },
+    "rule": "Сценарии с мутациями (создание задач, перевод статусов, правка колонок) — только в своей песочнице: свои колонки создавать и удалять, чужие не трогать (правило 10.11.2026, frontend/e2e/full-sweep.spec.ts:285). Мутации КОЛОНОК (перетаскивание в «Правке доски», board-columns.spec.ts, column-dnd.spec.ts): только перетаскивать и ВОЗВРАЩАТЬ — beforeAll снимает слепок GET /alias-columns, afterAll PATCH-ом возвращает каждой колонке её position по id (не по индексу: на стенде дубль позиции 10) и сверяет итог со слепком; в теле PATCH обязателен label (схема AliasColumnIn)"
+  },
+  "unit": {
+    "frontend": "npm test  (vitest run; модель доски — frontend/src/tests/boardModel.test.ts)",
+    "backend": "pytest tests/backend (проверено 08.12.2026 из контейнера агента: pip install pytest pytest-asyncio; TEST_DATABASE_URL=postgresql+asyncpg://harness:harness@host.docker.internal:5433/ai_harness_test; прогон из каталога ai-harness — alembic script_location относительный)",
+    "daemon": "pytest tests/daemon (та же среда и тот же каталог прогона, что backend; дополно AH-193 08.12.2026 — декомпозиция AH-193 требует зелёные tests/backend И tests/daemon: T1–T3 — тесты daemon, T4 — backend)"
+  }
+}

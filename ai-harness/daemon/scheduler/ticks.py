@@ -344,18 +344,50 @@ class TicksMixin:
         ).all()
         lost = 0
         for run, task in dead:
-            # по прогону (parallel: у задачи живёт соседний прогон — не трогаем)
-            await release_reservation(
-                session, task.id, str(run.id), "failed", "heartbeat пропал — возврат в очередь"
-            )
-            task.retry_count += 1
-            session.add(
-                _chronicle(
+            if run.stop_requested_at is not None:
+                # СТ FNR_17 §4.3.1.2 п.12 (AH-286): прогон с запросом, потерявший
+                # пульс, — процесса не существует (в т.ч. после перезапуска
+                # демона): закрыть как остановленный — «прерван»/paused, время
+                # остановки = момент закрытия, попытка НЕ списывается, вопросы
+                # закрыты — запрос переживает перезапуск, живя в базе
+                from daemon.questions import close_open_questions
+
+                await close_open_questions(session, str(run.id))
+                await release_reservation(
+                    session,
                     task.id,
-                    "heartbeat",
-                    f"Heartbeat пропал — резерв снят (попытка {run.attempt_no})",
+                    str(run.id),
+                    "interrupted",
+                    "heartbeat пропал — прогон закрыт очисткой по запросу на остановку",
+                    reason_code="paused",
+                    commit=False,
                 )
-            )
+                await session.execute(
+                    sa.update(TaskRun)
+                    .where(TaskRun.id == run.id, TaskRun.stopped_at.is_(None))
+                    .values(stopped_at=now)
+                )
+                session.add(
+                    _chronicle(
+                        task.id,
+                        "heartbeat",
+                        "Heartbeat пропал — прогон с запросом на остановку закрыт "
+                        "очисткой (попытка не списана)",
+                    )
+                )
+            else:
+                # по прогону (parallel: у задачи живёт соседний прогон — не трогаем)
+                await release_reservation(
+                    session, task.id, str(run.id), "failed", "heartbeat пропал — возврат в очередь"
+                )
+                task.retry_count += 1
+                session.add(
+                    _chronicle(
+                        task.id,
+                        "heartbeat",
+                        f"Heartbeat пропал — резерв снят (попытка {run.attempt_no})",
+                    )
+                )
             lost += 1
         if lost:
             await session.commit()

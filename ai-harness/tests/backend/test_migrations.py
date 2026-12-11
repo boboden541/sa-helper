@@ -89,6 +89,22 @@ async def _fk_deletion_actions() -> dict[str, str]:
         await conn.close()
 
 
+async def _pg_column_default(table: str, column: str) -> str | None:
+    """Дефолт столбца в каталоге базы MIG_DB (column_default), None — столбца нет."""
+    import asyncpg
+
+    conn = await asyncpg.connect(MIG_URL.replace("+asyncpg", ""))
+    try:
+        return await conn.fetchval(
+            "SELECT column_default FROM information_schema.columns "
+            "WHERE table_schema='public' AND table_name=$1 AND column_name=$2",
+            table,
+            column,
+        )
+    finally:
+        await conn.close()
+
+
 async def _conveyor_state():
     """Срез схемы MIG_DB: версия, столбцы 0025, тексты CHECK (types.SimpleNamespace)."""
     from types import SimpleNamespace
@@ -156,12 +172,17 @@ async def test_upgrade_downgrade_reupgrade():
     assert up1.returncode == 0, up1.stderr
     # AC-4.1.1.4: после подъёма столбцы состояния и новые ограничения на месте
     state = await _conveyor_state()
-    assert state.version == "0026", state.version
+    # голова цепочки — 0027 (AH-286: task_run.project_deleting, СТ §4.3.1.2 п.2/8)
+    assert state.version == "0027", state.version
     assert state.missing_columns == [], state.missing_columns
     assert state.pause_state_def, "ck_project_pause_state не поднят"
     assert state.stop_state_def, "ck_task_run_stop_state не поднят"
     assert state.handoff_len_def, "ck_task_artifact_handoff_len не поднят"
     assert "handoff" in state.kind_def, state.kind_def
+    # AC-4.3.1 (AH-286): столбец 0027 на месте — NOT NULL с дефолтом false
+    deleting_def = await _pg_column_default("task_run", "project_deleting")
+    assert deleting_def is not None, "task_run.project_deleting не поднят"
+    assert "false" in deleting_def.lower(), deleting_def
     # AC-4.7.1.5: после подъёма пять ключей каскадируют, ссылка на баг очищается
     actions = await _fk_deletion_actions()
     assert len(actions) == len(CASCADE_FKS) + len(SET_NULL_FKS), actions
@@ -172,10 +193,14 @@ async def test_upgrade_downgrade_reupgrade():
     down = run("downgrade", "0025")
     assert down.returncode == 0, down.stderr
     # AC-4.7.1.5: понижение на шаг возвращает всем шести ключам прежнее поведение
-    # (блокировка родителя), столбцы 0025 при этом остаются на месте
+    # (блокировка родителя), столбцы 0025 при этом остаются на месте;
+    # AH-286: понижение прошло через 0026 и 0027 — столбец project_deleting снят
     state = await _conveyor_state()
     assert state.version == "0025", state.version
     assert state.missing_columns == [], state.missing_columns
+    assert await _pg_column_default("task_run", "project_deleting") is None, (
+        "task_run.project_deleting не снят понижением"
+    )
     actions = await _fk_deletion_actions()
     assert all(action == "a" for action in actions.values()), actions
     down = run("downgrade", "0024")
@@ -193,7 +218,8 @@ async def test_upgrade_downgrade_reupgrade():
     up3 = run("upgrade", "head")
     assert up3.returncode == 0, up3.stderr
     state = await _conveyor_state()
-    assert state.version == "0026" and state.missing_columns == []
+    assert state.version == "0027" and state.missing_columns == []
+    assert await _pg_column_default("task_run", "project_deleting") is not None
     actions = await _fk_deletion_actions()
     assert all(actions[name] == "c" for name in CASCADE_FKS), actions
     assert all(actions[name] == "n" for name in SET_NULL_FKS), actions
