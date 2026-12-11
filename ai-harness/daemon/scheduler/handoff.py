@@ -161,6 +161,79 @@ async def _fallback_document(session, task: Task, run: TaskRun, cwd: str | None,
     return "\n".join(lines) + "\n"
 
 
+# коды причин, при которых следующий прогон получает ДОКУМЕНТ вместо блока
+# действий (СТ FNR_17 §4.3.4): handoff — документ агента, paused — запасной
+# документ демона; прочие обрывы (turns_limit/timeout_*/soft_turns/no_report) —
+# прежний блок последних действий
+HANDOFF_CONTEXT_CODES = frozenset({"handoff", "paused"})
+
+# заголовок секции контекста — формулировка СТ §4.3.4
+CONTEXT_SECTION_TITLE = "## Handoff — документ предыдущего агента"
+
+
+async def last_interrupt_run_id(session, task_id, agent_id, status_key) -> str | None:
+    """id последнего закрытого прогона задачи: предпочтение — обрыв ЭТОГО ЖЕ
+    агента на том же статусе (хвост чужого агента вводил в заблуждение),
+    фолбэк — любой обрыв; порядок предпочтений бывшего inline-запроса run.py,
+    сортировка по started_at. Вынесено из run.py (§4.3.4) без смены поведения."""
+    run_id = (
+        await session.execute(
+            sa.text(
+                "SELECT id FROM task_run WHERE task_id = :t "
+                "AND outcome IN ('failed', 'interrupted') "
+                "AND agent_id = :a AND status_key = :sk "
+                "ORDER BY started_at DESC LIMIT 1"
+            ),
+            {"t": str(task_id), "a": str(agent_id), "sk": status_key},
+        )
+    ).scalar_one_or_none()
+    if run_id is None:
+        run_id = (
+            await session.execute(
+                sa.text(
+                    "SELECT id FROM task_run WHERE task_id = :t "
+                    "AND outcome IN ('failed', 'interrupted') "
+                    "ORDER BY started_at DESC LIMIT 1"
+                ),
+                {"t": str(task_id)},
+            )
+        ).scalar_one_or_none()
+    return None if run_id is None else str(run_id)
+
+
+async def handoff_document_block(session, task_id, run_id) -> str | None:
+    """Готовая секция «Handoff — документ предыдущего агента» для контекста
+    следующего прогона (СТ FNR_17 §4.3.4) — или None, когда секции не должно быть.
+
+    Прогон run_id закрыт с кодом handoff|paused → ПОЛНЫЙ текст последней записи
+    task_artifact (kind='handoff', ORDER BY version DESC LIMIT 1) ИЗ БАЗЫ:
+    файл .harness/handoffs не читается (папка может быть недоступна вместе с
+    рабочей копией), текст не усекается — лимит записи §4.3.3 контекст не
+    повторяет. Иная причина закрытия или записи нет — None: вызывающий
+    остаётся на прежнем запасном блоке последних действий (§4.3.4.3);
+    решает причина ПОСЛЕДНЕГО прогона, а не свежесть документа (§4.3.4.6).
+    """
+    reason = (
+        await session.execute(
+            sa.text("SELECT reason_code FROM task_run WHERE id = :r"), {"r": str(run_id)}
+        )
+    ).scalar_one_or_none()
+    if (reason or "") not in HANDOFF_CONTEXT_CODES:
+        return None
+    body = (
+        await session.execute(
+            sa.text(
+                "SELECT body_md FROM task_artifact WHERE task_id = :t AND kind = 'handoff' "
+                "ORDER BY version DESC LIMIT 1"
+            ),
+            {"t": str(task_id)},
+        )
+    ).scalar_one_or_none()
+    if not (body or "").strip():
+        return None
+    return f"{CONTEXT_SECTION_TITLE}\n\n{body}"
+
+
 class HandoffMixin:
     """Приём остановленного прогона (СТ FNR_17 §4.3.3); подключается в Daemon."""
 
