@@ -10,6 +10,7 @@ from infrastructure.git.worktree import (
     GitError,
     ensure_task_worktree,
     merge_task_branch,
+    sync_task_branch,
     worktree_path_for,
 )
 
@@ -161,3 +162,61 @@ async def test_merge_without_branch_is_skipped(repo):
     (repo / "README.md").write_text("human edits\n", encoding="utf-8")
     result = await merge_task_branch(str(repo), "AH-77", "main")
     assert result.get("skipped") == "no_branch"
+
+
+def _commit_all(wt: Path, msg: str) -> None:
+    subprocess.run(["git", "add", "."], cwd=wt, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", msg],
+        cwd=wt,
+        check=True,
+        capture_output=True,
+    )
+
+
+async def test_sync_task_branch_merges_base(repo):
+    """Ветка задачи отстала от main: sync вливает main в ветку (свежий код
+    для ревьюера/тестировщика), возвращает commit и обновляет worktree."""
+    wt = await ensure_task_worktree(str(repo), "AH-21", "main")
+    (wt / "feature.txt").write_text("task side\n", encoding="utf-8")
+    _commit_all(wt, "work")
+    # main движется вперёд другим слиянием
+    (repo / "other.txt").write_text("main side\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "main moves"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    sync = await sync_task_branch(str(repo), "AH-21", "main")
+    assert sync.get("synced") is True and sync.get("commit")
+    assert (wt / "other.txt").read_text(encoding="utf-8") == "main side\n"
+    assert (wt / "feature.txt").read_text(encoding="utf-8") == "task side\n"
+    # повторный sync — up_to_date
+    sync2 = await sync_task_branch(str(repo), "AH-21", "main")
+    assert sync2.get("reason") == "up_to_date"
+
+
+async def test_sync_task_branch_reports_conflict(repo):
+    """Конфликт синхронизации не ломает worktree: слияние отменяется,
+    возвращается перечень конфликтных файлов — разрешение отдаётся агенту."""
+    wt = await ensure_task_worktree(str(repo), "AH-22", "main")
+    (wt / "shared.txt").write_text("task side\n", encoding="utf-8")
+    _commit_all(wt, "work")
+    (repo / "shared.txt").write_text("main side\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "main moves"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    sync = await sync_task_branch(str(repo), "AH-22", "main")
+    assert sync.get("reason") == "conflict"
+    assert "shared.txt" in (sync.get("files") or [])
+    # слияние отменено: ветка не в конфликтном состоянии, worktree чист
+    status = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=wt, check=True, capture_output=True, text=True
+    ).stdout
+    assert status.strip() == ""

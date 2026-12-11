@@ -149,20 +149,28 @@ def split_compound(command: str) -> list[str]:
     """Разбивает «a && b; c | d» на простые команды с учётом кавычек.
     Тела heredoc вырезаются ДО разбора — иначе payload разрезался на «команды»
     и ложные REFUSE/ASK приходили из текста данных."""
+    return [stage for stage, _after_pipe in split_stages(command)]
+
+
+def split_stages(command: str) -> list[tuple[str, bool]]:
+    """Стадии команды с флагом «стадия после пайпа» (код из конвейера).
+    Тела heredoc вырезаются до разбора; кавычки учитываются."""
     text = _blank_heredocs(command.replace("\r", ""))
     text = text.replace("\n", " ; ")
     try:
         tokens = _shell_tokens(text)
     except ValueError:
         parts = re.split(r"&&|\|\||;|(?<!\|)\|(?!\|)", text)
-        return [p.strip() for p in parts if p.strip()]
+        return [(p.strip(), False) for p in parts if p.strip()]
     parts: list[list[str]] = [[]]
+    pipe_flags: list[bool] = [False]
     for tok in tokens:
         if tok in _OPERATORS:
             parts.append([])
+            pipe_flags.append(tok == "|")
         else:
             parts[-1].append(tok)
-    return [" ".join(p) for p in parts if p]
+    return [(" ".join(p), pipe_flags[i]) for i, p in enumerate(parts) if p]
 
 
 def _blank_heredocs(text: str) -> str:
@@ -276,6 +284,7 @@ def classify_simple(
     ask: tuple[str, ...],
     trusted_hosts: frozenset[str] | set[str] = frozenset(),
     stdin_script_ok: bool = False,
+    from_pipe: bool = False,
 ) -> tuple[str, str]:
     """Решение по одной простой команде (стадия конвейера без |): (вердикт, причина).
     stdin_script_ok — стадия питает stdin явно-скриптовым heredoc."""
@@ -322,20 +331,17 @@ def classify_simple(
     for pattern in refuse:
         if re.search(pattern, body):
             return REFUSE, f"{program}: разрушительная команда"
-    if program in _INTERPRETERS:
-        # явный скрипт (-c/-m/файл/heredoc) — тот же вердикт, что у автономной
-        # команды: код фиксирован и виден; stdin без скрипта — код из конвейера
-        has_script = (
-            any(t in _SCRIPT_FLAGS for t in tokens)
-            or stdin_script_ok
+    if program in _INTERPRETERS or program in _SHELLS:
+        # явный скрипт (-c/-m/файл/heredoc/аргумент) — тот же вердикт, что у
+        # автономной команды: код фиксирован и виден. ASK только когда код
+        # приходит ИЗ ПАЙПА (| sh, | python3): автономный вызов (--version,
+        # REPL) безвреден и был разрешён прежней политикой — паритет
+        explicit = (
+            stdin_script_ok
+            or any(t in _SCRIPT_FLAGS for t in tokens)
             or any(t not in ("-",) and not t.startswith("-") for t in tokens[1:])
         )
-        if not has_script and not stdin_script_ok:
-            return ASK, f"{program} читает код из stdin конвейера"
-        return ALLOW, ""
-    if program in _SHELLS:
-        has_script = any(t not in ("-",) and not t.startswith("-") for t in tokens[1:])
-        if not has_script and not stdin_script_ok:
+        if not explicit and from_pipe:
             return ASK, f"{program} читает код из stdin конвейера"
         return ALLOW, ""
     if program in ("curl", "wget"):
@@ -353,6 +359,22 @@ def classify_simple(
         if _rm_operands_recyclable(operands):
             return ALLOW, "рекурсивное удаление восстановимых артефактов"
         return ASK, "rm -r: не восстановимые операнды"
+    if program == "git" and len(tokens) > 1 and tokens[1] == "push":
+        # пуш агенту не нужен вовсе (решение владельца 11.12.2026): ветки
+        # задач живут локально, публикацию и слияние в origin выполняет
+        # человек. force/удаление уже отказаны refuse-паттернами выше.
+        refs = [t for t in tokens[2:] if not t.startswith("-")]
+        if (
+            refs
+            and refs[0] not in ("--",)
+            and "/" not in refs[0]
+            and not any(c in refs[0] for c in ":.")
+        ):
+            refs = refs[1:]  # первый аргумент — имя remote (origin и т.п.)
+        targets = [r.split(":", 1)[1] if ":" in r else r for r in refs]
+        if any(t in ("main", "master", "refs/heads/main", "refs/heads/master") for t in targets):
+            return REFUSE, "публикация основной ветки — не агентское решение"
+        return REFUSE, "пуш выполняет владелец — агенты держат ветки задач локально"
     for pattern in ask:
         if re.search(pattern, body):
             return ASK, f"{program}: рискованная команда — нужно согласие человека"
@@ -368,27 +390,23 @@ def decide_command(
     """Решение по команде целиком: строгий из стадий (refuse > ask > allow).
     Присваивания переменных разворачиваются в следующих стадиях («B=http://…;
     curl "$B/x"»). Тела heredoc не анализируются как команды; heredoc-стадия
-    считается явно-скриптовой для интерпретатора/оболочки."""
+    считается явно-скриптовой для интерпретатора/оболочки. Содержимое
+    подстановок (`…` / $(…)) оценивается той же политикой — read-only
+    подстановки не спрашивают, разрушительные отказывают."""
     if _CURL_PIPE_SHELL.search((command or "").strip()):
         return REFUSE, "скачивание и выполнение скрипта из сети одной командой"
-    raw_command = command or ""
-    if "`" in raw_command or "$(" in raw_command:
-        # подстановка команды (`` / $()) не разбирается по стадиям — оценка
-        # могла бы солгать: спросить, за исключением разрушительного внутри
-        # подстановки (те отказываются как прежде; ищем в середине строки —
-        # «echo `git push --force`» — это выполнение force-push). Детект по
-        # СЫРОЙ строке: normalize съедает «RESP=$» как присваивание
-        sweep = re.sub(r"[`$()]", " ", normalize_command(raw_command))
-        for pattern in refuse:
-            pat = pattern[1:] if pattern.startswith("^") else pattern
-            if re.search(pat, sweep):
-                return REFUSE, "разрушительная команда внутри подстановки"
-        return ASK, "подстановка команды внутри строки — нужно согласие человека"
+    stripped, inners = _split_substitutions(command or "")
     rank = {ALLOW: 0, ASK: 1, REFUSE: 2}
     verdict, reason = ALLOW, ""
+    for inner in inners:
+        v, r = decide_command(inner, refuse, ask, trusted_hosts=trusted_hosts)
+        if rank[v] > rank[verdict]:
+            verdict, reason = v, r
+        if verdict == REFUSE:
+            break
     env: dict[str, str] = {}
-    for stage in split_compound(command):
-        v, r = _classify_stage(stage, refuse, ask, trusted_hosts, env)
+    for stage, after_pipe in split_stages(stripped):
+        v, r = _classify_stage(stage, refuse, ask, trusted_hosts, env, from_pipe=after_pipe)
         if rank[v] > rank[verdict]:
             verdict, reason = v, r
         if verdict == REFUSE:
@@ -397,13 +415,62 @@ def decide_command(
     return verdict, reason
 
 
+def _split_substitutions(text: str) -> tuple[str, list[str]]:
+    """`…` и $(…) → плейсхолдер _SUB_ в тексте + список внутренностей
+    (первый уровень вложенности). Детект по сырому тексту: normalize съедает
+    «RESP=$(…» как присваивание."""
+    if "`" not in text and "$(" not in text:
+        return text, []
+    out: list[str] = []
+    inners: list[str] = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "`":
+            j = text.find("`", i + 1)
+            if j == -1:
+                out.append(text[i:])
+                break
+            inners.append(text[i + 1 : j])
+            out.append(" _SUB_ ")
+            i = j + 1
+            continue
+        if text.startswith("$(", i):
+            depth, j = 1, i + 2
+            while j < len(text) and depth:
+                if text[j] == "(":
+                    depth += 1
+                elif text[j] == ")":
+                    depth -= 1
+                j += 1
+            inners.append(text[i + 2 : j - 1])
+            out.append(" _SUB_ ")
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), inners
+
+
 def _classify_stage(
-    stage: str, refuse: tuple[str, ...], ask: tuple[str, ...], trusted_hosts, env: dict[str, str]
+    stage: str,
+    refuse: tuple[str, ...],
+    ask: tuple[str, ...],
+    trusted_hosts,
+    env: dict[str, str],
+    from_pipe: bool = False,
 ) -> tuple[str, str]:
     expanded = _expand_vars(stage, env)
     stdin_script_ok = "__HEREDOC__" in expanded
     expanded = expanded.replace("__HEREDOC__", "")
-    return classify_simple(expanded, refuse, ask, trusted_hosts, stdin_script_ok=stdin_script_ok)
+    return classify_simple(
+        expanded,
+        refuse,
+        ask,
+        trusted_hosts,
+        stdin_script_ok=stdin_script_ok,
+        from_pipe=from_pipe,
+    )
 
 
 def policy_from_settings(

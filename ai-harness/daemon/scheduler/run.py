@@ -6,14 +6,18 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import sqlalchemy as sa
 from repository.models import Task, User
 
 from daemon.runner.agent_runner import is_provider_unreachable
 from daemon.runner.reservation import release_reservation
+from daemon.scheduler.handoff import handoff_document_block, last_interrupt_run_id
 from daemon.scheduler.helpers import (
     GATE_RETRY_CODES,
     HANDOFF_OUTCOMES,
+    _chronicle,
     acceptance_work_timeout,
     active_run_id,
     handoff_lines,
@@ -119,13 +123,44 @@ class RunMixin:
                 # cwd прогона: worktree этапа разработки, иначе целевой репозиторий
                 # (мультирепозиторий: task.repo_path, как в merge_task_branch) —
                 # агент не должен блуждать по /app контейнера в поисках кода
-                project_path = (
+                proj_row = (
                     await session.execute(
-                        sa.text("SELECT path FROM project WHERE id = :i"),
+                        sa.text("SELECT path, base_branch FROM project WHERE id = :i"),
                         {"i": str(task.project_id)},
                     )
-                ).scalar_one_or_none()
+                ).first()
+                project_path = proj_row[0] if proj_row else None
+                base_branch = (proj_row[1] if proj_row else None) or "main"
                 root = task_repo_root(project_path, task.repo_path)
+                # свежий код (решение владельца 11.12.2026): перед прогоном
+                # базовая ветка сливается В ветку задачи — ревьюер и тестировщик
+                # работают с актуальным main, а не со срезом на момент старта
+                # задачи. Конфликт слияния разрешает сам агент (блок в контексте
+                # ниже); грязная копия не трогается — в ней незакоммиченный след.
+                from infrastructure.git.worktree import sync_task_branch
+
+                from daemon.scheduler.verification import _status_meta
+
+                kind, has_gate = await _status_meta(session, task)
+                sync_conflict: list[str] = []
+                if worktree and project_path and kind in ("work", "review", "acceptance"):
+                    sync = await sync_task_branch(
+                        host_to_container(str(project_path)),
+                        task.code,
+                        base_branch,
+                        task.repo_path,
+                    )
+                    if sync.get("synced"):
+                        session.add(
+                            _chronicle(
+                                task.id,
+                                "auto",
+                                f"Ветка задачи синхронизирована с «{base_branch}» "
+                                f"(auto-sync, {str(sync.get('commit'))[:10]})",
+                            )
+                        )
+                    elif sync.get("reason") == "conflict":
+                        sync_conflict = sync.get("files") or []
                 # resume: прошлый прогон той же задачи оборвался лимитом ходов
                 # или таймаутом — продолжаем его SDK-сессию (наработка в разговоре
                 # сохраняется; бюджет ходов у запроса свой, лестница ретраев
@@ -178,35 +213,38 @@ class RunMixin:
                     )
                     if block:
                         base_ctx = base_ctx + "\n\n" + block
-
-                # handoff: микро-состояние последнего обрыва — последние действия
-                # ПРЕДЫДУЩЕГО ПРОГОНА ЭТОГО ЖЕ агента на том же статусе (хвост
-                # чужого агента вводил в заблуждение); с командами из data.input
-                # (раньше только имена инструментов — продолжать не с чего)
-                last_run_id = (
-                    await session.execute(
-                        sa.text(
-                            "SELECT id FROM task_run WHERE task_id = :t "
-                            "AND outcome IN ('failed', 'interrupted') "
-                            "AND agent_id = :a AND status_key = :sk "
-                            "ORDER BY started_at DESC LIMIT 1"
-                        ),
-                        {"t": str(task.id), "a": str(agent_id), "sk": status_key},
+                if sync_conflict:
+                    base_ctx += (
+                        "\n\n## Синхронизация ветки с основной — конфликт (важно)\n"
+                        f"Перед прогоном демон не смог слить «{base_branch}» в ветку "
+                        f"задачи — конфликт в файлах: "
+                        f"{', '.join(sync_conflict) or '(список недоступен)'}.\n"
+                        "Разреши конфликт сам и продолжай работу этапа на объединённом "
+                        "коде: `git merge main`, устрани маркеры `<<<<<<<` (ЧУЖИЕ секции "
+                        "из main не выбрасывай — объединяй обе стороны), `git add`, "
+                        "`git commit` с осмысленным сообщением."
                     )
-                ).scalar_one_or_none()
-                if last_run_id is None:
-                    last_run_id = (
-                        await session.execute(
-                            sa.text(
-                                "SELECT id FROM task_run WHERE task_id = :t "
-                                "AND outcome IN ('failed', 'interrupted') "
-                                "ORDER BY started_at DESC LIMIT 1"
-                            ),
-                            {"t": str(task.id)},
-                        )
-                    ).scalar_one_or_none()
+
+                # handoff следующего прогона (СТ FNR_17 §4.3.4): последний
+                # закрытый прогон — обрыв ЭТОГО ЖЕ агента на том же статусе
+                # (хвост чужого агента вводил в заблуждение), фолбэк — любой
+                last_run_id = await last_interrupt_run_id(session, task.id, agent_id, status_key)
                 if last_run_id:
-                    lines = await handoff_lines(session, str(last_run_id))
+                    # прогон закрыт кодом handoff|paused и документ записан —
+                    # в контекст идёт секция «Handoff — документ предыдущего
+                    # агента» с ПОЛНЫМ текстом записи из БД (файл не читается),
+                    # блока последних действий нет (§4.3.4.1, §4.3.4.2)
+                    doc_block = await handoff_document_block(session, task.id, last_run_id)
+                else:
+                    doc_block = None
+                if doc_block:
+                    base_ctx += "\n\n" + doc_block
+                elif last_run_id:
+                    # обрыв без документа (лимит ходов/таймаут/нет отчёта) —
+                    # прежний запасной блок: последние действия ПРЕДЫДУЩЕГО
+                    # ПРОГОНА с командами из data.input (раньше только имена
+                    # инструментов — продолжать не с чего)
+                    lines = await handoff_lines(session, last_run_id)
                     if lines:
                         base_ctx += (
                             "\n\n## Handoff — последние действия предыдущего агента "
@@ -268,15 +306,17 @@ class RunMixin:
                 req.command_ask = self._command_ask_factory(task, agent_id, run_id, cfg)
                 req.command_policy = await self._command_policy_for(session, task, cfg)
                 project_root, _ = await self._task_cwd(session, task)
-                from daemon.scheduler.verification import _status_meta
-
-                kind, has_gate = await _status_meta(session, task)
                 req.self_check = self._self_check_factory(
                     task, run_id, project_root, run_cwd, status_key, kind, cfg, has_gate
                 )
                 # создание подзадач истории по ходу работы (AH-196): инструмент
                 # «harness» подключается раннером только при непустом колбэке
                 req.create_tasks = self._create_tasks_factory(task, agent_id)
+                # канал доставки команды остановки (СТ §4.3.2, AH-287): хук
+                # остановки крепится раннером только при непустом колбэке опроса
+                if run_id:
+                    req.stop_requested = self._stop_requested_factory(run_id)
+                    req.stop_facts = self._stop_facts_factory(task, run_id, worktree)
         except Exception as err:  # noqa: BLE001 — демон не должен падать
             log.exception("run failed: %s", task_code)
             from domain.model.validators import DomainError
@@ -364,6 +404,13 @@ class RunMixin:
                         )
                     )
                     await sf.commit()
+            # СТ FNR_17 §4.3.3: прогон остановлен по запросу остановки (4.3.1
+            # ставит stop_requested_at) — приём документа передачи и закрытие
+            # прогона вместо обычного применения отчёта. Точка — после оракулов
+            # (_after_run) и ДО circuit-breaker: остановка по запросу не сбой
+            # провайдера и не успех; статус задачи и попытки не меняются
+            if await self._accept_stopped_run(task, agent, report, cfg, run_id, run_cwd):
+                return
             # комментарии агента к задаче (решение владельца 26.10.2026)
             if report.comments:
                 from repository.models import TaskComment
@@ -462,3 +509,109 @@ class RunMixin:
         finally:
             self._active.pop(run_id, None)
             self._runs.pop(run_id, None)
+
+    # --- фабрики канала остановки (СТ §4.3.2, AH-287) ---
+
+    def _stop_requested_factory(self, run_id: str):
+        """stop_requested() для раннера: опрос отметки остановки прогона —
+        SELECT stop_requested_at IS NOT NULL по PK (миграция 0025). Вызывается
+        хуком остановки на КАЖДЫЙ вызов инструмента, поэтому дешёвый; сессия
+        короткоживущая — открытых транзакций на время прогона не держим
+        (образец — on_event). Писателя отметки до AH-286 нет — тесты ставят её
+        строке прогона напрямую."""
+
+        async def stop_requested() -> bool:
+            async with self._maker() as s:
+                flag = (
+                    await s.execute(
+                        sa.text(
+                            "SELECT stop_requested_at IS NOT NULL "
+                            "FROM task_run WHERE id = :r"
+                        ),
+                        {"r": str(run_id)},
+                    )
+                ).scalar_one_or_none()
+                return bool(flag)
+
+        return stop_requested
+
+    def _stop_facts_factory(self, task, run_id: str, worktree):
+        """stop_facts() для раннера: 4 факта инструкции остановки (СТ §4.3.2.2
+        п.5) — (a) время прогона; (b) открытые пункты чеклиста; (c) ветка и
+        незакоммиченные изменения копии (нет worktree — «прогон идёт в корне
+        проекта»); (d) последние действия из лога. Каждый факт в собственном
+        try/except (AC-4.3.2.3): сбой одного не срывает доставку команды —
+        несобранный факт заменит пометка «не удалось получить»."""
+
+        async def stop_facts() -> dict:
+            facts: dict = {}
+            try:
+                async with self._maker() as s:
+                    seconds = (
+                        await s.execute(
+                            sa.text(
+                                "SELECT EXTRACT(EPOCH FROM (now() - started_at)) "
+                                "FROM task_run WHERE id = :r"
+                            ),
+                            {"r": str(run_id)},
+                        )
+                    ).scalar_one_or_none()
+                if seconds is not None:
+                    facts["run_elapsed"] = _fmt_elapsed(float(seconds))
+            except Exception:  # noqa: BLE001 — факт не собран, хук заменит пометкой
+                pass
+            try:
+                async with self._maker() as s:
+                    rows = (
+                        await s.execute(
+                            sa.text(
+                                "SELECT c.kind AS ckind, ci.position AS position, "
+                                "ci.text AS text, ci.status AS status "
+                                "FROM checklist_item ci "
+                                "JOIN checklist c ON c.id = ci.checklist_id "
+                                "WHERE c.task_id = :t "
+                                "AND ci.status NOT IN ('done', 'closed') "
+                                "ORDER BY c.kind, ci.position"
+                            ),
+                            {"t": str(task.id)},
+                        )
+                    )
+                facts["open_checklist"] = [
+                    f"[{r['ckind']}] №{r['position']}: "
+                    f"{(r['text'] or '').strip()[:200]} ({r['status']})"
+                    for r in rows.mappings().all()
+                ]
+            except Exception:  # noqa: BLE001 — факт не собран, хук заменит пометкой
+                pass
+            try:
+                if not worktree:
+                    facts["worktree"] = "прогон идёт в корне проекта"
+                else:
+                    from infrastructure.git.worktree import _git, worktree_is_clean
+
+                    wt = Path(worktree)
+                    dirty = not await worktree_is_clean(wt)
+                    branch = await _git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=wt)
+                    facts["worktree"] = f"ветка {branch}, " + (
+                        "есть незакоммиченные изменения" if dirty else "рабочая копия чиста"
+                    )
+            except Exception:  # noqa: BLE001 — факт не собран, хук заменит пометкой
+                pass
+            try:
+                async with self._maker() as s:
+                    facts["recent_actions"] = await handoff_lines(s, str(run_id))
+            except Exception:  # noqa: BLE001 — факт не собран, хук заменит пометкой
+                pass
+            return facts
+
+        return stop_facts
+
+
+def _fmt_elapsed(seconds: float) -> str:
+    """«Сколько идёт прогон» человеческим текстом: 1 ч 05 мин / 14 мин / 42 с."""
+    seconds = max(0, int(seconds))
+    if seconds >= 3600:
+        return f"{seconds // 3600} ч {(seconds % 3600) // 60:02d} мин"
+    if seconds >= 60:
+        return f"{seconds // 60} мин"
+    return f"{seconds} с"

@@ -56,7 +56,8 @@ class PsiDocument(Base):
     __tablename__ = "psi_document"
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
-    story_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("task.id"))
+    # документ ПСИ уходит вместе с историей (каскад, СТ FNR_17 §4.7.1, миграция 0026)
+    story_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("task.id", ondelete="CASCADE"))
     version: Mapped[int] = mapped_column(Integer)
     author_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("user.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -70,7 +71,8 @@ class PsiRun(Base):
     __tablename__ = "psi_run"
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
-    psi_doc_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("psi_document.id"))
+    # прогоны уходят вместе с документом ПСИ (каскад, СТ FNR_17 §4.7.1, миграция 0026)
+    psi_doc_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("psi_document.id", ondelete="CASCADE"))
     run_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("user.id"))
     passed: Mapped[int] = mapped_column(SmallInteger)
     failed: Mapped[int] = mapped_column(SmallInteger)
@@ -85,7 +87,11 @@ class PsiRunItem(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     psi_run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("psi_run.id", ondelete="CASCADE"))
-    item_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("checklist_item.id"))
+    # поведение базы с 0012 (ранее модель молчала — AC-4.7.1.3, AH-298): ссылка
+    # на пункт чеклиста очищается, протокол не зависит от пересборки чеклиста
+    item_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("checklist_item.id", ondelete="SET NULL")
+    )
     position: Mapped[int] = mapped_column(Integer)
     item_text: Mapped[str] = mapped_column(Text)
     expected: Mapped[str | None] = mapped_column(Text)

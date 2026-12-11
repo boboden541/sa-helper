@@ -59,13 +59,22 @@ def test_destructive_commands_are_refused():
         "python3 -c \"import shutil; shutil.rmtree('/Users')\"",
         "sh -c 'git push --force'",
         "sudo git push --force",
+        "git push origin main",
+        "git push origin master",
+        "git push origin HEAD:main",
+        "git push origin task/AH-1",
+        "git push -u origin task/AH-289",
+        "git push task/AH-1",
+        "git push",
+        "git push origin",
+        "git push origin HEAD",
+        "git push origin feature/foo",
     ):
         assert decide_command(cmd)[0] == REFUSE, cmd
 
 
 def test_risky_commands_ask_human():
     for cmd in (
-        "git push origin task/AH-1",
         "rm -rf src/legacy",
         "git stash drop",
         "docker rm x",
@@ -188,7 +197,8 @@ def test_substitutions_ask():
     разрушительное внутри — отказ по сырому тексту."""
     assert decide_command("echo `git push --force`")[0] == REFUSE
     assert decide_command("echo $(git push --force)")[0] == REFUSE
-    assert decide_command("RESP=$(curl -s http://x)")[0] == ASK
+    # read-only подстановка — тоже поток данных (та же политика, что без $())
+    assert decide_command("RESP=$(curl -s http://x)")[0] == ALLOW
 
 
 def test_recyclable_rm_rules():
@@ -229,7 +239,7 @@ def test_policy_carries_trusted_hosts_and_wait():
 
 
 def test_compound_takes_strictest_part():
-    assert decide_command("pytest && git push origin main")[0] == ASK
+    assert decide_command("pytest && git push origin main")[0] == REFUSE
     assert decide_command("npm test; rm -rf /")[0] == REFUSE
     assert decide_command("npm test || true")[0] == ALLOW
     # «;» внутри кавычек — не разделитель: это одна команда python
@@ -244,7 +254,7 @@ def test_policy_mode_off_and_always_allow():
     on = policy_from_settings({"daemon.command_policy": "enforce"}, ["pytest -q"])
     assert decide_with_policy("pytest -q", on)[0] == ALLOW
     assert decide_with_policy("  FOO=1   pytest -q ", on)[0] == ALLOW  # нормализация
-    assert decide_with_policy("pytest -q && git push", on)[0] == ASK  # составная — не «всегда»
+    assert decide_with_policy("pytest -q && git push", on)[0] == REFUSE  # составная — не «всегда»
 
 
 def test_normalize_strips_env_assignments():

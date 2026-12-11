@@ -35,6 +35,10 @@ body{
   font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
   background:var(--bg); color:var(--text);
   -webkit-font-smoothing:antialiased;
+  /* каркас приложения всегда ровно в окно: весь горизонтальный скролл живёт
+     внутри контейнеров (доска, списки, панели); clip не создаёт скролл-контейнер
+     и не ломает position:sticky у шапки */
+  overflow-x:clip;
 }
 button{font:inherit; color:inherit; background:none; border:none; cursor:pointer; padding:0}
 input,textarea,select{font:inherit; color:inherit}
@@ -131,6 +135,28 @@ svg{display:block}
   font-family:var(--mono); font-size:10px; color:var(--text3);
   border:1px solid var(--border2); border-radius:4px; padding:0 5px;
 }
+/* Адаптивность шапки: сжимаются только «мягкие» элементы — подсказка поиска,
+   подпись чипа подключения, подпись рубильника; функциональные кнопки
+   (Доска/Список, колокольчик, рубильник, тема) не прячутся никогда */
+@media (max-width:1360px){
+  .search kbd{display:none}
+  .conn .conn-label{display:none}
+  .pipeline-btn .pl-label{display:none}
+}
+@media (max-width:1120px){
+  /* поиск сворачивается в иконку и разворачивается при фокусе (клик по лупе
+     фокусирует input — label оборачивает поле) */
+  .search{flex:0 0 40px; min-width:40px; max-width:40px; padding:7px 0; justify-content:center; cursor:text}
+  .search input{flex:0 0 0px; width:0; padding:0}
+  .search:focus-within{
+    flex:1 1 240px; max-width:340px; padding:7px 12px; justify-content:flex-start;
+    border-color:var(--accent); background:var(--surface);
+  }
+  .search:focus-within input{flex:1 1 auto; width:auto}
+}
+@media (max-width:980px){
+  .topbar h1{display:none}
+}
 .conn{
   display:flex; align-items:center; gap:8px; margin-left:auto; flex:none;
   font-size:12px; color:var(--text2);
@@ -186,9 +212,30 @@ svg{display:block}
 .chip-f:hover{border-color:var(--border2); color:var(--text)}
 .chip-f.active{background:var(--text); border-color:var(--text); color:var(--bg)}
 .filters .cnt{margin-left:auto; font-size:12px; color:var(--text3)}
+/* «⋯» — редкие действия доски (Правка доски, Команды) на узком окне; порог
+   узости живёт в useNarrowFilters (App.tsx) — CSS-медиазапроса здесь нет
+   сознательно, чтобы порог не разъехался между JS и CSS */
+.filters-more .pop-body{width:320px; padding:8px; display:flex; flex-direction:column; gap:8px}
+.filters-more summary{
+  border:1px solid var(--border2); background:var(--surface);
+  font-size:17px; font-weight:650; line-height:1;
+}
+.filters-more .btn{width:100%; justify-content:flex-start}
+.filters-more .ph{padding:0; border-bottom:none}
+.filters-more .rel{padding:7px 8px}
 
 /* ============ Доска ============ */
+.board-wrap{position:relative; flex:1; min-height:0; display:flex}
 .board-scroll{flex:1; overflow:auto; padding:14px 20px 28px}
+/* фейды по краям полотна доски: «за краем есть ещё колонки»; включаются
+   из Board.tsx по факту скролла/переполнения */
+.board-fade{
+  position:absolute; top:0; bottom:0; width:44px; z-index:5;
+  pointer-events:none; opacity:0; transition:opacity 180ms ease;
+}
+.board-fade--l{left:0; background:linear-gradient(to right, var(--bg) 12%, transparent)}
+.board-fade--r{right:0; background:linear-gradient(to left, var(--bg) 12%, transparent)}
+.board-fade.show{opacity:1}
 /* число треков — инлайн (Board.tsx): колонки выбранных типов задач, всегда во всю ширину */
 .board-grid{display:grid; grid-template-columns:repeat(9,276px); gap:12px; width:max-content}
 .col-head{

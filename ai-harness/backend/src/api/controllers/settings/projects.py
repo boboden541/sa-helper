@@ -129,6 +129,31 @@ async def projects_archive(
     return {"ok": True}
 
 
+class ProjectPauseIn(BaseModel):
+    paused: bool
+    reason: str | None = None
+    model_config = ConfigDict(extra="forbid")
+
+
+@router.post("/projects/{project_id}/pause")
+async def projects_pause(
+    project_id: str,
+    payload: ProjectPauseIn,
+    session: AsyncSession = Depends(get_session),
+    actor: User = Depends(get_actor),
+):
+    """Пауза одного проекта (СТ FNR_17 §4.5.1.5). DomainError не перехватываем:
+    глобальный обработчик отдаёт 400 с полем (перехват как в archive терял бы
+    field у отказа «причина длиннее 500»)."""
+    return await projects_uc.set_paused(
+        session,
+        uuid_or_400(project_id),
+        actor.id,
+        paused=payload.paused,
+        reason=payload.reason,
+    )
+
+
 @router.delete("/projects/{project_id}")
 async def projects_delete(
     project_id: str, session: AsyncSession = Depends(get_session), actor: User = Depends(get_actor)
@@ -139,6 +164,19 @@ async def projects_delete(
     except DomainError as err:
         raise ApiError(400, err.message)
     return {"ok": True}
+
+
+@router.get("/projects/{project_id}/delete-preview")
+async def projects_delete_preview(
+    project_id: str, session: AsyncSession = Depends(get_session), actor: User = Depends(get_actor)
+):
+    """Предпросмотр удаления проекта (СТ FNR_17 §4.7.2): масштаб удаления
+    и межпроектные связи; только чтение — ни ФС, ни данных не меняет
+    (диалог UI — 5.4.1, сценарий удаления — 4.7.3)."""
+    try:
+        return await projects_uc.delete_preview(session, uuid_or_400(project_id))
+    except DomainError as err:
+        raise ApiError(400, err.message)
 
 
 @router.get("/projects/{key}/repos")

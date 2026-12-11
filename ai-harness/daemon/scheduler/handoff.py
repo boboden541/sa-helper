@@ -1,0 +1,398 @@
+"""Документ передачи (СТ FNR_17 §4.3.3): приём остановленного прогона.
+
+Прогон остановлен по запросу остановки (4.3.1 ставит task_run.stop_requested_at):
+документ агента handoff_md сохраняется (1) файлом `.harness/handoffs/<код>.md`
+в корне целевого репозитория (место файла — решение владельца, зафиксировано
+в СТ), (2) записью вида handoff в отчётах задачи (лимит 20000 знаков с обрезкой
+и пометкой — CHECK ck_task_artifact_handoff_len). Прогон закрывается исходом
+«прерван» с кодом handoff|paused; статус задачи и попытки НЕ меняются, переход
+и связи/подзадачи из отчёта не применяются — только обновления чеклиста.
+
+Агент не оставил документ — демон составляет запасной из фактов прогона:
+время работы, открытые пункты чеклиста, состояние рабочей копии, последние
+действия (пометка «Составлен демоном», код причины paused).
+
+Границы: запрос на остановку и принудительная остановка — §4.3.1 (AH-286);
+жёсткая отмена asyncio-задачи (ручной перехват, ФТ-ah-32) минует приём —
+CancelledError проходит мимо except Exception в run.py, документа нет.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+from pathlib import Path
+
+import sqlalchemy as sa
+from repository.models import Project, Task, TaskRun
+
+from daemon.runner.reservation import release_reservation
+from daemon.scheduler.helpers import _chronicle, handoff_lines
+
+# лимит записи вида handoff (CHECK ck_task_artifact_handoff_len, миграция 0025)
+HANDOFF_BODY_LIMIT = 20000
+# пометка обрезки обязана уместиться В ЛИМИТ: body = текст[:лимит-len(пометка)] + пометка
+TRUNCATE_MARK = (
+    "\n\n> …обрезано до 20000 знаков при сохранении записи; полный текст — в файле документа"
+)
+# документ: полный текст всегда — файл перезаписывается при повторной остановке
+HANDOFF_SUBDIR = Path(".harness") / "handoffs"
+
+
+def _record_body(text: str) -> str:
+    """Текст записи handoff: до 20000 знаков ВМЕСТЕ с пометкой обрезки —
+    иначе CHECK базы отклонял бы саму запись о длинном документе (AC-4.3.3.3)."""
+    if len(text) <= HANDOFF_BODY_LIMIT:
+        return text
+    return text[: HANDOFF_BODY_LIMIT - len(TRUNCATE_MARK)] + TRUNCATE_MARK
+
+
+def _document_path(project_path: str, repo_path: str | None, task_code: str) -> Path:
+    """Контейнерный путь файла документа: корень целевого репозитория задачи
+    (мультирепозиторий — одна формула task_repo_root с cwd прогона и слиянием)."""
+    from infrastructure.paths import host_to_container, task_repo_root
+
+    root = host_to_container(task_repo_root(project_path, repo_path))
+    return Path(root) / HANDOFF_SUBDIR / f"{task_code}.md"
+
+
+async def _worktree_state(cwd: str | None) -> str:
+    """Сводка состояния рабочей копии для запасного документа (git status
+    --porcelain): категории изменений + до 10 путей. Образец обращения —
+    daemon/checks.py (worktree_fingerprint); сбой git не роняет документ."""
+    if not cwd:
+        return "рабочая копия недоступна (прогон без каталога репозитория)"
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "git",
+            "status",
+            "--porcelain",
+            cwd=str(cwd),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=30)
+    except (OSError, asyncio.TimeoutError):
+        return "состояние рабочей копии неизвестно (git недоступен)"
+    if proc.returncode != 0:
+        return f"git недоступен: {(err.decode(errors='replace').strip() or 'не репозиторий')[:200]}"
+    entries = [line for line in out.decode(errors="replace").splitlines() if line.strip()]
+    if not entries:
+        return "чисто — незафиксированных изменений нет"
+    staged = [e for e in entries if e[0] not in (" ", "?")]
+    unstaged = [e for e in entries if e[0] == " " and e[1] != " "]
+    untracked = [e for e in entries if e.startswith("??")]
+    parts = [f"изменений: {len(entries)}"]
+    if staged:
+        parts.append(f"в индексе {len(staged)}")
+    if unstaged:
+        parts.append(f"не в индексе {len(unstaged)}")
+    if untracked:
+        parts.append(f"не отслеживаются {len(untracked)}")
+    lines = ["; ".join(parts), *entries[:10]]
+    if len(entries) > 10:
+        lines.append(f"… и ещё {len(entries) - 10}")
+    return "\n".join(f"- {line}" for line in lines)
+
+
+async def _open_checklist_items(session, task_id) -> list[dict]:
+    """Открытые пункты чеклиста (не done/closed) по всем видам — тот же
+    источник истины «с чего продолжить», что у targeted-retry (run.py)."""
+    rows = (
+        (
+            await session.execute(
+                sa.text(
+                    "SELECT c.kind AS kind, ci.position AS position, ci.text AS text, "
+                    "ci.status AS status FROM checklist_item ci "
+                    "JOIN checklist c ON c.id = ci.checklist_id "
+                    "WHERE c.task_id = :t AND ci.status NOT IN ('done', 'closed') "
+                    "ORDER BY c.kind, ci.position"
+                ),
+                {"t": str(task_id)},
+            )
+        )
+        .mappings()
+        .all()
+    )
+    return [dict(r) for r in rows]
+
+
+async def _fallback_document(session, task: Task, run: TaskRun, cwd: str | None, report) -> str:
+    """Запасной документ демона из фактов прогона (агент не оставил handoff_md,
+    в т.ч. исход без отчёта — no_report/timeout_*): пометка «Составлен демоном»,
+    время работы, открытые пункты, состояние рабочей копии, последние действия."""
+    now = dt.datetime.now(dt.timezone.utc)
+    started = run.started_at or now
+    stopped = run.stopped_at or now
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=dt.timezone.utc)
+    if stopped.tzinfo is None:
+        stopped = stopped.replace(tzinfo=dt.timezone.utc)
+    minutes = max(0, int((stopped - started).total_seconds() // 60))
+
+    lines: list[str] = [
+        f"# Документ передачи — {task.code}",
+        "",
+        "> **Составлен демоном** — агент не оставил документ передачи; факты прогона.",
+        "",
+        "## Время работы",
+        f"- прогон запущен: {started:%Y-%m-%d %H:%M} UTC",
+        f"- остановлен по запросу: {(run.stop_requested_at or now):%Y-%m-%d %H:%M} UTC",
+        f"- работа заняла около {minutes} мин",
+        "",
+        "## Открытые пункты чеклиста (с чего продолжить)",
+    ]
+    items = await _open_checklist_items(session, task.id)
+    if items:
+        lines += [f"- [{i['kind']} #{i['position']}] {i['text']} ({i['status']})" for i in items]
+    else:
+        lines.append("- открытых пунктов нет")
+    lines += ["", "## Состояние рабочей копии", await _worktree_state(cwd), ""]
+    lines.append("## Последние действия")
+    acts = await handoff_lines(session, str(run.id), limit=8)
+    if acts:
+        lines += acts
+    else:
+        lines.append("- лог прогона пуст — агент не успел начать работать")
+    if report is not None and report.outcome_code:
+        lines += ["", f"Исход раннера: {report.outcome_code}"]
+    if report is not None and report.summary_md.strip():
+        lines += ["", "Резюме агента:", report.summary_md.strip()[:1000]]
+    return "\n".join(lines) + "\n"
+
+
+# коды причин, при которых следующий прогон получает ДОКУМЕНТ вместо блока
+# действий (СТ FNR_17 §4.3.4): handoff — документ агента, paused — запасной
+# документ демона; прочие обрывы (turns_limit/timeout_*/soft_turns/no_report) —
+# прежний блок последних действий
+HANDOFF_CONTEXT_CODES = frozenset({"handoff", "paused"})
+
+# заголовок секции контекста — формулировка СТ §4.3.4
+CONTEXT_SECTION_TITLE = "## Handoff — документ предыдущего агента"
+
+
+async def last_interrupt_run_id(session, task_id, agent_id, status_key) -> str | None:
+    """id последнего закрытого прогона задачи: предпочтение — обрыв ЭТОГО ЖЕ
+    агента на том же статусе (хвост чужого агента вводил в заблуждение),
+    фолбэк — любой обрыв; порядок предпочтений бывшего inline-запроса run.py,
+    сортировка по started_at. Вынесено из run.py (§4.3.4) без смены поведения."""
+    run_id = (
+        await session.execute(
+            sa.text(
+                "SELECT id FROM task_run WHERE task_id = :t "
+                "AND outcome IN ('failed', 'interrupted') "
+                "AND agent_id = :a AND status_key = :sk "
+                "ORDER BY started_at DESC LIMIT 1"
+            ),
+            {"t": str(task_id), "a": str(agent_id), "sk": status_key},
+        )
+    ).scalar_one_or_none()
+    if run_id is None:
+        run_id = (
+            await session.execute(
+                sa.text(
+                    "SELECT id FROM task_run WHERE task_id = :t "
+                    "AND outcome IN ('failed', 'interrupted') "
+                    "ORDER BY started_at DESC LIMIT 1"
+                ),
+                {"t": str(task_id)},
+            )
+        ).scalar_one_or_none()
+    return None if run_id is None else str(run_id)
+
+
+async def handoff_document_block(session, task_id, run_id) -> str | None:
+    """Готовая секция «Handoff — документ предыдущего агента» для контекста
+    следующего прогона (СТ FNR_17 §4.3.4) — или None, когда секции не должно быть.
+
+    Прогон run_id закрыт с кодом handoff|paused → ПОЛНЫЙ текст последней записи
+    task_artifact (kind='handoff', ORDER BY version DESC LIMIT 1) ИЗ БАЗЫ:
+    файл .harness/handoffs не читается (папка может быть недоступна вместе с
+    рабочей копией), текст не усекается — лимит записи §4.3.3 контекст не
+    повторяет. Иная причина закрытия или записи нет — None: вызывающий
+    остаётся на прежнем запасном блоке последних действий (§4.3.4.3);
+    решает причина ПОСЛЕДНЕГО прогона, а не свежесть документа (§4.3.4.6).
+    """
+    reason = (
+        await session.execute(
+            sa.text("SELECT reason_code FROM task_run WHERE id = :r"), {"r": str(run_id)}
+        )
+    ).scalar_one_or_none()
+    if (reason or "") not in HANDOFF_CONTEXT_CODES:
+        return None
+    body = (
+        await session.execute(
+            sa.text(
+                "SELECT body_md FROM task_artifact WHERE task_id = :t AND kind = 'handoff' "
+                "ORDER BY version DESC LIMIT 1"
+            ),
+            {"t": str(task_id)},
+        )
+    ).scalar_one_or_none()
+    if not (body or "").strip():
+        return None
+    return f"{CONTEXT_SECTION_TITLE}\n\n{body}"
+
+
+class HandoffMixin:
+    """Приём остановленного прогона (СТ FNR_17 §4.3.3); подключается в Daemon."""
+
+    async def _accept_stopped_run(
+        self, task, agent, report, cfg, run_id: str | None, run_cwd: str | None
+    ) -> bool:
+        """Точка приёма из run.py (после _after_run, до circuit-breaker и
+        _apply_report): fresh-чтение stop_requested_at строки прогона.
+
+        True — прогон остановлен по запросу и закрыт здесь (документ сохранён,
+        чеклист применён, переход/связи/подзадачи нет, статус и попытки прежние).
+        False — стоп-запроса нет (обычное применение отчёта) ИЛИ задача сошла
+        со статуса прогона: работает прежняя ветка [незавершённый отчёт]
+        (_apply_report_txn) — документ не составляется (решение dossier §5.5).
+        Сбой приёма не роняет прогон: возврат False отдаёт отчёт обычному пути.
+        """
+        if not run_id:
+            return False
+        try:
+            async with self._maker() as session:
+                run = (
+                    await session.execute(sa.select(TaskRun).where(TaskRun.id == str(run_id)))
+                ).scalar_one_or_none()
+                if run is None or run.stop_requested_at is None:
+                    return False
+                fresh = (
+                    await session.execute(sa.select(Task).where(Task.code == task.code))
+                ).scalar_one()
+                if fresh.status_key != run.status_key:
+                    # гвард stale: задача ушла со статуса прогона — прежняя ветка
+                    return False
+
+                handoff_md = report.handoff_md if report is not None else None
+                fallback = not (handoff_md or "").strip()
+                if fallback:
+                    text = await _fallback_document(session, fresh, run, run_cwd, report)
+                    reason_code = "paused"
+                else:
+                    # документ сохраняется как есть: файл — точная копия отчёта
+                    text = handoff_md
+                    reason_code = "handoff"
+
+                # прогон закончился: его открытые вопросы закрываются —
+                # человек не отвечает в пустоту (как в _apply_report_txn)
+                from daemon.questions import close_open_questions
+
+                await close_open_questions(session, run_id)
+                # комментарии агента сохраняются (решение dossier §5.4):
+                # обычный блок комментариев в run.py не выполняется — ветка
+                # возвращается до него, чтобы [handoff]-комментарий не
+                # дублировал документ
+                if report is not None and report.comments:
+                    from repository.models import TaskComment
+
+                    for body in report.comments[:5]:
+                        session.add(
+                            TaskComment(task_id=fresh.id, author_id=agent.id, body=body[:4000])
+                        )
+
+                # файл: полный текст, перезапись при повторной остановке;
+                # недоступный каталог — файла нет, запись есть, пометка в хронике
+                project = await session.get(Project, fresh.project_id)
+                file_note: str | None = None
+                file_path: Path | None = None
+                if not project or not project.path:
+                    file_note = (
+                        "Файл документа передачи не записан: у проекта нет пути — "
+                        "текст только в записи артефакта"
+                    )
+                else:
+                    file_path = _document_path(project.path, fresh.repo_path, fresh.code)
+                    try:
+                        file_path.parent.mkdir(parents=True, exist_ok=True)
+                        file_path.write_text(text, encoding="utf-8")
+                    except OSError as err:
+                        file_note = (
+                            f"Файл документа передачи не записан ({str(err)[:200]}) — "
+                            "текст только в записи артефакта"
+                        )
+                        file_path = None
+
+                # запись вида handoff: версия max+1 — повторная остановка даёт v2
+                from repository.models import TaskArtifact
+
+                ver = (
+                    await session.execute(
+                        sa.text(
+                            "SELECT coalesce(max(version),0)+1 FROM task_artifact "
+                            "WHERE task_id = :t AND kind = 'handoff'"
+                        ),
+                        {"t": str(fresh.id)},
+                    )
+                ).scalar_one()
+                session.add(
+                    TaskArtifact(
+                        task_id=fresh.id,
+                        kind="handoff",
+                        version=ver,
+                        body_md=_record_body(text),
+                        created_by=agent.id,
+                    )
+                )
+                where = f", файл {file_path}" if file_path else ""
+                if fallback:
+                    session.add(
+                        _chronicle(
+                            fresh.id,
+                            "agent",
+                            f"Документ передачи составлен демоном (агент не оставил документ) — "
+                            f"запись handoff v{ver}{where}, причина paused",
+                        )
+                    )
+                else:
+                    session.add(
+                        _chronicle(
+                            fresh.id,
+                            "agent",
+                            f"Документ передачи принят от агента — запись handoff v{ver}{where}",
+                        )
+                    )
+                if file_note:
+                    session.add(_chronicle(fresh.id, "agent", file_note))
+
+                # обновления чеклиста применяются; переход, связи и подзадачи —
+                # НЕ применяются (СТ молчит — решение dossier §5.4, следующий
+                # прогон переотчитается)
+                if report is not None and report.checklist_updates:
+                    await self._apply_checklist_updates(session, fresh, report)
+
+                # закрытие: «прерван» + код handoff|paused, stopped_at (CHECK
+                # требует stop_requested_at — он установлен); статус задачи и
+                # retry_count НЕ меняются
+                detail = (
+                    "остановлен по запросу — агент не оставил документ, составлен демоном"
+                    if fallback
+                    else "остановлен по запросу — документ передачи принят"
+                )
+                await release_reservation(
+                    session,
+                    fresh.id,
+                    run_id,
+                    "interrupted",
+                    detail,
+                    reason_code=reason_code,
+                    commit=False,
+                )
+                await session.execute(
+                    sa.text(
+                        "UPDATE task_run SET stopped_at = :n "
+                        "WHERE id = :r AND stop_requested_at IS NOT NULL"
+                    ),
+                    {"n": dt.datetime.now(dt.timezone.utc), "r": str(run_id)},
+                )
+                await session.commit()
+                return True
+        except Exception:  # noqa: BLE001 — приём не должен ронять прогон
+            import logging
+
+            logging.getLogger("daemon").warning(
+                "приём остановленного прогона не удался: %s", task.code, exc_info=True
+            )
+            return False
