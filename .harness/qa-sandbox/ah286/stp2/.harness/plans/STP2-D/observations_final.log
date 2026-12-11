@@ -1,0 +1,37 @@
+# ATTEMPT3 FINAL EVIDENCE (сессия попытки 4 FGN, контейнер 9ffa59abc9e5, 19:56:38 UTC 2026-12-11)
+# Источник: живая БД postgres:5432/ai_harness (dbq.py), код ветки AH-286 (worktree)
+
+## 1. Прогон-фикстура попытки 3 (task STP2-D-FIX 2a3bcb67, retry_count=2)
+id	attempt_no	status_key	started_at	heartbeat_at	stop_requested_at	stopped_at	finished_at	outcome	reason_code
+d9370f5c-2339-4fb1-8afa-1d05370d680b	3	in_testing	2026-12-11T18:28:19.348362+00:00	2026-12-11T18:28:19.348362+00:00	2026-12-11T18:18:19.348362+00:00	2026-12-11T18:33:29.259463+00:00	2026-12-11T18:33:29.261884+00:00	interrupted	paused
+
+## 2. Все прогоны STP2-D-FIX (контраст попыток)
+id	attempt_no	started_at	heartbeat_at	stop_requested_at	stopped_at	finished_at	outcome	reason_code
+2f9469ba-a15c-4199-8aac-69426e572b74	1	2026-12-11T18:07:56.044055+00:00	2026-12-11T18:11:13.365000+00:00	2026-12-11T17:57:56.044055+00:00	NULL	2026-12-11T18:16:14.539566+00:00	failed	NULL
+8b8c8afe-a241-44cb-af78-ea4b65740585	2	2026-12-11T18:17:54.138903+00:00	2026-12-11T18:19:30.469000+00:00	2026-12-11T18:07:54.138903+00:00	NULL	2026-12-11T18:24:45.313944+00:00	failed	NULL
+d9370f5c-2339-4fb1-8afa-1d05370d680b	3	2026-12-11T18:28:19.348362+00:00	2026-12-11T18:28:19.348362+00:00	2026-12-11T18:18:19.348362+00:00	2026-12-11T18:33:29.259463+00:00	2026-12-11T18:33:29.261884+00:00	interrupted	paused
+
+## 3. Хроника STP2-D-FIX
+created_at	event_type	message
+2026-12-11T18:16:14.543469+00:00	agent	Heartbeat пропал — резерв снят (попытка 1)
+2026-12-11T18:24:45.318470+00:00	agent	Heartbeat пропал — резерв снят (попытка 2)
+2026-12-11T18:33:29.260487+00:00	agent	Heartbeat пропал — прогон с запросом на остановку закрыт очисткой (попытка не списана)
+
+## 4. Задача STP2-D-FIX: retry_count (не вырос при попытке 3)
+code	status_key	retry_count
+STP2-D-FIX	zaversheno	2
+
+## 5. Настройки стенда после эксперимента
+key	value
+daemon.max_attempts	3
+daemon.paused	false
+daemon.stop_grace_seconds	5
+daemon.tick_seconds	30
+
+## 6. Незавершённых прогонов FIX нет
+unfinished
+0
+
+## 7. Проект STP2 — пауза (установлена человеком 18:45:05, не снимаю)
+mnemonic	paused
+STP2	True

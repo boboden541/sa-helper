@@ -1,0 +1,52 @@
+pulse-refresh-1 ts=2026-12-11T18:08:10.666409+00:00
+after-refresh-1 obs_ts=2026-12-11T18:08:35.672329+00:00 daemon_hb=2026-12-11T18:08:16.367149 daemon_paused=false fix_hb=2026-12-11T18:08:10.664902+00:00 stop_req=2026-12-11T17:57:56.044055+00:00 stopped_at=None finished_at=None outcome=None
+pulse-refresh-2 ts=2026-12-11T18:08:35.674444+00:00
+after-refresh-2 obs_ts=2026-12-11T18:09:00.707866+00:00 daemon_hb=2026-12-11T18:08:46.422290 daemon_paused=false fix_hb=2026-12-11T18:08:35.673179+00:00 stop_req=2026-12-11T17:57:56.044055+00:00 stopped_at=None finished_at=None outcome=None
+pulse-refresh-3 ts=2026-12-11T18:09:00.711485+00:00
+after-refresh-3 obs_ts=2026-12-11T18:09:25.742692+00:00 daemon_hb=2026-12-11T18:09:16.468542 daemon_paused=false fix_hb=2026-12-11T18:09:00.709187+00:00 stop_req=2026-12-11T17:57:56.044055+00:00 stopped_at=None finished_at=None outcome=None
+plan freeze_at=2026-12-11T18:11:13.365+00:00 target_branch_tick=2026-12-11T18:16:14.565+00:00
+freeze executed obs_ts=2026-12-11T18:11:13.489+00:00 fix_hb_frozen=2026-12-11T18:11:13.365+00:00
+t0-frozen obs_ts=2026-12-11T18:11:13.490+00:00 daemon_hb=2026-12-11T18:10:46.605210 daemon_paused=false fix_hb=2026-12-11T18:11:13.365+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+frozen-1 obs_ts=2026-12-11T18:11:33.512+00:00 daemon_hb=2026-12-11T18:11:16.664468 daemon_paused=false fix_hb=2026-12-11T18:11:13.365+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+frozen-2 obs_ts=2026-12-11T18:11:53.536+00:00 daemon_hb=2026-12-11T18:11:46.720790 daemon_paused=false fix_hb=2026-12-11T18:11:13.365+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+frozen-3 obs_ts=2026-12-11T18:12:13.555+00:00 daemon_hb=2026-12-11T18:11:46.720790 daemon_paused=false fix_hb=2026-12-11T18:11:13.365+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+frozen-4 obs_ts=2026-12-11T18:12:33.578+00:00 daemon_hb=2026-12-11T18:12:16.772470 daemon_paused=false fix_hb=2026-12-11T18:11:13.365+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+frozen-5 obs_ts=2026-12-11T18:12:53.604+00:00 daemon_hb=2026-12-11T18:12:46.831061 daemon_paused=false fix_hb=2026-12-11T18:11:13.365+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+frozen-6 obs_ts=2026-12-11T18:13:13.622+00:00 daemon_hb=2026-12-11T18:12:46.831061 daemon_paused=false fix_hb=2026-12-11T18:11:13.365+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+frozen-7 obs_ts=2026-12-11T18:13:33.645+00:00 daemon_hb=2026-12-11T18:13:16.884198 daemon_paused=false fix_hb=2026-12-11T18:11:13.365+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+frozen-8 obs_ts=2026-12-11T18:13:53.669+00:00 daemon_hb=2026-12-11T18:13:46.935034 daemon_paused=false fix_hb=2026-12-11T18:11:13.365+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+frozen-9 obs_ts=2026-12-11T18:14:13.695+00:00 daemon_hb=2026-12-11T18:13:46.935034 daemon_paused=false fix_hb=2026-12-11T18:11:13.365+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+frozen-10 obs_ts=2026-12-11T18:14:33.721+00:00 daemon_hb=2026-12-11T18:14:16.989300 daemon_paused=false fix_hb=2026-12-11T18:11:13.365+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+frozen-11 obs_ts=2026-12-11T18:14:53.749+00:00 daemon_hb=2026-12-11T18:14:47.035028 daemon_paused=false fix_hb=2026-12-11T18:11:13.365+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+frozen-12 obs_ts=2026-12-11T18:15:13.756+00:00 daemon_hb=2026-12-11T18:14:47.035028 daemon_paused=false fix_hb=2026-12-11T18:11:13.365+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+frozen-13 obs_ts=2026-12-11T18:15:33.768+00:00 daemon_hb=2026-12-11T18:15:17.085098 daemon_paused=false fix_hb=2026-12-11T18:11:13.365+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+frozen-14 obs_ts=2026-12-11T18:15:53.784+00:00 daemon_hb=2026-12-11T18:15:47.131247 daemon_paused=false fix_hb=2026-12-11T18:11:13.365+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+frozen-15 obs_ts=2026-12-11T18:16:13.789+00:00 daemon_hb=2026-12-11T18:15:47.131247 daemon_paused=false fix_hb=2026-12-11T18:11:13.365+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+frozen-16 obs_ts=2026-12-11T18:16:33.792+00:00 daemon_hb=2026-12-11T18:16:17.189139 daemon_paused=false fix_hb=2026-12-11T18:11:13.365+00:00 stopped_at=None finished_at=2026-12-11T18:16:14.539+00:00 outcome=failed reason_code=None
+FINAL task retry_count=1 reserved_by=NULL
+attempt2 plan freeze=2026-12-11T18:19:30.469+00:00 stale_moment=2026-12-11T18:24:30.469+00:00 branch_tick_write=2026-12-11T18:24:45.469+00:00
+attempt2 pulse-refresh-1 obs_ts=2026-12-11T18:19:14.717+00:00
+attempt2-alive-1 obs_ts=2026-12-11T18:19:14.718+00:00 daemon_hb=2026-12-11T18:18:47.428691 daemon_paused=false fix_hb=2026-12-11T18:19:14.715+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+attempt2 pulse-refresh-2 obs_ts=2026-12-11T18:19:29.736+00:00
+attempt2-alive-2 obs_ts=2026-12-11T18:19:29.737+00:00 daemon_hb=2026-12-11T18:19:17.482289 daemon_paused=false fix_hb=2026-12-11T18:19:29.735+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+attempt2 freeze executed obs_ts=2026-12-11T18:19:30.749+00:00 fix_hb=2026-12-11T18:19:30.469+00:00
+attempt2-t0-frozen obs_ts=2026-12-11T18:19:30.749+00:00 daemon_hb=2026-12-11T18:19:17.482289 daemon_paused=false fix_hb=2026-12-11T18:19:30.469+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+attempt2-frozen-1 obs_ts=2026-12-11T18:19:50.771+00:00 daemon_hb=2026-12-11T18:19:47.530713 daemon_paused=false fix_hb=2026-12-11T18:19:30.469+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+attempt2-frozen-2 obs_ts=2026-12-11T18:20:10.788+00:00 daemon_hb=2026-12-11T18:19:47.530713 daemon_paused=false fix_hb=2026-12-11T18:19:30.469+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+attempt2-frozen-3 obs_ts=2026-12-11T18:20:30.803+00:00 daemon_hb=2026-12-11T18:20:17.580956 daemon_paused=false fix_hb=2026-12-11T18:19:30.469+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+attempt2-frozen-4 obs_ts=2026-12-11T18:20:50.825+00:00 daemon_hb=2026-12-11T18:20:47.632696 daemon_paused=false fix_hb=2026-12-11T18:19:30.469+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+attempt2-frozen-5 obs_ts=2026-12-11T18:21:10.849+00:00 daemon_hb=2026-12-11T18:20:47.632696 daemon_paused=false fix_hb=2026-12-11T18:19:30.469+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+attempt2-frozen-6 obs_ts=2026-12-11T18:21:30.872+00:00 daemon_hb=2026-12-11T18:21:17.678121 daemon_paused=false fix_hb=2026-12-11T18:19:30.469+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+attempt2-frozen-7 obs_ts=2026-12-11T18:21:50.890+00:00 daemon_hb=2026-12-11T18:21:47.722277 daemon_paused=false fix_hb=2026-12-11T18:19:30.469+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+attempt2-frozen-8 obs_ts=2026-12-11T18:22:10.915+00:00 daemon_hb=2026-12-11T18:21:47.722277 daemon_paused=false fix_hb=2026-12-11T18:19:30.469+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+attempt2-frozen-9 obs_ts=2026-12-11T18:22:30.938+00:00 daemon_hb=2026-12-11T18:22:17.779745 daemon_paused=false fix_hb=2026-12-11T18:19:30.469+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+attempt2-frozen-10 obs_ts=2026-12-11T18:22:50.955+00:00 daemon_hb=2026-12-11T18:22:47.840371 daemon_paused=false fix_hb=2026-12-11T18:19:30.469+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+attempt2-frozen-11 obs_ts=2026-12-11T18:23:10.979+00:00 daemon_hb=2026-12-11T18:22:47.840371 daemon_paused=false fix_hb=2026-12-11T18:19:30.469+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+attempt2-frozen-12 obs_ts=2026-12-11T18:23:31.007+00:00 daemon_hb=2026-12-11T18:23:23.101609 daemon_paused=false fix_hb=2026-12-11T18:19:30.469+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+attempt2-frozen-13 obs_ts=2026-12-11T18:23:51.015+00:00 daemon_hb=2026-12-11T18:23:45.216153 daemon_paused=false fix_hb=2026-12-11T18:19:30.469+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+attempt2-frozen-14 obs_ts=2026-12-11T18:24:11.039+00:00 daemon_hb=2026-12-11T18:23:53.146676 daemon_paused=false fix_hb=2026-12-11T18:19:30.469+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+attempt2-frozen-15 obs_ts=2026-12-11T18:24:31.046+00:00 daemon_hb=2026-12-11T18:24:23.194492 daemon_paused=false fix_hb=2026-12-11T18:19:30.469+00:00 stopped_at=None finished_at=None outcome=None reason_code=None
+attempt2-frozen-16 obs_ts=2026-12-11T18:24:51.071+00:00 daemon_hb=2026-12-11T18:24:45.321430 daemon_paused=false fix_hb=2026-12-11T18:19:30.469+00:00 stopped_at=None finished_at=2026-12-11T18:24:45.313+00:00 outcome=failed reason_code=None
+ATTEMPT2-FINAL task retry_count=2 reserved_by=NULL
+  chronicle 2026-12-11T18:16:14.543+00:00 [agent] Heartbeat пропал — резерв снят (попытка 1)
+  chronicle 2026-12-11T18:24:45.318+00:00 [agent] Heartbeat пропал — резерв снят (попытка 2)
