@@ -245,8 +245,10 @@ async def test_bash_hook_denies_refused_and_asks_for_risky():
     denied = await hook({"tool_name": "Bash", "tool_input": {"command": "git reset --hard HEAD~1"}})
     assert denied["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert "AI-Harness" in denied["hookSpecificOutput"]["permissionDecisionReason"]
-    asked = await hook({"tool_name": "Bash", "tool_input": {"command": "git push origin x"}})
-    assert asked == {} and allowed == ["git push origin x"]
+    # пуш агенту не достаётся вовсе (решение владельца 11.12.2026): политика
+    # отказывает — хук кладёт deny без согласия и без «всегда»
+    push_denied = await hook({"tool_name": "Bash", "tool_input": {"command": "git push origin x"}})
+    assert push_denied["hookSpecificOutput"]["permissionDecision"] == "deny"
     refused_by_human = await hook(
         {"tool_name": "Bash", "tool_input": {"command": "rm -rf src/legacy"}}
     )
