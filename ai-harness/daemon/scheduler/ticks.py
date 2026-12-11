@@ -16,8 +16,104 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from daemon.runner.reservation import release_reservation
 from daemon.scheduler.helpers import _chronicle
 
+# Аудит настроек демона (FNR_18 4.1.1-доп, инцидент 12.12.2026: max_parallel=0
+# через exec-SQL мимо API): критические ключи сравниваются со снапшотом каждый
+# тик; внешняя мутация (SQL руками агента, правка в БД, любая дорога) попадает
+# в журнал настроек в течение одного тика — кто/когда/было→стало.
+SETTINGS_AUDIT_KEY = "daemon:settings_audit"
+SETTINGS_AUDIT_KEYS = (
+    "daemon.max_parallel",
+    "daemon.tick_seconds",
+    "daemon.max_attempts",
+    "daemon.retry_pauses_minutes",
+    "daemon.soft_turns",
+    "daemon.max_turns",
+    "daemon.timeout_start_seconds",
+    "daemon.timeout_work_seconds",
+    "daemon.acceptance_budget_minutes",
+    "daemon.warn_runs_per_task",
+    "daemon.max_runs_per_task",
+    "daemon.stall_runs",
+    "daemon.check_timeout_seconds",
+    "daemon.question_wait_minutes",
+    "daemon.command_policy",
+    "daemon.command_refuse",
+    "daemon.command_ask",
+    "daemon.stop_grace_seconds",
+)
+
 
 class TicksMixin:
+    async def _tick_settings_audit(self, session: AsyncSession) -> int:
+        """Детектор внешних мутаций критических настроек демона. Ключи,
+        журналируемые собственными usecase-ами (daemon.paused, runlog.retention_days,
+        agents.tools_dir), в набор не входят — чтобы не дублировать журнал.
+        Первый прогон только фиксирует снапшот. Возвращает число расхождений."""
+        import json
+
+        from repository.models import AppSetting, User
+        from usecase.journal.settings_journal import record_and_commit
+
+        rows = (
+            await session.execute(
+                sa.select(AppSetting.key, AppSetting.value).where(
+                    AppSetting.key.in_(SETTINGS_AUDIT_KEYS)
+                )
+            )
+        ).all()
+        current = dict(rows)
+        snap = await session.get(AppSetting, SETTINGS_AUDIT_KEY)
+        prev: dict | None = None
+        if snap is not None:
+            try:
+                prev = json.loads(snap.value)
+            except (TypeError, ValueError):
+                prev = None
+        if prev is None:
+            await self._upsert_setting(session, SETTINGS_AUDIT_KEY, json.dumps(current))
+            await session.commit()
+            return 0
+        diffs: list[dict] = [
+            {"field": key, "old": prev.get(key, "(нет)"), "new": value}
+            for key, value in current.items()
+            if prev.get(key) != value
+        ]
+        diffs += [
+            {"field": key, "old": prev[key], "new": "(ключ удалён)"}
+            for key in prev
+            if key not in current
+        ]
+        if diffs:
+            who = (
+                await session.execute(
+                    sa.select(User.id)
+                    .where(User.is_chat_bot.is_(False))
+                    .order_by(User.created_at)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if who:
+                await record_and_commit(
+                    session,
+                    who,
+                    "settings",
+                    "Внешнее изменение настроек демона (аудит тика; путь — вне настроек-ресурсов)",
+                    diffs,
+                )
+        await self._upsert_setting(session, SETTINGS_AUDIT_KEY, json.dumps(current))
+        await session.commit()
+        return len(diffs)
+
+    @staticmethod
+    async def _upsert_setting(session: AsyncSession, key: str, value: str) -> None:
+        await session.execute(
+            sa.text(
+                "INSERT INTO app_setting (key, value) VALUES (:k, :v) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+            ),
+            {"k": key, "v": value},
+        )
+
     async def _tick_mirroring(self, session: AsyncSession) -> int:
         """Пересчёт зеркалирования всех живых историй (постановка: каждый тик)."""
         from usecase.story.mirror import recompute_story_mirroring
