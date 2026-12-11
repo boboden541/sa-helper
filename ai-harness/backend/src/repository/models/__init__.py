@@ -14,6 +14,7 @@ from repository.models.journal import (
     PsiRunItem,
     SettingsJournal,
 )
+from repository.models.qa_entities import QaResource, QaStackOp
 from repository.models.settings_entities import (
     AgentProfile,
     Assignment,
@@ -64,6 +65,8 @@ __all__ = [
     "Connection",
     "ProviderPreset",
     "ToolArtifact",
+    "QaResource",
+    "QaStackOp",
     "Checklist",
     "ChecklistItem",
     "Task",

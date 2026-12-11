@@ -92,6 +92,27 @@ class Daemon(
                 )
             )
             await session.commit()
+            # аудит критических настроек демона (FNR_18 4.1.1-доп): внешняя
+            # мутация (SQL мимо API, правка в БД) попадает в журнал настроек
+            # в течение одного тика; сбой шага не роняет тик
+            try:
+                summary["settings_changed"] = await self._tick_settings_audit(session)
+            except Exception as err:  # noqa: BLE001 — шаг не роняет тик
+                logging.getLogger("daemon").warning(
+                    "аудит настроек не удался (%s) — повтор следующим тиком", err
+                )
+                summary["settings_changed"] = "error"
+            # уборка ресурсов проб по реестру (FNR_18 4.2.3): прогоны, закрытые
+            # в окне, с открытыми записями qa_resource — любой исход закрытия;
+            # сбой шага не роняет тик, неудачные ресурсы остаются открытыми
+            try:
+                reaped = await self._tick_qa_cleanup(session)
+                summary["reaped"] = len(reaped.get("reaped") or [])
+            except Exception as err:  # noqa: BLE001 — шаг не роняет тик
+                logging.getLogger("daemon").warning(
+                    "уборка ресурсов не удалась (%s) — повтор следующим тиком", err
+                )
+                summary["reaped"] = "error"
             # пауза конвейера (решение владельца 28.10.2026 «подержать задачу
             # в конкретном статусе»): замораживается ВСЯ автоматика статусов —
             # зеркала историй и автоблокировка не исполняются, статусы
@@ -153,8 +174,29 @@ class Daemon(
                     "мост LiteLLM: sync не удался (%s) — повтор следующим тиком", err
                 )
                 summary["bridge"] = "error"
+            # стековые операции (FNR_18 4.2.5) — ДО запуска новых агентов:
+            # окно = пустой конвейер, запуск новых в этом же тике закрыл бы окно
+            try:
+                summary["stack_ops"] = await self._tick_stack_ops(session, cfg)
+            except Exception as err:  # noqa: BLE001 — шаг не роняет тик
+                logging.getLogger("daemon").warning(
+                    "стековые операции не удались (%s) — повтор следующим тиком", err
+                )
+                summary["stack_ops"] = "error"
             summary["launched"] = await self._launch_ready(session, cfg)
             summary["interrupted"] = await self._check_interrupts(session)
+            # ночной дозор осиротевших ресурсов проб (FNR_18 4.2.4): раз в сутки,
+            # по образцу ретеншна; сбой не роняет тик
+            try:
+                sweep = await self._tick_qa_orphan_sweep(session)
+                summary["orphan_sweep"] = len(sweep.get("registry") or []) + len(
+                    sweep.get("containers") or []
+                )
+            except Exception as err:  # noqa: BLE001 — шаг не роняет тик
+                logging.getLogger("daemon").warning(
+                    "ночной дозор не удался (%s) — повтор следующим тиком", err
+                )
+                summary["orphan_sweep"] = "error"
             await self._retention_tick(session)
             return summary
 

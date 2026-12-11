@@ -40,6 +40,11 @@ class RunReport:
     # сохраняет его файлом .harness/handoffs/<код>.md и записью вида handoff.
     # Без стоп-запроса поле игнорируется: отчёт применяется по обычным правилам
     handoff_md: str | None = None
+    # стековая операция (СТ FNR_18 4.2.5): легальный запрос операции над живым
+    # стеком из отчёта QA конвейерной задачи; исполняет ДЕМОН при пустом
+    # конвейере — агент сам живой стек не трогает. {"op": "restart_daemon",
+    # "note": "почему"}; неизвестная операция — отказ с записью в хронику
+    stack_op: dict | None = None
 
 
 REPORT_CONTRACT = """
@@ -61,6 +66,7 @@ REPORT_CONTRACT = """
  "artifact_kind": "dev_report|review_report|qa_report",
  "dossier_path": "путь к каталогу документов этапа относительно корня проекта",
  "handoff_md": "документ передачи — ТОЛЬКО при остановке прогона по запросу остановки",
+ "stack_op": {"op": "restart_daemon", "note": "зачем нужен рестарт живого демона"}
  "proposed_transition": {"to": "ключ статуса", "reason": "почему"},
  "questions": ["вопросы человеку"],
  "comments": ["короткие комментарии к задаче от первого лица (что сделано, что нашёл)"],
@@ -308,6 +314,23 @@ def _handoff(raw) -> str | None:
     return raw
 
 
+# стековые операции (СТ FNR_18 4.2.5 п.5): перечень намеренно узкий,
+# расширение — отдельное требование
+_STACK_OPS = ("restart_daemon",)
+
+
+def _stack_op(raw) -> dict | None:
+    """stack_op из отчёта: словарь с известной операцией; неизвестная op — None
+    (заявитель получает отказ на стороне применения, с записью в хронику)."""
+    if not isinstance(raw, dict):
+        return None
+    op = str(raw.get("op") or "").strip()
+    if op not in _STACK_OPS:
+        return None
+    note = raw.get("note")
+    return {"op": op, "note": str(note)[:500] if note else None}
+
+
 # тот же allowlist, что в API checklist_put: агент не создаёт чеклисты
 # произвольного вида, влияющие на чеклист-гейты (анализ 30.10.2026)
 _CHECKLIST_KINDS = ("developer", "reviewer", "tester", "psi")
@@ -425,6 +448,7 @@ def _report_from(raw: dict, text: str) -> RunReport:
         dossier_path=_dossier(raw.get("dossier_path")),
         tasks_create=_tasks_create(raw.get("tasks_create")),
         handoff_md=_handoff(raw.get("handoff_md")),
+        stack_op=_stack_op(raw.get("stack_op")),
     )
 
 

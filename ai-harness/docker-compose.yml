@@ -1,13 +1,13 @@
 services:
   postgres:
     image: postgres:16-alpine
-    container_name: ai-harness-postgres
+    container_name: ${AH_PG_CNAME:-ai-harness-postgres}
     restart: unless-stopped
     ports:
       # только localhost: база не должна светиться на всех интерфейсах
       # (контейнеры ходят по сети compose, хостовые процессы — по 127.0.0.1;
       # решение владельца 04.11.2026 после внешних подключений к тестовой БД)
-      - "127.0.0.1:5433:5432"
+      - "127.0.0.1:${AH_POSTGRES_PORT:-5433}:5432"
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-ai_harness}
       POSTGRES_USER: ${POSTGRES_USER:-harness}
@@ -28,7 +28,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.backend
-    container_name: ai-harness-backend
+    image: ${AH_BACKEND_IMAGE:-ai-harness-backend:latest}
+    container_name: ${AH_BACKEND_CNAME:-ai-harness-backend}
     restart: unless-stopped
     depends_on:
       postgres:
@@ -65,7 +66,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     ports:
       # только localhost: API с анонимным dev-доступом не должен светиться в LAN
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${AH_BACKEND_PORT:-8000}:8000"
     healthcheck:
       test: ["CMD", "python", "-c",
              "import urllib.request;urllib.request.urlopen('http://localhost:8000/api/v1/healthz', timeout=3)"]
@@ -77,13 +78,14 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.frontend
-    container_name: ai-harness-frontend
+    image: ${AH_FRONTEND_IMAGE:-ai-harness-frontend:latest}
+    container_name: ${AH_FRONTEND_CNAME:-ai-harness-frontend}
     restart: unless-stopped
     depends_on:
       - backend
     ports:
       # только localhost (единая политика с postgres/backend)
-      - "127.0.0.1:8088:80"
+      - "127.0.0.1:${AH_FRONTEND_PORT:-8088}:80"
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost/"]
       interval: 15s
@@ -94,7 +96,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.daemon
-    container_name: ai-harness-daemon
+    image: ${AH_DAEMON_IMAGE:-ai-harness-daemon:latest}
+    container_name: ${AH_DAEMON_CNAME:-ai-harness-daemon}
     restart: unless-stopped
     profiles: ["daemon"]
     depends_on:
@@ -113,6 +116,8 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-harness}:${POSTGRES_PASSWORD:-harness}@postgres:5432/${POSTGRES_DB:-ai_harness}
       DAEMON_TICK_SECONDS: ${DAEMON_TICK_SECONDS:-30}
+      # профиль песка (FNR_18 4.3.2): fake-агенты — переменная из env песка
+      DAEMON_FAKE_RUNNER: ${DAEMON_FAKE_RUNNER:-}
       AI_HARNESS_TOKEN_KEY: ${AI_HARNESS_TOKEN_KEY:-}
       HARNESS_HOST_HOME: ${HOME}
       HARNESS_CONTAINER_HOME: /app/host-home
@@ -146,7 +151,7 @@ services:
 
   litellm:
     image: ghcr.io/berriai/litellm:main-stable
-    container_name: ai-harness-litellm
+    container_name: ${AH_LITELLM_CNAME:-ai-harness-litellm}
     # конфитог рендерит демон (daemon/bridge.py) в общий том; ro для сайдкара
     command: ["--config", "/app/bridge/config.yaml", "--port", "4000"]
     restart: unless-stopped
@@ -168,16 +173,19 @@ services:
 
   adminer:
     image: adminer:latest
-    container_name: ai-harness-adminer
+    container_name: ${AH_ADMINER_CNAME:-ai-harness-adminer}
     profiles: ["debug"]
     ports:
-      - "127.0.0.1:8081:8080"
+      - "127.0.0.1:${AH_ADMINER_PORT:-8081}:8080"
     environment:
       ADMINER_DEFAULT_SERVER: postgres
 
 volumes:
+  # живой том данных; песок (FNR_18 4.3.1) задаёт СВОЁ имя через
+  # AH_PGDATA_VOLUME — иначе сел бы на данные живого стека (найдено 12.12
+  # пробным подъёмом песка: external не префиксуется проектом)
   ai_harness_pgdata:
-    external: true
+    name: ${AH_PGDATA_VOLUME:-ai_harness_pgdata}
   # конфиг моста LiteLLM: пишет демон, читает сайдкар (Шаг 1 мультипротокола)
   ai_harness_bridge:
 

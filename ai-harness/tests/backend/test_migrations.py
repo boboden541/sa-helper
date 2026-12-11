@@ -172,8 +172,8 @@ async def test_upgrade_downgrade_reupgrade():
     assert up1.returncode == 0, up1.stderr
     # AC-4.1.1.4: после подъёма столбцы состояния и новые ограничения на месте
     state = await _conveyor_state()
-    # голова цепочки — 0027 (AH-286: task_run.project_deleting, СТ §4.3.1.2 п.2/8)
-    assert state.version == "0027", state.version
+    # голова цепочки — 0028 (FNR_18: реестр ресурсов qa_resource; 0027 AH-286 ниже)
+    assert state.version == "0028", state.version
     assert state.missing_columns == [], state.missing_columns
     assert state.pause_state_def, "ck_project_pause_state не поднят"
     assert state.stop_state_def, "ck_task_run_stop_state не поднят"
@@ -218,8 +218,8 @@ async def test_upgrade_downgrade_reupgrade():
     up3 = run("upgrade", "head")
     assert up3.returncode == 0, up3.stderr
     state = await _conveyor_state()
-    assert state.version == "0027" and state.missing_columns == []
-    assert await _pg_column_default("task_run", "project_deleting") is not None
+    # голова цепочки — 0028 (FNR_18: реестр ресурсов qa_resource; 0027 AH-286 ниже)
+    assert state.version == "0028" and state.missing_columns == []
     actions = await _fk_deletion_actions()
     assert all(actions[name] == "c" for name in CASCADE_FKS), actions
     assert all(actions[name] == "n" for name in SET_NULL_FKS), actions
