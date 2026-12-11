@@ -42,9 +42,7 @@ def upgrade() -> None:
         "project",
         sa.Column("paused", sa.Boolean(), nullable=False, server_default=sa.text("false")),
     )
-    op.add_column(
-        "project", sa.Column("paused_at", pg.TIMESTAMP(timezone=True), nullable=True)
-    )
+    op.add_column("project", sa.Column("paused_at", pg.TIMESTAMP(timezone=True), nullable=True))
     op.add_column("project", sa.Column("paused_by", pg.UUID(), nullable=True))
     op.add_column("project", sa.Column("pause_reason", sa.Text(), nullable=True))
     op.add_column(

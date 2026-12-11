@@ -34,9 +34,7 @@ class Project(Base):
     paused: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # автор паузы; удаление учётной записи очищает автора, а не блокирует (СТ §4.1.1.2.5)
-    paused_by: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("user.id", ondelete="SET NULL")
-    )
+    paused_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("user.id", ondelete="SET NULL"))
     pause_reason: Mapped[str | None] = mapped_column(Text)
     # состояние пути проекта: ok|missing|readonly|unknown (заполняет демон — 4.2.1)
     path_status: Mapped[str] = mapped_column(
