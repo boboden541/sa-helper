@@ -44,6 +44,15 @@ SETTINGS_AUDIT_KEYS = (
 
 
 class TicksMixin:
+    async def _tick_qa_cleanup(self, session: AsyncSession) -> dict:
+        """Уборка ресурсов проб (FNR_18 4.2.3): прогоны, закрытые в окне,
+        с открытыми записями реестра — гасятся при любом исходе закрытия
+        (успех/отказ/обрыв/свип). По-ресурсная изоляция отказов; живой контур
+        и demo_data не убираются (пропуск с вопросом владельцу)."""
+        from usecase.qa.cleanup import reap_recently_closed
+
+        return await reap_recently_closed(session, session.get_bind, window_seconds=300)
+
     async def _tick_settings_audit(self, session: AsyncSession) -> int:
         """Детектор внешних мутаций критических настроек демона. Ключи,
         журналируемые собственными usecase-ами (daemon.paused, runlog.retention_days,
