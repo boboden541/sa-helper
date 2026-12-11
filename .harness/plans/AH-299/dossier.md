@@ -122,7 +122,7 @@ WHERE t.project_id = :project_id AND s.project_id <> :project_id;
 | `ai-harness/backend/src/repository/models/journal.py:34-50` | `Chronicle` (task_id) | подсчёт хроники по задачам проекта |
 | `ai-harness/backend/src/repository/models/journal.py:53-64` | `PsiDocument` (story_id) | psiDocuments по историям проекта |
 | `ai-harness/backend/src/repository/flow_queries.py:18-34` | `current_flow_version_sq` | готовый скалярный подзапрос для openTasks — НЕ дублировать условие |
-| `ai-harness/backend/src/api/_params.py:21-24` | `uuid_or_400` | мусор в пути → `ApiError(400, "идентификатор: неверный идентификатор")` (не 500) |
+| `ai-harness/backend/src/api/_params.py:15-20` | `uuid_or_400` | мусор в пути → `ApiError(400, "идентификатор: неверный идентификатор")` (не 500) |
 | `ai-harness/backend/src/api/controllers/settings/__init__.py:22,27` | префикс `/api/v1` + `include_router(projects.router)` | новый маршрут попадает в /api/v1 сам, регистрацию добавлять не нужно |
 | `ai-harness/tests/conftest.py:42-91` | тестовая БД: миграции + сид, TRUNCATE-изоляция | клиент/сессия фикстуры; project НЕ в TRUNCATE — уборку служебных проектов делать руками (образец test_pipeline_state.py:174-184) |
 
