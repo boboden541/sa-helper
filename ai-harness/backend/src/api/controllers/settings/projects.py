@@ -141,6 +141,19 @@ async def projects_delete(
     return {"ok": True}
 
 
+@router.get("/projects/{project_id}/delete-preview")
+async def projects_delete_preview(
+    project_id: str, session: AsyncSession = Depends(get_session), actor: User = Depends(get_actor)
+):
+    """Предпросмотр удаления проекта (СТ FNR_17 §4.7.2): масштаб удаления
+    и межпроектные связи; только чтение — ни ФС, ни данных не меняет
+    (диалог UI — 5.4.1, сценарий удаления — 4.7.3)."""
+    try:
+        return await projects_uc.delete_preview(session, uuid_or_400(project_id))
+    except DomainError as err:
+        raise ApiError(400, err.message)
+
+
 @router.get("/projects/{key}/repos")
 async def project_repos(
     key: str, session: AsyncSession = Depends(get_session), actor: User = Depends(get_actor)
