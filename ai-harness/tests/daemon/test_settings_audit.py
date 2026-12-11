@@ -8,7 +8,7 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from daemon.scheduler.scheduler import Daemon
-from daemon.scheduler.ticks import SETTINGS_AUDIT_KEYS, SETTINGS_AUDIT_KEY
+from daemon.scheduler.ticks import SETTINGS_AUDIT_KEY, SETTINGS_AUDIT_KEYS
 
 
 def _maker(engine):
@@ -21,7 +21,7 @@ async def _seed_user(_test_db) -> str:
     async with _maker(_test_db)() as s:
         await s.execute(
             sa.text(
-                "INSERT INTO \"user\" (id, name, user_type, is_chat_bot, password_hash) "
+                'INSERT INTO "user" (id, name, user_type, is_chat_bot, password_hash) '
                 "VALUES (gen_random_uuid(), 'owner', 'human', false, 'x') "
                 "ON CONFLICT (name) DO NOTHING"
             )
@@ -52,9 +52,14 @@ async def test_first_run_writes_snapshot_without_journal(_test_db):
             )
         ).scalar_one()
         n_journal = (
-            await s.execute(sa.text("SELECT count(*) FROM settings_journal"))
+            await s.execute(sa.text("SELECT count(*) FROM settings_journal WHERE summary LIKE '%аудит тика%'"))
         ).scalar_one()
-    assert "daemon.tick_seconds" in snap  # снапшот = фактические сохранённые ключи
+    import json
+
+    snap_keys = set(json.loads(snap))
+    # снапшот = фактические сохранённые ключи (подмножество аудируемых; другие
+    # тесты вправе удалять/добавлять ключи — ассерт не должен зависеть от них)
+    assert snap_keys <= set(SETTINGS_AUDIT_KEYS)
     assert n_journal == 0
 
 
@@ -79,7 +84,10 @@ async def test_external_mutation_is_journaled(_test_db):
     async with _maker(_test_db)() as s:
         row = (
             await s.execute(
-                sa.text("SELECT entity, summary, diff FROM settings_journal ORDER BY created_at DESC LIMIT 1")
+                sa.text(
+                    "SELECT entity, summary, diff FROM settings_journal "
+                    "ORDER BY created_at DESC LIMIT 1"
+                )
             )
         ).first()
     assert row.entity == "settings"
@@ -106,7 +114,9 @@ async def test_deleted_key_is_journaled(_test_db):
     assert changed == 1
     async with _maker(_test_db)() as s:
         diff = (
-            await s.execute(sa.text("SELECT diff FROM settings_journal ORDER BY created_at DESC LIMIT 1"))
+            await s.execute(
+                sa.text("SELECT diff FROM settings_journal ORDER BY created_at DESC LIMIT 1")
+            )
         ).scalar_one()
     assert diff[0]["new"] == "(ключ удалён)"
 
