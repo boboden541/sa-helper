@@ -5,6 +5,9 @@ AC-4.2.1.1–4: состояния ok/missing/readonly/unknown + уведомл�
 AC-4.2.1.5–8: предел 5 с → unknown без остановки тика; архивные не проверяются;
 шаг выполняется на глобальной паузе; удаление проекта между чтением и записью.
 НФТ §4.2.1.5.3-4: ≤ 2 обращения к БД за шаг; ровно 1 проверка каталога на проект.
+Дополнительно: переходы в unknown и unknown→ok открытое уведомление не снимают
+(СТ п. 7, досье §9); зависшие проверки сидят в выделенном пуле шага — default
+executor демона (мост, соседние шаги) остаётся живым (ревью B1).
 
 Root-нюанс (досье AH-282 §7): тесты и демон работают от root — chmod 0500
 не даёт readonly, поэтому readonly воспроизводится подменой os в модуле
@@ -332,6 +335,46 @@ async def test_ac_421_3_recovery_resolves_notification(hengine):
         shutil.rmtree(path, ignore_errors=True)
 
 
+# --- СТ §4.2.1.2.7 / досье §9: переход в unknown уведомление не трогает ------
+
+
+async def test_unknown_transition_keeps_notification_open(hengine, monkeypatch):
+    """Открытое missing-уведомление живёт и через unknown, и через unknown→ok:
+    снимает его только восстановление missing|readonly → ok (СТ п. 7, досье §9).
+    unknown может быть и «проверка не завершилась», и отказ ОС — переход один."""
+    import daemon.path_check as pc
+
+    path = os.path.join(tempfile.gettempdir(), f"pp-unknown-{uuid.uuid4().hex}")
+    try:
+        (proj,) = await _add_projects(hengine, [path])
+        real_check = pc.check_directory
+        daemon = _daemon(hengine)
+        await daemon.tick()  # каталога нет: unknown → missing, уведомление поднято
+        assert len(await _notifications(hengine, proj["mnemonic"])) == 1
+
+        # проверка не завершилась (здесь — быстрый unknown вместо 5-с таймаута)
+        monkeypatch.setattr(
+            pc, "check_directory", lambda p: ("unknown", pc.UNKNOWN_TIMEOUT_DETAIL)
+        )
+        await daemon.tick()
+        notifs = await _notifications(hengine, proj["mnemonic"])
+        assert len(notifs) == 1 and notifs[0]["resolved_at"] is None
+        row = await _project_row(hengine, proj["id"])
+        assert row["path_status"] == "unknown"
+
+        monkeypatch.setattr(pc, "check_directory", real_check)
+        os.makedirs(path)  # восстановление: unknown → ok
+        await daemon.tick()
+        row = await _project_row(hengine, proj["id"])
+        assert row["path_status"] == "ok"
+        notifs = await _notifications(hengine, proj["mnemonic"])
+        assert len(notifs) == 1 and notifs[0]["resolved_at"] is None, (
+            "unknown→ok уведомление не снимает (СТ п. 7) — снимет человек"
+        )
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
 # --- AC-4.2.1.4: каталог только для чтения → readonly + уведомление ---------
 
 
@@ -369,8 +412,8 @@ async def test_ac_421_5_timeout_unknown_and_tick_finishes(hengine, monkeypatch):
         (proj,) = await _add_projects(hengine, [tmp])
 
         def slow_check(host_path: str) -> tuple[str, str]:
-            # threading.Event, а не sleep(60): поток дефолтного executor'а
-            # должен освободиться сразу после теста (досье §7)
+            # threading.Event, а не sleep(60): поток выделенного executor'а
+            # шага должен освободиться сразу после теста (досье §7)
             release.wait(timeout=60)
             return ("ok", "")
 
@@ -407,6 +450,44 @@ async def test_ac_421_5_timeout_unknown_and_tick_finishes(hengine, monkeypatch):
             ).scalar_one_or_none()
         assert hb, "heartbeat демона должен обновляться даже при зависшей проверке"
     finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# --- Ревью B1: зависшие проверки не морят default executor демона ------------
+
+
+async def test_b1_hung_checks_leave_default_executor_alive(hengine, monkeypatch):
+    """Массовое зависание проверок (одна сетевая папка на все проекты) сидит в
+    ВЫДЕЛЕННОМ пуле шага: тик завершается по лимиту, а default executor —
+    общий для цикла (мост sync_bridge, to_thread соседних шагов) — остаётся
+    живым. До B1 проверки шли через asyncio.to_thread: 40 зависших проектов
+    насыщают default пул (max 32 воркера), await моста встаёт навсегда."""
+    import daemon.path_check as pc
+
+    tmp = _tmpdir()
+    release = threading.Event()
+    try:
+        # 40 > 32 (потолок default executor'а) — насыщение на любом хосте
+        await _add_projects(hengine, [tmp] * 40)
+
+        def hung_check(host_path: str) -> tuple[str, str]:
+            release.wait(timeout=60)
+            return ("ok", "")
+
+        monkeypatch.setattr(pc, "check_directory", hung_check)
+        daemon = _daemon(hengine)
+        started = time.monotonic()
+        tick_task = asyncio.create_task(daemon.tick())
+        await asyncio.sleep(1.0)  # шаг в разгаре: воркеры пула шага заняты
+        # мост и прочие шаги тикают через asyncio.to_thread — он обязан жить:
+        await asyncio.wait_for(asyncio.to_thread(time.sleep, 0.05), timeout=2.0)
+        summary = await tick_task
+        elapsed = time.monotonic() - started
+        assert elapsed <= 6, f"тик занял {elapsed:.1f} с — предел СТ 6 с"
+        assert summary["project_paths"]["timed_out"] is True
+        assert summary["project_paths"]["unknown"] >= 40
+    finally:
+        release.set()
         shutil.rmtree(tmp, ignore_errors=True)
 
 
