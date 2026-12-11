@@ -1,0 +1,36 @@
+# Состояние живого стенда на момент пробы STP1-A (2026-12-11 19:52-20:02 UTC)
+
+## Контейнер демона (docker)
+
+$ docker exec ai-harness-daemon ls -la /app/daemon/scheduler/stops.py
+ls: cannot access '/app/daemon/scheduler/stops.py': No such file or directory
+
+$ docker inspect ai-harness-daemon (image/started)
+image=sha256:6d46870451d54553ac830c2e72e816de0826a800e719183de5361ef8a48d57e0 started=2026-12-11T19:52:01.548736759Z
+
+$ docker logs ai-harness-daemon (первый тик после рестарта)
+2026-12-11 19:52:01,955 root INFO демон запущен (тик 30 с)
+2026-12-11 19:52:02,031 root INFO тик: {'launched': 3, 'blocked_no_agent': 0, 'mirrored': 0, 'heartbeat_lost': 6, 'paused': False, 'bridge': None, 'unblocked': 0, 'interrupted': 0}
+
+## Проекты (проект STP1/STP2 на паузе — состояния-фикстуры)
+-- dsn: postgresql://harness:harness@postgres:5432/ai_harness
+-- 3 row(s)
+mnemonic	paused	paused_at	pause_reason
+AH	False	NULL	NULL
+STP1	True	2026-12-11T17:01:03.182200+00:00	AH-286 тест AC-4.3.1.1
+STP2	False	NULL	NULL
+
+## Настройки демона
+-- dsn: postgresql://harness:harness@postgres:5432/ai_harness
+-- 10 row(s)
+key	value
+daemon.max_attempts	3
+daemon.max_parallel	0
+daemon.paused	false
+daemon.retry_pauses_minutes	1,5,15
+daemon.soft_turns	150
+daemon.stop_grace_seconds	5
+daemon.tick_seconds	30
+daemon.timeout_start_seconds	300
+daemon.timeout_work_seconds	3600
+daemon:heartbeat	2026-12-11T20:16:03.972592

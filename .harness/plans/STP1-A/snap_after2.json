@@ -1,0 +1,95 @@
+{
+ "label": "after2",
+ "at": "2026-12-11T19:59:56.200665+00:00",
+ "daemon_pulse": "2026-12-11T19:59:32.593588",
+ "runs": [
+  {
+   "project": "AH",
+   "proj_paused": false,
+   "task": "AH-282",
+   "agent": "Тестировщик",
+   "is_chat_bot": false,
+   "run_id": "b02c8ee7-74a9-4229-91cf-16dd0b532033",
+   "attempt_no": 2,
+   "started_at": "2026-12-11T19:53:02.123997+00:00",
+   "heartbeat_at": "2026-12-11T19:59:32.590073+00:00",
+   "stop_requested_at": null,
+   "stopped_at": null,
+   "finished_at": null
+  },
+  {
+   "project": "STP1",
+   "proj_paused": true,
+   "task": "STP1-A",
+   "agent": "Тестировщик",
+   "is_chat_bot": false,
+   "run_id": "2080d5f1-a996-49a4-a448-04bee21c7076",
+   "attempt_no": 1,
+   "started_at": "2026-12-11T19:52:02.004384+00:00",
+   "heartbeat_at": "2026-12-11T19:59:32.590073+00:00",
+   "stop_requested_at": "2026-12-11T19:59:21.147128+00:00",
+   "stopped_at": null,
+   "finished_at": null
+  },
+  {
+   "project": "STP2",
+   "proj_paused": true,
+   "task": "STP2-D",
+   "agent": "Тестировщик",
+   "is_chat_bot": false,
+   "run_id": "4e892b64-e46b-4bae-9391-fad16134455e",
+   "attempt_no": 2,
+   "started_at": "2026-12-11T19:52:02.023583+00:00",
+   "heartbeat_at": "2026-12-11T19:59:32.590073+00:00",
+   "stop_requested_at": "2026-12-11T19:59:21.147128+00:00",
+   "stopped_at": null,
+   "finished_at": null
+  },
+  {
+   "project": "STP2",
+   "proj_paused": true,
+   "task": "STP2-D-FGN",
+   "agent": "Тестировщик",
+   "is_chat_bot": false,
+   "run_id": "6d29dab4-4c41-4c38-835e-781af9539bef",
+   "attempt_no": 1,
+   "started_at": "2026-12-11T19:52:02.026615+00:00",
+   "heartbeat_at": "2026-12-11T19:59:32.590073+00:00",
+   "stop_requested_at": "2026-12-11T19:59:21.147128+00:00",
+   "stopped_at": null,
+   "finished_at": null
+  }
+ ],
+ "chronicle": [
+  {
+   "task": "AH-282",
+   "event_type": "agent",
+   "n": 56,
+   "last_at": "2026-12-11T19:52:01.980794+00:00"
+  },
+  {
+   "task": "AH-282",
+   "event_type": "transition",
+   "n": 11,
+   "last_at": "2026-12-11T18:15:46.711692+00:00"
+  },
+  {
+   "task": "STP1-A",
+   "event_type": "agent",
+   "n": 7,
+   "last_at": "2026-12-11T19:59:21.146407+00:00"
+  },
+  {
+   "task": "STP2-D",
+   "event_type": "agent",
+   "n": 7,
+   "last_at": "2026-12-11T19:59:21.146407+00:00"
+  },
+  {
+   "task": "STP2-D-FGN",
+   "event_type": "agent",
+   "n": 5,
+   "last_at": "2026-12-11T19:59:21.146407+00:00"
+  }
+ ]
+}
