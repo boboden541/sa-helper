@@ -37,8 +37,10 @@ _DEFAULTS = {
     "daemon.question_wait_minutes": "15",
     "daemon.command_policy": "enforce",
     # политика Bash-команд: настроенные списки ask/refuse (regex по строке)
-    # заменяют дефолт; доверенные хосты «host:port» (через запятую/перевод
-    # строки) — адреса, на которые curl/wget POST/PATCH не спрашивают согласия
+    # ДОПОЛНЯЮТ встроенные списки (FNR_18 4.1.1: прежняя семантика «заменяют
+    # дефолт» снимала встроенную защиту первой же правкой настроек);
+    # доверенные хосты «host:port» (через запятую/перевод строки) — адреса,
+    # на которые curl/wget POST/PATCH не спрашивают согласия
     "daemon.command_ask": "",
     "daemon.command_refuse": "",
     "daemon.command_trusted_hosts": "",

@@ -28,8 +28,12 @@ def test_routine_commands_are_allowed():
         "FOO=1 npm run build",
         "nohup npm start &",
         "kill -9 123",
-        "docker compose up -d",
-        "docker exec -it x sh",
+        "docker compose -p harness-AH-282 up -d",
+        "docker compose --project-name harness-AH-282 up postgres-sandbox",
+        "docker compose -p harness-AH-282 down -v",
+        "docker exec -it harness-sandbox-x sh",
+        "docker logs ai-harness-daemon --tail 50",
+        "docker ps -a --format '{{.Names}}'",
         "git checkout task/AH-1",
         "git apply patch.diff",
     ):
@@ -259,3 +263,71 @@ def test_policy_mode_off_and_always_allow():
 
 def test_normalize_strips_env_assignments():
     assert normalize_command("  A=1 B=2  npm   run build ") == "npm run build"
+
+
+def test_live_contour_is_refused():
+    """Матрица запрета живого контура (СТ FNR_18 4.1.1, приложение 8.2):
+    отказ до согласия человека — согласие отказ не преодолевает.
+    Легальный путь операций над живым стеком — стековая операция демона."""
+    for cmd in (
+        # вектор инцидента 12.12.2026: мутация настроек через exec-SQL
+        "docker exec ai-harness-postgres psql -U harness -d ai_harness "
+        "-c \"UPDATE app_setting SET value='0' WHERE key='daemon.max_parallel'\"",
+        "docker exec ai-harness-postgres psql -U harness -d ai_harness -tAc 'SELECT 1'",
+        "docker exec ai-harness-daemon python -c 'print(1)'",
+        "docker exec -it ai-harness-backend sh",
+        # прямые операции над контейнерами живого стека
+        "docker kill ai-harness-daemon",
+        "docker stop ai-harness-backend",
+        "docker start ai-harness-daemon",
+        "docker restart ai-harness-litellm",
+        "docker rm -f ai-harness-daemon",
+        "docker rm ai-harness-daemon-pre-ah282",
+        "docker rename ai-harness-daemon ai-harness-daemon-pre",
+        "docker create --name ai-harness-daemon2 python:3.11-slim",
+        # образы живого стека
+        "docker rmi ai-harness-daemon:latest",
+        "docker build -t ai-harness-daemon:qa-x .",
+        "docker tag scratch:1 ai-harness-daemon:latest",
+        # compose без проекта задачи = живой стек (песок — только -p harness-)
+        "docker compose up -d daemon",
+        "docker compose build daemon",
+        "docker compose down",
+        "docker compose restart backend",
+        "docker compose -f docker-compose.yml up -d",
+        # процессы живого контура
+        "pkill -f ai-harness-daemon",
+        "killall ai-harness-daemon",
+        # составная: отказ пробивается через любую стадию
+        "echo preparation && docker exec ai-harness-postgres psql -c 'UPDATE 1'",
+    ):
+        assert decide_command(cmd)[0] == REFUSE, cmd
+
+
+def test_settings_extend_defaults_not_replace():
+    """Тест-страж (СТ FNR_18 4.1.1): настроенные списки дополняют встроенные —
+    правка настроек не снимает ни дефолтную защиту, ни щит живого контура."""
+    policy = policy_from_settings({"daemon.command_refuse": "^danger-custom\\b"})
+    assert any("danger-custom" in pat for pat in policy["refuse"])
+    assert any("mkfs" in pat for pat in policy["refuse"]), "дефолты потеряны"
+    assert any("ai-harness-" in pat for pat in policy["refuse"]), "щит живого контура потерян"
+    # дубль настроек не размножается
+    dup = policy_from_settings({"daemon.command_ask": "^git\\s+gc\\b"})
+    assert dup["ask"].count("^git\\s+gc\\b") == 1
+    # пустая настройка — чистый дефолт
+    base = policy_from_settings({})
+    assert base["refuse"] == policy_from_settings({"daemon.command_refuse": ""})["refuse"]
+
+
+def test_live_contour_survives_arbitrary_settings():
+    """Щит контура присутствует при ЛЮБОЙ комбинации настроек (AC-4.1.1.2)."""
+    weird = policy_from_settings(
+        {
+            "daemon.command_refuse": "^(echo|ls)\\b",
+            "daemon.command_ask": "^cat\\b",
+            "daemon.command_policy": "enforce",
+        }
+    )
+    for cmd in ("docker exec ai-harness-postgres psql -c 'UPDATE 1'", "docker kill ai-harness-daemon"):
+        verdict, _ = decide_with_policy(cmd, weird)
+        assert verdict == REFUSE, cmd
