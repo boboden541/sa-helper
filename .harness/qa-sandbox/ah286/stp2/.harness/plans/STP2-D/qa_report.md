@@ -47,6 +47,38 @@ HEAD 38e39f5):
 чужой прогон недостижим для шага остановки на уровне кода. Эмпирика (3 попытки,
 ~45 мин наблюдений) совпадает: ни одного `stopped_at` вне момента очистки.
 
+## Юнит-контракт (свежий прогон, тестовая БД ai_harness_test)
+
+Точное юнит-зеркало живой пробы — tests/daemon/test_tick_stops.py:
+
+- `test_heartbeat_lost_with_request_no_attempt_burn` (test_tick_stops.py:404):
+  у двух прогонов пульс потерян (−310 с), стоп-запрос у одного; ожидания/факты:
+  `lost == 2` (assert 433); прогон с запросом → interrupted/paused + stopped_at
+  (assert test_tick_stops.py:436-437), прогон без запроса → failed, stopped_at
+  NULL (439); «попытка с запросом не списывается» (retry 0 против 1,
+  test_tick_stops.py:445-446); открытый вопрос cancelled (453); хроника
+  «очисткой … попытка не списана» (455).
+- `test_foreign_run_with_request_not_forced` (test_tick_stops.py:591): чужой
+  прогон с запросом, просроченным на 600 с, НЕ в реестре демона:
+  `requested == 0` (нет повторной разметки, assert 605), `stopped == 0`
+  (принудительной остановки НЕТ, 606), stopped_at/finished_at/outcome — NULL
+  (test_tick_stops.py:608-609).
+
+Команда и вывод (контейнер сессии, TEST_DATABASE_URL на ai-harness-postgres:5432,
+фикстура drop/create + alembic head + seed):
+
+```
+$ python -m pytest "tests/daemon/test_tick_stops.py::test_heartbeat_lost_with_request_no_attempt_burn" \
+                   "tests/daemon/test_tick_stops.py::test_foreign_run_with_request_not_forced" -q -p no:cacheprovider
+..                                                                       [100%]
+2 passed in 0.52s
+```
+
+Первый холодный запуск упал в фикстуре (ObjectInUseError на setup) — известная
+гонка drop/create тестовой БД, прокомментированная в tests/conftest.py:14-17;
+чистый повтор без изменений окружения — 2 passed. Живая проба остаётся основным
+доказательством (юниты не покрывают гонку реальных демонов и фазу тиков).
+
 ## Гонка демонов и её разрешение
 
 На стенде живут старые демоны (образ main: compose `ai-harness-daemon` и PID 1
