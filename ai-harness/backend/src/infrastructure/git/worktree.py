@@ -289,6 +289,53 @@ async def merge_task_branch(
     }
 
 
+async def sync_task_branch(
+    project_path: str,
+    task_code: str,
+    base_branch: str = "main",
+    repo_path: str | None = None,
+) -> dict:
+    """Свежий код в ветке задачи: слияние базовой ветки В ветку задачи
+    (в worktree) перед запуском агента. Ревьюер/тестировщик проверяют
+    актуальное состояние main, а не срез на момент старта задачи.
+
+    up-to-date / нет worktree / грязная копия → {"synced": False, "reason": ...}
+    (грязная не трогается: агент может держать незакоммиченный след сессии);
+    конфликт → {"synced": False, "reason": "conflict", "files": [...]} —
+    слияние отменяется, разрешение отдаётся агенту (прицельный блок в контексте);
+    успех → {"synced": True, "commit": "<sha>"}."""
+    root = Path(task_repo_root(project_path, repo_path))
+    branch = f"task/{task_code}"
+    wt = worktree_path_for(str(root), worktree_code(task_code))
+    if not (wt / ".git").exists():
+        return {"synced": False, "reason": "no_worktree"}
+    try:
+        await _git(["merge-base", "--is-ancestor", base_branch, branch], cwd=root)
+        return {"synced": False, "reason": "up_to_date"}
+    except GitError:
+        pass  # base не предок ветки — ветка отстала, синхронизируем
+    if not await worktree_is_clean(wt):
+        return {"synced": False, "reason": "dirty"}
+    try:
+        await _git(
+            ["merge", "--no-ff", "-m", f"sync: {base_branch} → {branch}", base_branch], cwd=wt
+        )
+        commit = await _git(["rev-parse", "HEAD"], cwd=wt)
+        return {"synced": True, "commit": commit}
+    except GitError:
+        try:
+            await _git(["merge", "--abort"], cwd=wt)
+        except GitError:
+            log.warning("sync: merge --abort не удался в %s", wt, exc_info=True)
+        try:
+            files = (
+                await _git(["diff", "--name-only", f"{base_branch}...{branch}"], cwd=root)
+            ).splitlines()
+        except GitError:
+            files = []
+        return {"synced": False, "reason": "conflict", "files": files[:10]}
+
+
 async def remove_task_worktree(project_path: str, task_code: str) -> None:
     wt = worktree_path_for(project_path, worktree_code(task_code))
     root = Path(project_path)

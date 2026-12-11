@@ -29,7 +29,12 @@ from daemon.checks import (
     worktree_fingerprint,
 )
 from daemon.questions import open_question
-from daemon.scheduler.helpers import _chronicle, active_child_titles, norm_task_title
+from daemon.scheduler.helpers import (
+    STALL_EXEMPT_OUTCOMES,
+    _chronicle,
+    active_child_titles,
+    norm_task_title,
+)
 
 
 async def _status_meta(session, task) -> tuple[str | None, bool]:
@@ -271,6 +276,12 @@ class VerificationMixin:
 
     async def _record_stall(self, session, task, fingerprint: str | None, report, outcomes) -> bool:
         """True — прогон не изменил ни код, ни состояние задачи (стагнация)."""
+        # обрывы среды/плановые смены сессии не считаются «без изменений»:
+        # сессию убили (таймаут, свип по heartbeat, лимит ходов) — агент не
+        # успел показать прогресс; раньше два таких обрыва блокировали
+        # тестировщика «2 прогона без изменений» (AH-287/AH-296, 11.12.2026)
+        if (report.outcome_code or "") in STALL_EXEMPT_OUTCOMES:
+            return False
         state_changed = bool(
             report.checklist_updates
             or report.artifact_md

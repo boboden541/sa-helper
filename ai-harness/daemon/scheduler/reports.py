@@ -13,6 +13,7 @@ from repository.models import Project, Task
 
 from daemon.runner.reservation import release_reservation
 from daemon.scheduler.helpers import (
+    MERGE_CONFLICT,
     _chronicle,
     active_child_titles,
     blocked_reason_from_summary,
@@ -262,38 +263,40 @@ class ReportMixin:
                     session, agent, task.code, to, comment=report.summary_md[:500], commit=False
                 )
             except GitError as err:
-                # конфликт/грязная копия при слиянии: повтор бессмыслен, а
-                # ретрай-лестница жгла попытки и повторяла весь этап каждый
-                # раз — сразу блокируем с причиной для человека
+                # конфликт/грязная копия при слиянии больше не блокирует задачу
+                # сразу: агент разрешает конфликт прицельным перепрогоном
+                # (GATE_RETRY_CODES += merge_conflict — блок «разреши конфликт»
+                # в контексте, подтверждённая работа этапа не повторяется).
+                # Попытка сгорает — цикл ограничен лестницей попыток; исчерпание
+                # даёт AUTO_BLOCK с полной причиной. Конфликты append-only
+                # журналов (CHANGELOG) снимает union-драйвер .gitattributes.
                 from usecase.journal.notifications import raise_event
-                from usecase.task.transition import apply_blocked
 
-                await apply_blocked(
-                    session,
-                    task,
-                    agent,
-                    f"Слияние ветки задачи не удалось: {str(err)[:400]}",
-                    subject_kind="auto",
-                    rule_code="MERGE_FAILED",
-                    commit=False,
+                task.retry_count += 1
+                session.add(
+                    _chronicle(
+                        task.id,
+                        "engine",
+                        f"Слияние ветки задачи не удалось — конфликт отдаётся агенту "
+                        f"на разрешение: {str(err)[:250]}",
+                    )
                 )
                 await raise_event(
                     session,
                     task.code,
                     "merge_conflict",
-                    f"{task.code}: слияние ветки задачи не удалось — требуется участие человека",
+                    f"{task.code}: конфликт слияния — следующая попытка разрешает его агентом",
                     str(err)[:500],
                 )
-                await release_reservation(
+                await self._finish_staying(
                     session,
-                    task.id,
+                    task,
+                    cfg,
                     run_id,
-                    "blocked",
-                    str(err)[:500],
-                    reason_code="merge_failed",
-                    commit=False,
+                    "failed",
+                    f"merge failed: {str(err)[:300]}",
+                    MERGE_CONFLICT,
                 )
-                await session.commit()
                 return True
             except TransitionDenied as denied:
                 task.retry_count += 1
