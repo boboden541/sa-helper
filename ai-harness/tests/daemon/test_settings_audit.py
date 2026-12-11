@@ -52,7 +52,9 @@ async def test_first_run_writes_snapshot_without_journal(_test_db):
             )
         ).scalar_one()
         n_journal = (
-            await s.execute(sa.text("SELECT count(*) FROM settings_journal WHERE summary LIKE '%аудит тика%'"))
+            await s.execute(
+                sa.text("SELECT count(*) FROM settings_journal WHERE summary LIKE '%аудит тика%'")
+            )
         ).scalar_one()
     import json
 
