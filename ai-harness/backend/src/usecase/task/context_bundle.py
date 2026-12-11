@@ -377,10 +377,14 @@ async def build_context_md(session: AsyncSession, task: Task) -> str:
     # Отчёты этапов: последние версии — итоги прошлых прогонов (вердикты, найденное).
     # Фильтр по задаче обязан стоять и во внешнем SELECT: джойн только по
     # (kind, version) притягивал последние отчёты ЧУЖИХ задач с той же парой —
-    # контекст прогона раздувался до сотен тысяч знаков чужими проектами
+    # контекст прогона раздувался до сотен тысяч знаков чужими проектами.
+    # handoff — НЕ отсюда: документ передачи идёт в контекст отдельной секцией
+    # «Handoff — документ предыдущего агента» по правилам СТ §4.3.4 (решает
+    # причина закрытия ПОСЛЕДНЕГО прогона — run.py; здесь он усекался _squeeze
+    # до 4000 и попадал даже когда секции не должно быть — AC-4.3.4.4/4.3.4.6)
     last_v = (
         sa.select(TaskArtifact.kind, sa.func.max(TaskArtifact.version).label("v"))
-        .where(TaskArtifact.task_id == task.id)
+        .where(TaskArtifact.task_id == task.id, TaskArtifact.kind != "handoff")
         .group_by(TaskArtifact.kind)
         .subquery()
     )
