@@ -188,7 +188,8 @@ def test_substitutions_ask():
     разрушительное внутри — отказ по сырому тексту."""
     assert decide_command("echo `git push --force`")[0] == REFUSE
     assert decide_command("echo $(git push --force)")[0] == REFUSE
-    assert decide_command("RESP=$(curl -s http://x)")[0] == ASK
+    # read-only подстановка — тоже поток данных (та же политика, что без $())
+    assert decide_command("RESP=$(curl -s http://x)")[0] == ALLOW
 
 
 def test_recyclable_rm_rules():
