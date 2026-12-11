@@ -152,10 +152,11 @@ def _mk_conflict_repo(tmp_path, branch: str):
     return root
 
 
-async def test_merge_conflict_blocks_without_burning_attempt(_test_db, tmp_path):
-    """Конфликт слияния перед done: задача блокируется с причиной MERGE_FAILED,
-    попытка не сгорает — раньше это был failed/denied_gate и полный повтор
-    тестирования, а ретрай-лестница повторяла конфликт каждые минуты."""
+async def test_merge_conflict_hands_over_to_agent(_test_db, tmp_path):
+    """Конфликт слияния перед done больше не блокирует задачу: попытка сгорает
+    с кодом merge_conflict (GATE_RETRY_CODES — следующий прогон получает блок
+    «разреши конфликт», работа этапа не повторяется), задача остаётся на
+    статусе; исчерпание попыток даёт AUTO_BLOCK как у любой другой причины."""
     agent_id, code = await _ready_task(_test_db, status="in_testing")
     maker = _maker(_test_db)
     daemon = Daemon(maker, runner=None)
@@ -190,10 +191,10 @@ async def test_merge_conflict_blocks_without_burning_attempt(_test_db, tmp_path)
         assert applied is True
     async with maker() as s:
         task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
-        assert task.status_key == "blocked" and task.blocked_rule == "MERGE_FAILED"
-        assert task.retry_count == 0, "merge-отказ не сжигает попытку"
+        assert task.status_key == "in_testing", "задача остаётся на статусе"
+        assert task.retry_count == 1, "merge-конфликт сжигает попытку (ограничение цикла)"
         run_row = (await s.execute(sa.select(TaskRun).where(TaskRun.id == run.id))).scalar_one()
-        assert run_row.outcome == "blocked" and run_row.reason_code == "merge_failed"
+        assert run_row.outcome == "failed" and run_row.reason_code == "merge_conflict"
         note = (
             await s.execute(
                 sa.select(Notification.message).where(
@@ -201,7 +202,7 @@ async def test_merge_conflict_blocks_without_burning_attempt(_test_db, tmp_path)
                 )
             )
         ).scalar_one_or_none()
-        assert note and "слияние" in note.lower()
+        assert note and "агентом" in note.lower()
 
 
 async def test_merge_without_branch_skips_and_done(_test_db, tmp_path):
@@ -261,3 +262,26 @@ async def test_merge_without_branch_skips_and_done(_test_db, tmp_path):
             .all()
         )
         assert any("нет ветки" in m for m in messages)
+
+
+async def test_stall_exempt_outcomes(_test_db):
+    """Обрывы среды (лимит ходов, таймауты, смены сессии) не считаются
+    «прогонами без изменений»: два оборванных прогона подряд раньше
+    блокировали тестировщика NO_PROGRESS (AH-287/AH-296, 11.12.2026)."""
+    from daemon.scheduler.helpers import STALL_EXEMPT_OUTCOMES
+
+    agent_id, code = await _ready_task(_test_db)
+    maker = _maker(_test_db)
+    daemon = Daemon(maker, runner=None)
+    async with maker() as s:
+        task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        run = await _run_row(s, task, agent_id, "in_progress")
+        agent = await s.get(User, agent_id)
+        for outcome in sorted(STALL_EXEMPT_OUTCOMES):
+            report = ar.RunReport(status="success", summary_md="обрыв среды", outcome_code=outcome)
+            await daemon._after_run(task, agent, report, str(run.id), None, "in_progress", {})
+        await s.commit()
+    async with maker() as s:
+        task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        assert (task.stall_count or 0) == 0, "обрывы среды не растят счётчик стагнации"
+        assert task.status_key == "in_progress", "задача не блокируется NO_PROGRESS"

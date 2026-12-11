@@ -27,8 +27,13 @@ echo "==> pytest (ai-harness/tests)"
 cd "$ROOT/ai-harness"
 # «_$$» — PID: две параллельные секулы пуша в одну секунду не делят одну базу
 GATE_DB="ai_harness_hook_$(date +%s)_$$"
+# хук работает и в контейнере агента (пуш ветки задачи, решение владельца
+# 11.12.2026): там localhost:5433 пуст — postgres доступен как
+# host.docker.internal:5433; на хосте остаётся localhost.
+PGHOST="localhost"
+[ -f /.dockerenv ] && PGHOST="host.docker.internal"
 PYTEST_FAILED=0
-TEST_DATABASE_URL="postgresql+asyncpg://harness:harness@localhost:5433/$GATE_DB" "$PY" -m pytest tests -q || PYTEST_FAILED=1
+TEST_DATABASE_URL="postgresql+asyncpg://harness:harness@$PGHOST:5433/$GATE_DB" "$PY" -m pytest tests -q || PYTEST_FAILED=1
 cd "$ROOT"
 # очистка старых hook-баз — при ЛЮБОМ исходе pytest (раньше set -e завершал
 # хук до очистки, и каждая красная попытка оставляла базу ai_harness_hook_<ts>)
@@ -41,9 +46,16 @@ docker exec ai-harness-postgres psql -U harness -d ai_harness -At -c \
 [ "$PYTEST_FAILED" = "1" ] && { echo "pytest упал — пуш отменён"; exit 1; }
 
 echo "==> tsc + eslint + vitest (frontend)"
-cd ai-harness/frontend
-npx tsc -b
-npx eslint .
-npx vitest run
+# Фронтенд-проверки — при наличии установленных зависимостей (в контейнере
+# агента и в worktree node_modules может отсутствовать: npm ci в
+# ai-harness/frontend устанавливает; без них npx тянул бы пакеты из сети).
+if [ -x ai-harness/frontend/node_modules/.bin/tsc ]; then
+  cd ai-harness/frontend
+  npx tsc -b
+  npx eslint .
+  npx vitest run
+else
+  echo "ПРЕДУПРЕЖДЕНИЕ: ai-harness/frontend/node_modules отсутствуют — tsc/eslint/vitest пропущены (npm ci в ai-harness/frontend включит их). python-барьер (ruff+pytest) отработан."
+fi
 
 echo "OK — проверки пройдены, пуш разрешён"

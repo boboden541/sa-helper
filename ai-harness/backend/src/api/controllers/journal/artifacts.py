@@ -28,7 +28,8 @@ async def artifact_get(
     import sqlalchemy as sa
     from repository.models import Task, TaskArtifact
 
-    if kind not in ("dev_report", "review_report", "qa_report"):
+    # 4-й вид handoff — только чтение (СТ FNR_17 §4.5.3): документ передачи пишет демон (§4.3.3)
+    if kind not in ("dev_report", "review_report", "qa_report", "handoff"):
         raise ApiError(400, "Неизвестный вид артефакта")
     task = (
         await session.execute(sa.select(Task).where(Task.code == code.upper()))
@@ -70,6 +71,10 @@ async def artifact_add(
     import sqlalchemy as sa
     from repository.models import Task
 
+    # ручная запись handoff запрещена: документ передачи пишет только демон
+    # (СТ FNR_17 §4.3.3, §4.5.3); прежние три вида — как раньше
+    if kind == "handoff":
+        raise ApiError(400, "Вид handoff записывает только демон")
     if kind not in ("dev_report", "review_report", "qa_report"):
         raise ApiError(400, "Неизвестный вид артефакта")
     task = (

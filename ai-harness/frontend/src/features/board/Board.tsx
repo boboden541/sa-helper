@@ -273,6 +273,25 @@ export function Board({ tasks, reload, boardEdit, typeFilters = [], canceled = [
   const showCollapsed = !editMode && canceledId !== '' && !shownIds.has(canceledId)
   const canceledColor = columns.find((c) => c.id === canceledId)?.color ?? FALLBACK_COLOR
 
+  // Фейды по краям полотна: «за краем есть ещё колонки» — доска скроллится
+  // внутри своего контейнера, и без подсказки это неочевидно. Пересчёт —
+  // на скролле, смене набора колонок и ресайзе окна; jsdom layout не считает,
+  // в тестах оба фейда просто выключены
+  const scrollRef = useRef<HTMLElement | null>(null)
+  const [edgeL, setEdgeL] = useState(false)
+  const [edgeR, setEdgeR] = useState(false)
+  const updateEdges = () => {
+    const el = scrollRef.current
+    if (!el) return
+    setEdgeL(el.scrollLeft > 4)
+    setEdgeR(el.scrollLeft + el.clientWidth < el.scrollWidth - 4)
+  }
+  useEffect(() => { updateEdges() }, [shown.length, showCollapsed])
+  useEffect(() => {
+    window.addEventListener('resize', updateEdges)
+    return () => window.removeEventListener('resize', updateEdges)
+  }, [])
+
   // «тип|статус» → колонка; статус без колонки на доске не виден (§14).
   const colIdOfStatus = (type: string, statusKey: string): string => {
     if (haveRegistry) return columnOfStatus(idx, type, statusKey)
@@ -562,7 +581,10 @@ export function Board({ tasks, reload, boardEdit, typeFilters = [], canceled = [
   return (
     <>
       {dragCode && hint && <div className="draghint">{hint}</div>}
-      <section className="board-scroll" aria-label="Kanban-доска">
+      <section className="board-wrap">
+        <div className={`board-fade board-fade--l${edgeL ? ' show' : ''}`} aria-hidden="true" />
+        <div className={`board-fade board-fade--r${edgeR ? ' show' : ''}`} aria-hidden="true" />
+        <section className="board-scroll" ref={scrollRef} onScroll={updateEdges} aria-label="Kanban-доска">
         {tasks.length === 0 && (
           <div className="board-empty">По текущему фильтру задач нет — измените фильтр типов или создайте задачу.</div>
         )}
@@ -617,6 +639,7 @@ export function Board({ tasks, reload, boardEdit, typeFilters = [], canceled = [
             )}
           </div>
         </DndContext>
+        </section>
       </section>
       {canceledOpen && (
         <>

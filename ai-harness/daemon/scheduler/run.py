@@ -11,9 +11,11 @@ from repository.models import Task, User
 
 from daemon.runner.agent_runner import is_provider_unreachable
 from daemon.runner.reservation import release_reservation
+from daemon.scheduler.handoff import handoff_document_block, last_interrupt_run_id
 from daemon.scheduler.helpers import (
     GATE_RETRY_CODES,
     HANDOFF_OUTCOMES,
+    _chronicle,
     acceptance_work_timeout,
     active_run_id,
     handoff_lines,
@@ -119,13 +121,44 @@ class RunMixin:
                 # cwd прогона: worktree этапа разработки, иначе целевой репозиторий
                 # (мультирепозиторий: task.repo_path, как в merge_task_branch) —
                 # агент не должен блуждать по /app контейнера в поисках кода
-                project_path = (
+                proj_row = (
                     await session.execute(
-                        sa.text("SELECT path FROM project WHERE id = :i"),
+                        sa.text("SELECT path, base_branch FROM project WHERE id = :i"),
                         {"i": str(task.project_id)},
                     )
-                ).scalar_one_or_none()
+                ).first()
+                project_path = proj_row[0] if proj_row else None
+                base_branch = (proj_row[1] if proj_row else None) or "main"
                 root = task_repo_root(project_path, task.repo_path)
+                # свежий код (решение владельца 11.12.2026): перед прогоном
+                # базовая ветка сливается В ветку задачи — ревьюер и тестировщик
+                # работают с актуальным main, а не со срезом на момент старта
+                # задачи. Конфликт слияния разрешает сам агент (блок в контексте
+                # ниже); грязная копия не трогается — в ней незакоммиченный след.
+                from infrastructure.git.worktree import sync_task_branch
+
+                from daemon.scheduler.verification import _status_meta
+
+                kind, has_gate = await _status_meta(session, task)
+                sync_conflict: list[str] = []
+                if worktree and project_path and kind in ("work", "review", "acceptance"):
+                    sync = await sync_task_branch(
+                        host_to_container(str(project_path)),
+                        task.code,
+                        base_branch,
+                        task.repo_path,
+                    )
+                    if sync.get("synced"):
+                        session.add(
+                            _chronicle(
+                                task.id,
+                                "auto",
+                                f"Ветка задачи синхронизирована с «{base_branch}» "
+                                f"(auto-sync, {str(sync.get('commit'))[:10]})",
+                            )
+                        )
+                    elif sync.get("reason") == "conflict":
+                        sync_conflict = sync.get("files") or []
                 # resume: прошлый прогон той же задачи оборвался лимитом ходов
                 # или таймаутом — продолжаем его SDK-сессию (наработка в разговоре
                 # сохраняется; бюджет ходов у запроса свой, лестница ретраев
@@ -178,35 +211,38 @@ class RunMixin:
                     )
                     if block:
                         base_ctx = base_ctx + "\n\n" + block
-
-                # handoff: микро-состояние последнего обрыва — последние действия
-                # ПРЕДЫДУЩЕГО ПРОГОНА ЭТОГО ЖЕ агента на том же статусе (хвост
-                # чужого агента вводил в заблуждение); с командами из data.input
-                # (раньше только имена инструментов — продолжать не с чего)
-                last_run_id = (
-                    await session.execute(
-                        sa.text(
-                            "SELECT id FROM task_run WHERE task_id = :t "
-                            "AND outcome IN ('failed', 'interrupted') "
-                            "AND agent_id = :a AND status_key = :sk "
-                            "ORDER BY started_at DESC LIMIT 1"
-                        ),
-                        {"t": str(task.id), "a": str(agent_id), "sk": status_key},
+                if sync_conflict:
+                    base_ctx += (
+                        "\n\n## Синхронизация ветки с основной — конфликт (важно)\n"
+                        f"Перед прогоном демон не смог слить «{base_branch}» в ветку "
+                        f"задачи — конфликт в файлах: "
+                        f"{', '.join(sync_conflict) or '(список недоступен)'}.\n"
+                        "Разреши конфликт сам и продолжай работу этапа на объединённом "
+                        "коде: `git merge main`, устрани маркеры `<<<<<<<` (ЧУЖИЕ секции "
+                        "из main не выбрасывай — объединяй обе стороны), `git add`, "
+                        "`git commit` с осмысленным сообщением."
                     )
-                ).scalar_one_or_none()
-                if last_run_id is None:
-                    last_run_id = (
-                        await session.execute(
-                            sa.text(
-                                "SELECT id FROM task_run WHERE task_id = :t "
-                                "AND outcome IN ('failed', 'interrupted') "
-                                "ORDER BY started_at DESC LIMIT 1"
-                            ),
-                            {"t": str(task.id)},
-                        )
-                    ).scalar_one_or_none()
+
+                # handoff следующего прогона (СТ FNR_17 §4.3.4): последний
+                # закрытый прогон — обрыв ЭТОГО ЖЕ агента на том же статусе
+                # (хвост чужого агента вводил в заблуждение), фолбэк — любой
+                last_run_id = await last_interrupt_run_id(session, task.id, agent_id, status_key)
                 if last_run_id:
-                    lines = await handoff_lines(session, str(last_run_id))
+                    # прогон закрыт кодом handoff|paused и документ записан —
+                    # в контекст идёт секция «Handoff — документ предыдущего
+                    # агента» с ПОЛНЫМ текстом записи из БД (файл не читается),
+                    # блока последних действий нет (§4.3.4.1, §4.3.4.2)
+                    doc_block = await handoff_document_block(session, task.id, last_run_id)
+                else:
+                    doc_block = None
+                if doc_block:
+                    base_ctx += "\n\n" + doc_block
+                elif last_run_id:
+                    # обрыв без документа (лимит ходов/таймаут/нет отчёта) —
+                    # прежний запасной блок: последние действия ПРЕДЫДУЩЕГО
+                    # ПРОГОНА с командами из data.input (раньше только имена
+                    # инструментов — продолжать не с чего)
+                    lines = await handoff_lines(session, last_run_id)
                     if lines:
                         base_ctx += (
                             "\n\n## Handoff — последние действия предыдущего агента "
@@ -268,9 +304,6 @@ class RunMixin:
                 req.command_ask = self._command_ask_factory(task, agent_id, run_id, cfg)
                 req.command_policy = await self._command_policy_for(session, task, cfg)
                 project_root, _ = await self._task_cwd(session, task)
-                from daemon.scheduler.verification import _status_meta
-
-                kind, has_gate = await _status_meta(session, task)
                 req.self_check = self._self_check_factory(
                     task, run_id, project_root, run_cwd, status_key, kind, cfg, has_gate
                 )
