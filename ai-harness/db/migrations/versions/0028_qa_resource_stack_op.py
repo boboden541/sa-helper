@@ -74,9 +74,7 @@ def upgrade() -> None:
         ),
         sa.UniqueConstraint("kind", "ref", name="uq_qa_resource_kind_ref"),
     )
-    op.create_index(
-        "idx_qa_resource_run", "qa_resource", ["run_id"], unique=False
-    )
+    op.create_index("idx_qa_resource_run", "qa_resource", ["run_id"], unique=False)
     op.create_index(
         "idx_qa_resource_open",
         "qa_resource",

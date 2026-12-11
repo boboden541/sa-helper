@@ -523,9 +523,7 @@ class VerificationMixin:
             async with self._maker() as s:
                 existing = (
                     await s.execute(
-                        sa.select(QaResource).where(
-                            QaResource.kind == kind, QaResource.ref == ref
-                        )
+                        sa.select(QaResource).where(QaResource.kind == kind, QaResource.ref == ref)
                     )
                 ).scalar_one_or_none()
                 if existing is not None:

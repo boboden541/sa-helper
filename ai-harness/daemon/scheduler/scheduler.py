@@ -179,8 +179,8 @@ class Daemon(
             # по образцу ретеншна; сбой не роняет тик
             try:
                 sweep = await self._tick_qa_orphan_sweep(session)
-                summary["orphan_sweep"] = (
-                    len(sweep.get("registry") or []) + len(sweep.get("containers") or [])
+                summary["orphan_sweep"] = len(sweep.get("registry") or []) + len(
+                    sweep.get("containers") or []
                 )
             except Exception as err:  # noqa: BLE001 — шаг не роняет тик
                 logging.getLogger("daemon").warning(

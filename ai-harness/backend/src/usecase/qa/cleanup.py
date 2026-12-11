@@ -21,9 +21,8 @@ import re
 import uuid
 
 import sqlalchemy as sa
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from repository.models import QaResource
+from sqlalchemy.ext.asyncio import AsyncSession
 
 REAP_TIMEOUT_SECONDS = 60
 
@@ -96,9 +95,7 @@ async def reap_run_resources(session: AsyncSession, run_id) -> dict:
     Возвращает {reaped: [ref…], skipped: [{ref, why}…], failed: [ref…]}."""
     rows = (
         await session.execute(
-            sa.select(QaResource).where(
-                QaResource.run_id == run_id, QaResource.reaped_at.is_(None)
-            )
+            sa.select(QaResource).where(QaResource.run_id == run_id, QaResource.reaped_at.is_(None))
         )
     ).scalars()
     result: dict = {"reaped": [], "skipped": [], "failed": []}
@@ -107,7 +104,9 @@ async def reap_run_resources(session: AsyncSession, run_id) -> dict:
             result["skipped"].append(
                 {
                     "ref": row.ref,
-                    "why": "живой контур" if is_live_contour(row.ref) else "demo_data — решение владельца",
+                    "why": "живой контур"
+                    if is_live_contour(row.ref)
+                    else "demo_data — решение владельца",
                 }
             )
             continue
@@ -116,9 +115,7 @@ async def reap_run_resources(session: AsyncSession, run_id) -> dict:
         except Exception as err:  # noqa: BLE001 — отказ одного не топит остальные
             result["failed"].append(row.ref)
             await session.execute(
-                sa.text(
-                    "UPDATE qa_resource SET note = :n WHERE id = :i AND reaped_at IS NULL"
-                ),
+                sa.text("UPDATE qa_resource SET note = :n WHERE id = :i AND reaped_at IS NULL"),
                 {"n": f"уборка не удалась: {str(err)[:180]}", "i": str(row.id)},
             )
             await session.commit()
@@ -153,7 +150,9 @@ async def reap_recently_closed(session: AsyncSession, maker, window_seconds: int
     ).scalars()
     summary: dict = {"reaped": [], "skipped": [], "failed": []}
     for rid in run_ids:
-        partial = await reap_run_resources(session, rid if isinstance(rid, uuid.UUID) else uuid.UUID(str(rid)))
+        partial = await reap_run_resources(
+            session, rid if isinstance(rid, uuid.UUID) else uuid.UUID(str(rid))
+        )
         for key in ("reaped", "skipped", "failed"):
             summary[key].extend(partial[key])
     return summary
@@ -169,7 +168,9 @@ async def nightly_orphan_sweep(session: AsyncSession) -> dict:
 
     async def get_setting(key: str, default: str) -> str:
         val = (
-            await session.execute(sa.text("SELECT value FROM app_setting WHERE key = :k"), {"k": key})
+            await session.execute(
+                sa.text("SELECT value FROM app_setting WHERE key = :k"), {"k": key}
+            )
         ).scalar_one_or_none()
         return val if val is not None else default
 
@@ -215,9 +216,7 @@ async def nightly_orphan_sweep(session: AsyncSession) -> dict:
         except Exception as err:  # noqa: BLE001 — неудачный остаётся открытым
             result["failed"].append(row.ref)
             await session.execute(
-                sa.text(
-                    "UPDATE qa_resource SET note = :n WHERE id = :i AND reaped_at IS NULL"
-                ),
+                sa.text("UPDATE qa_resource SET note = :n WHERE id = :i AND reaped_at IS NULL"),
                 {"n": f"дозор: уборка не удалась: {str(err)[:160]}", "i": str(row.id)},
             )
             await session.commit()
@@ -230,9 +229,17 @@ async def nightly_orphan_sweep(session: AsyncSession) -> dict:
     # 2) незарегистрированный мусор: Exited-контейнеры проектов задач harness-*
     try:
         proc = await asyncio.create_subprocess_exec(
-            "docker", "ps", "-a", "--filter", "name=harness-",
-            "--filter", "status=exited", "--format", "{{.Names}}",
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            "docker",
+            "ps",
+            "-a",
+            "--filter",
+            "name=harness-",
+            "--filter",
+            "status=exited",
+            "--format",
+            "{{.Names}}",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
         )
         names_out, _ = await asyncio.wait_for(proc.communicate(), 30)
         names = [n.strip() for n in names_out.decode().splitlines() if n.strip()]

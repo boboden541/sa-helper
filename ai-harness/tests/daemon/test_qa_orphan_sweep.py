@@ -7,10 +7,10 @@ from __future__ import annotations
 import uuid
 
 import sqlalchemy as sa
-from sqlalchemy.ext.asyncio import async_sessionmaker
-
 import usecase.qa.cleanup as cleanup_mod
+from sqlalchemy.ext.asyncio import async_sessionmaker
 from usecase.qa.cleanup import nightly_orphan_sweep
+
 from tests.daemon.test_qa_resource import _mk_task_run
 
 
@@ -24,7 +24,8 @@ async def _seed(_test_db, run_id, kind, ref, hours_old=48):
             await s.execute(
                 sa.text(
                     "INSERT INTO qa_resource (id, run_id, task_id, kind, ref, note, registered_at) "
-                    "SELECT gen_random_uuid(), :r, task_id, :k, :f, 'n', now() - make_interval(hours => :h) "
+                    "SELECT gen_random_uuid(), :r, task_id, :k, :f, 'n', "
+                    "now() - make_interval(hours => :h) "
                     "FROM task_run WHERE id = :r RETURNING id"
                 ),
                 {"r": run_id, "k": kind, "f": ref, "h": hours_old},
@@ -50,9 +51,7 @@ async def _reset_sweep(_test_db):
     """Тесты делят базу: дневной гейт и ключ дозора сбрасываются на каждый тест."""
     async with _maker(_test_db)() as s:
         await s.execute(sa.text("DELETE FROM app_setting WHERE key = 'qa.orphan_sweep_last'"))
-        await s.execute(
-            sa.text("DELETE FROM app_setting WHERE key = 'qa.orphan_sweep_enabled'")
-        )
+        await s.execute(sa.text("DELETE FROM app_setting WHERE key = 'qa.orphan_sweep_enabled'"))
         await s.commit()
 
 
@@ -120,7 +119,9 @@ async def test_protected_container_names_skipped(_test_db, monkeypatch):
 
     monkeypatch.setattr(cleanup_mod, "run_reap_command", fake_reap)
     monkeypatch.setattr(
-        cleanup_mod.asyncio, "create_subprocess_exec", _fake_docker_ps(["uatdb-mssql", "fnr8-worker"])
+        cleanup_mod.asyncio,
+        "create_subprocess_exec",
+        _fake_docker_ps(["uatdb-mssql", "fnr8-worker"]),
     )
     async with _maker(_test_db)() as s:
         result = await nightly_orphan_sweep(s)

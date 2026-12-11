@@ -50,9 +50,13 @@ class QaResource(Base):
 
     __table_args__ = (
         UniqueConstraint("kind", "ref", name="uq_qa_resource_kind_ref"),
-        CheckConstraint("kind IN ('container', 'stack', 'database', 'image', 'demo_data')", name="ck_qa_resource_kind"),
         CheckConstraint(
-            "reaped_at IS NULL AND reaped_by IS NULL OR reaped_at IS NOT NULL AND reaped_by IS NOT NULL",
+            "kind IN ('container', 'stack', 'database', 'image', 'demo_data')",
+            name="ck_qa_resource_kind",
+        ),
+        CheckConstraint(
+            "(reaped_at IS NULL AND reaped_by IS NULL) "
+            "OR (reaped_at IS NOT NULL AND reaped_by IS NOT NULL)",
             name="ck_qa_resource_reaped",
         ),
         CheckConstraint(
@@ -79,16 +83,14 @@ class QaStackOp(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     task_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("task.id", ondelete="CASCADE"))
-    run_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("task_run.id", ondelete="SET NULL")
-    )
+    run_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("task_run.id", ondelete="SET NULL"))
     op: Mapped[str] = mapped_column(String(16))
     status: Mapped[str] = mapped_column(String(16), default="requested")
     note: Mapped[str | None] = mapped_column(String(500))
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now()
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), onupdate=func.now()
     )
-    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), onupdate=func.now())
     executed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (

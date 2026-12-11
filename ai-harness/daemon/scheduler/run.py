@@ -527,10 +527,7 @@ class RunMixin:
             async with self._maker() as s:
                 flag = (
                     await s.execute(
-                        sa.text(
-                            "SELECT stop_requested_at IS NOT NULL "
-                            "FROM task_run WHERE id = :r"
-                        ),
+                        sa.text("SELECT stop_requested_at IS NOT NULL FROM task_run WHERE id = :r"),
                         {"r": str(run_id)},
                     )
                 ).scalar_one_or_none()
@@ -565,19 +562,17 @@ class RunMixin:
                 pass
             try:
                 async with self._maker() as s:
-                    rows = (
-                        await s.execute(
-                            sa.text(
-                                "SELECT c.kind AS ckind, ci.position AS position, "
-                                "ci.text AS text, ci.status AS status "
-                                "FROM checklist_item ci "
-                                "JOIN checklist c ON c.id = ci.checklist_id "
-                                "WHERE c.task_id = :t "
-                                "AND ci.status NOT IN ('done', 'closed') "
-                                "ORDER BY c.kind, ci.position"
-                            ),
-                            {"t": str(task.id)},
-                        )
+                    rows = await s.execute(
+                        sa.text(
+                            "SELECT c.kind AS ckind, ci.position AS position, "
+                            "ci.text AS text, ci.status AS status "
+                            "FROM checklist_item ci "
+                            "JOIN checklist c ON c.id = ci.checklist_id "
+                            "WHERE c.task_id = :t "
+                            "AND ci.status NOT IN ('done', 'closed') "
+                            "ORDER BY c.kind, ci.position"
+                        ),
+                        {"t": str(task.id)},
                     )
                 facts["open_checklist"] = [
                     f"[{r['ckind']}] №{r['position']}: "

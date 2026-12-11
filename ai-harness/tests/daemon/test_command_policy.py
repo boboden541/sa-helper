@@ -328,6 +328,9 @@ def test_live_contour_survives_arbitrary_settings():
             "daemon.command_policy": "enforce",
         }
     )
-    for cmd in ("docker exec ai-harness-postgres psql -c 'UPDATE 1'", "docker kill ai-harness-daemon"):
+    for cmd in (
+        "docker exec ai-harness-postgres psql -c 'UPDATE 1'",
+        "docker kill ai-harness-daemon",
+    ):
         verdict, _ = decide_with_policy(cmd, weird)
         assert verdict == REFUSE, cmd

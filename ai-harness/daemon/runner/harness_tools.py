@@ -227,7 +227,8 @@ def resource_register_impl(req: RunRequest):
             }
         await req.emit(
             "resource",
-            text=f"ресурс зарегистрирован: {kind} {ref}" + (" (обновлён)" if result.get("updated") else ""),
+            text=f"ресурс зарегистрирован: {kind} {ref}"
+            + (" (обновлён)" if result.get("updated") else ""),
             data=result,
         )
         return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}

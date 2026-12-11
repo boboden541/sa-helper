@@ -6,12 +6,11 @@ from __future__ import annotations
 
 import uuid
 
-import pytest
 import sqlalchemy as sa
-from sqlalchemy.ext.asyncio import async_sessionmaker
-
 import usecase.qa.cleanup as cleanup_mod
+from sqlalchemy.ext.asyncio import async_sessionmaker
 from usecase.qa.cleanup import is_live_contour, reap_recently_closed, reap_run_resources
+
 from tests.daemon.test_qa_resource import _mk_task_run
 
 
@@ -35,8 +34,8 @@ async def _seed_open_resource(_test_db, run_id, kind="container", ref="harness-x
             await s.execute(
                 sa.text(
                     "INSERT INTO qa_resource (id, run_id, task_id, kind, ref, note) "
-                    "SELECT gen_random_uuid(), :r, task_id, :k, :f, 'n' FROM task_run WHERE id = :r "
-                    "RETURNING id"
+                    "SELECT gen_random_uuid(), :r, task_id, :k, :f, 'n' "
+                    "FROM task_run WHERE id = :r RETURNING id"
                 ),
                 {"r": run_id, "k": kind, "f": ref},
             )
@@ -48,9 +47,7 @@ async def _seed_open_resource(_test_db, run_id, kind="container", ref="harness-x
 async def _close_run(_test_db, run_id):
     async with _maker(_test_db)() as s:
         await s.execute(
-            sa.text(
-                "UPDATE task_run SET finished_at = now(), outcome='failed' WHERE id = :r"
-            ),
+            sa.text("UPDATE task_run SET finished_at = now(), outcome='failed' WHERE id = :r"),
             {"r": run_id},
         )
         await s.commit()
@@ -59,8 +56,8 @@ async def _close_run(_test_db, run_id):
 async def test_reap_marks_closed_run_resources(_test_db, monkeypatch):
     tid, rid, _ = await _mk_task_run(_test_db)
     rid = uuid.UUID(rid)
-    container_id = await _seed_open_resource(_test_db, rid, "container", "harness-AH-999-web")
-    stack_id = await _seed_open_resource(_test_db, rid, "stack", "harness-AH-999")
+    await _seed_open_resource(_test_db, rid, "container", "harness-AH-999-web")
+    await _seed_open_resource(_test_db, rid, "stack", "harness-AH-999")
     await _close_run(_test_db, rid)
 
     async def fake_reap(kind, ref):  # docker не зовём — юнит
@@ -153,9 +150,7 @@ async def test_tick_reaps_recently_closed_only(_test_db, monkeypatch):
     assert summary["reaped"] == ["harness-recent"]
     async with _maker(_test_db)() as s:
         alive = (
-            await s.execute(
-                sa.text("SELECT reaped_at FROM qa_resource WHERE ref='harness-alive'")
-            )
+            await s.execute(sa.text("SELECT reaped_at FROM qa_resource WHERE ref='harness-alive'"))
         ).scalar_one()
     assert alive is None
 

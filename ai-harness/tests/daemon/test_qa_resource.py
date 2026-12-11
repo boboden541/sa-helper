@@ -7,9 +7,8 @@ from __future__ import annotations
 import uuid
 
 import sqlalchemy as sa
-from sqlalchemy.ext.asyncio import async_sessionmaker
-
 from repository.models import QaResource, QaStackOp
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 
 def _maker(engine):
@@ -70,11 +69,17 @@ async def test_unique_kind_ref_and_run_delete_sets_null(_test_db):
     tid, rid, _ = await _mk_task_run(_test_db)
     async with _maker(_test_db)() as s:
         s.add(
-            QaResource(task_id=uuid.UUID(tid), run_id=uuid.UUID(rid), kind="database", ref="ah284_qa")
+            QaResource(
+                task_id=uuid.UUID(tid), run_id=uuid.UUID(rid), kind="database", ref="ah284_qa"
+            )
         )
         await s.commit()
         # дубль «тип + ссылка» отклоняется
-        s.add(QaResource(task_id=uuid.UUID(tid), run_id=uuid.UUID(rid), kind="database", ref="ah284_qa"))
+        s.add(
+            QaResource(
+                task_id=uuid.UUID(tid), run_id=uuid.UUID(rid), kind="database", ref="ah284_qa"
+            )
+        )
         try:
             await s.commit()
             dup_raised = False
@@ -86,7 +91,9 @@ async def test_unique_kind_ref_and_run_delete_sets_null(_test_db):
         await s.execute(sa.text("DELETE FROM task_run WHERE id = :r"), {"r": rid})
         await s.commit()
         row = (
-            await s.execute(sa.text("SELECT run_id, reaped_at FROM qa_resource WHERE ref='ah284_qa'"))
+            await s.execute(
+                sa.text("SELECT run_id, reaped_at FROM qa_resource WHERE ref='ah284_qa'")
+            )
         ).first()
         assert row.run_id is None and row.reaped_at is None
 
@@ -94,7 +101,14 @@ async def test_unique_kind_ref_and_run_delete_sets_null(_test_db):
 async def test_task_delete_cascades_registry(_test_db):
     tid, rid, _ = await _mk_task_run(_test_db)
     async with _maker(_test_db)() as s:
-        s.add(QaResource(task_id=uuid.UUID(tid), run_id=uuid.UUID(rid), kind="container", ref="harness-AH-999-web"))
+        s.add(
+            QaResource(
+                task_id=uuid.UUID(tid),
+                run_id=uuid.UUID(rid),
+                kind="container",
+                ref="harness-AH-999-web",
+            )
+        )
         await s.commit()
         await s.execute(sa.text("DELETE FROM task WHERE id = :t"), {"t": tid})
         await s.commit()
@@ -125,7 +139,9 @@ async def test_stack_op_single_open_per_task(_test_db):
         s.add(QaStackOp(task_id=uuid.UUID(tid), run_id=uuid.UUID(rid), op="restart_daemon"))
         await s.commit()
         n = (
-            await s.execute(sa.text("SELECT count(*) FROM qa_stack_op WHERE task_id=:t"), {"t": tid})
+            await s.execute(
+                sa.text("SELECT count(*) FROM qa_stack_op WHERE task_id=:t"), {"t": tid}
+            )
         ).scalar_one()
         assert n == 2
 

@@ -86,7 +86,9 @@ class TicksMixin:
             )
         ).scalars()
         active = (
-            await session.execute(sa.select(sa.func.count()).select_from(TaskRun).where(TaskRun.finished_at.is_(None)))
+            await session.execute(
+                sa.select(sa.func.count()).select_from(TaskRun).where(TaskRun.finished_at.is_(None))
+            )
         ).scalar_one()
         handled = 0
         for op in ops:
@@ -96,19 +98,29 @@ class TicksMixin:
                 if op.updated_at and now - op.updated_at > dt.timedelta(minutes=3):
                     op.status = "done"
                     op.executed_at = now
-                    await self._stack_op_chronicle(session, op.task_id, "Рестарт демона выполнен (окно рестарта)")
+                    await self._stack_op_chronicle(
+                        session, op.task_id, "Рестарт демона выполнен (окно рестарта)"
+                    )
                     await session.commit()
                     handled += 1
                 continue
             if now - op.created_at > dt.timedelta(minutes=ttl):
                 op.status = "expired"
-                await self._stack_op_chronicle(session, op.task_id, f"Стековая операция истекла (TTL {ttl} мин) — вопрос владельцу")
+                await self._stack_op_chronicle(
+                    session,
+                    op.task_id,
+                    f"Стековая операция истекла (TTL {ttl} мин) — вопрос владельцу",
+                )
                 await session.commit()
                 continue
             if active > 0:
                 if op.status == "requested":
                     op.status = "deferred"
-                    await self._stack_op_chronicle(session, op.task_id, f"Стековая операция отложена: конвейер непуст ({active} активных)")
+                    await self._stack_op_chronicle(
+                        session,
+                        op.task_id,
+                        f"Стековая операция отложена: конвейер непуст ({active} активных)",
+                    )
                     await session.commit()
                 continue
             # окно: конвейер пуст — исполняем; отчуждённый дочерний процесс
@@ -118,7 +130,11 @@ class TicksMixin:
             repo_container = host_to_container(project.path) if project and project.path else None
             if not repo_container:
                 op.status = "failed"
-                await self._stack_op_chronicle(session, op.task_id, "Стековая операция не удалась: путь проекта трекера не найден")
+                await self._stack_op_chronicle(
+                    session,
+                    op.task_id,
+                    "Стековая операция не удалась: путь проекта трекера не найден",
+                )
                 await session.commit()
                 continue
             op.status = "executing"
@@ -127,11 +143,16 @@ class TicksMixin:
             compose_dir = f"{str(repo_container).rstrip('/')}/ai-harness"
             script = f"sleep 2 && cd '{compose_dir}' && docker compose up -d daemon"
             aio.create_subprocess_exec(
-                "/bin/sh", "-c", script,
-                stdout=aio.subprocess.DEVNULL, stderr=aio.subprocess.DEVNULL,
+                "/bin/sh",
+                "-c",
+                script,
+                stdout=aio.subprocess.DEVNULL,
+                stderr=aio.subprocess.DEVNULL,
                 start_new_session=True,
             )
-            await self._stack_op_chronicle(session, op.task_id, "Окно рестарта: конвейер пуст — исполняется рестарт демона")
+            await self._stack_op_chronicle(
+                session, op.task_id, "Окно рестарта: конвейер пуст — исполняется рестарт демона"
+            )
             handled += 1
             return handled  # одна операция за тик
         return handled
@@ -321,8 +342,9 @@ class TicksMixin:
         rows = (
             (
                 await session.execute(
-                    sa.select(Project.id, Project.mnemonic, Project.path, Project.path_status)
-                    .where(Project.is_archived.is_(False))
+                    sa.select(
+                        Project.id, Project.mnemonic, Project.path, Project.path_status
+                    ).where(Project.is_archived.is_(False))
                 )
             )
             .mappings()
@@ -353,9 +375,7 @@ class TicksMixin:
         checked_at = dt.datetime.now(dt.timezone.utc)
         params: list[dict] = []
         for row in rows:
-            status, detail = results.get(
-                row["id"], ("unknown", path_check.UNKNOWN_TIMEOUT_DETAIL)
-            )
+            status, detail = results.get(row["id"], ("unknown", path_check.UNKNOWN_TIMEOUT_DETAIL))
             params.append(
                 {"pid": row["id"], "status": status, "checked_at": checked_at, "detail": detail}
             )

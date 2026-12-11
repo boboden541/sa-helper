@@ -14,6 +14,7 @@ from repository.models.journal import (
     PsiRunItem,
     SettingsJournal,
 )
+from repository.models.qa_entities import QaResource, QaStackOp
 from repository.models.settings_entities import (
     AgentProfile,
     Assignment,
@@ -35,7 +36,6 @@ from repository.models.task import (
     TaskRunLog,
     TaskTag,
 )
-from repository.models.qa_entities import QaResource, QaStackOp
 from repository.models.verification import TaskCheck, TaskClaim, TaskQuestion, Unknown
 
 __all__ = [

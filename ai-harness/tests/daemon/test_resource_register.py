@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import sqlalchemy as sa
 
-from daemon.runner import agent_runner as ar
 from daemon.runner.agent_runner import RunRequest
 from daemon.runner.harness_tools import harness_server, harness_tools_note
 from daemon.scheduler.scheduler import Daemon
@@ -30,9 +29,13 @@ class _FakeSDK:
 async def _register_cb(_test_db, code):
     maker = _maker(_test_db)
     async with maker() as s:
-        task = (await s.execute(sa.text("SELECT id FROM task WHERE code=:c"), {"c": code})).scalar_one()
+        task = (
+            await s.execute(sa.text("SELECT id FROM task WHERE code=:c"), {"c": code})
+        ).scalar_one()
         run_id = (
-            await s.execute(sa.text("SELECT id FROM task_run WHERE task_id=:t LIMIT 1"), {"t": task})
+            await s.execute(
+                sa.text("SELECT id FROM task_run WHERE task_id=:t LIMIT 1"), {"t": task}
+            )
         ).scalar_one_or_none()
         if run_id is None:
             run_id = (
@@ -73,7 +76,9 @@ async def test_register_creates_and_updates(_test_db):
     assert '"updated": true' in out2["content"][0]["text"]
     async with _maker(_test_db)() as s:
         rows = (
-            await s.execute(sa.text("SELECT note, count(*) FROM qa_resource WHERE ref='ah_qa_x1' GROUP BY note"))
+            await s.execute(
+                sa.text("SELECT note, count(*) FROM qa_resource WHERE ref='ah_qa_x1' GROUP BY note")
+            )
         ).all()
     assert len(rows) == 1 and rows[0][0] == "проба-2"
 
@@ -111,7 +116,9 @@ async def test_register_unavailable_outside_run(_test_db):
 
 async def test_hint_present_when_callback_attached():
     """Подсказка об инструменте попадает в промт только при подключённом колбэке."""
-    with_cb = harness_tools_note(RunRequest(task_code="X", context_md="c", resource_register=lambda **k: None))
+    with_cb = harness_tools_note(
+        RunRequest(task_code="X", context_md="c", resource_register=lambda **k: None)
+    )
     assert "resource_register" in with_cb
     without = harness_tools_note(RunRequest(task_code="X", context_md="c"))
     assert "resource_register" not in without
