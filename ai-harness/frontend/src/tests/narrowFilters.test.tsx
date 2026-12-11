@@ -20,7 +20,13 @@ afterEach(() => {
 })
 
 // jsdom не умеет window.matchMedia, а импорт App тянет store.ts, который
-// читает matchMedia при создании стора: ставим заглушку ДО импорта модуля
+// читает matchMedia и localStorage при создании стора: ставим заглушки
+// ДО импорта модуля (в node localStorage без файла нерабочий — даём пустой)
+vi.stubGlobal('localStorage', {
+  getItem: () => null,
+  setItem: () => {},
+  removeItem: () => {},
+})
 stubMatchMedia(false)
 const { useNarrowFilters } = await import('../app/App')
 
