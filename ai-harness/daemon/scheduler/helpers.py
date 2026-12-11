@@ -295,6 +295,13 @@ HANDOFF_OUTCOMES = frozenset(
     {"soft_turns", "timeout_start", "timeout_work", "turns_limit", "no_report"}
 )
 
+# обрывы среды и плановые смены сессии не считаются стагнацией «без изменений»:
+# агент не успел показать прогресс — два таких обрыва подряд раньше
+# блокировали тестировщика NO_PROGRESS (AH-287/AH-296, 11.12.2026)
+STALL_EXEMPT_OUTCOMES = frozenset(
+    {"soft_turns", "timeout_start", "timeout_work", "turns_limit", "no_report", "stale_status"}
+)
+
 _HANDOFF_HEADLINES = {
     "soft_turns": "Сессия оборвана мягким лимитом ходов — отчёт не был возвращён",
     "timeout_start": "Таймаут старта прогона — процесс остановлен демоном",

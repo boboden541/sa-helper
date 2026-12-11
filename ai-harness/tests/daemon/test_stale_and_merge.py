@@ -262,3 +262,26 @@ async def test_merge_without_branch_skips_and_done(_test_db, tmp_path):
             .all()
         )
         assert any("нет ветки" in m for m in messages)
+
+
+async def test_stall_exempt_outcomes(_test_db):
+    """Обрывы среды (лимит ходов, таймауты, смены сессии) не считаются
+    «прогонами без изменений»: два оборванных прогона подряд раньше
+    блокировали тестировщика NO_PROGRESS (AH-287/AH-296, 11.12.2026)."""
+    from daemon.scheduler.helpers import STALL_EXEMPT_OUTCOMES
+
+    agent_id, code = await _ready_task(_test_db)
+    maker = _maker(_test_db)
+    daemon = Daemon(maker, runner=None)
+    async with maker() as s:
+        task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        run = await _run_row(s, task, agent_id, "in_progress")
+        agent = await s.get(User, agent_id)
+        for outcome in sorted(STALL_EXEMPT_OUTCOMES):
+            report = ar.RunReport(status="success", summary_md="обрыв среды", outcome_code=outcome)
+            await daemon._after_run(task, agent, report, str(run.id), None, "in_progress", {})
+        await s.commit()
+    async with maker() as s:
+        task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        assert (task.stall_count or 0) == 0, "обрывы среды не растят счётчик стагнации"
+        assert task.status_key == "in_progress", "задача не блокируется NO_PROGRESS"
