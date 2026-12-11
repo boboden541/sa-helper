@@ -17,6 +17,7 @@ import { ChecklistBlock } from './parts/ChecklistBlock'
 import { PsiBlock } from './parts/PsiBlock'
 import { ChronicleBlock } from './parts/ChronicleBlock'
 import { ArtifactBlock } from './parts/ArtifactBlock'
+import { HandoffBlock } from './parts/HandoffBlock'
 import { CommentsBlock } from './parts/CommentsBlock'
 import { RelationsBlock } from './parts/RelationsBlock'
 import { QuestionsBlock } from './parts/QuestionsBlock'
@@ -179,6 +180,9 @@ function TaskBody({ code, page }: { code: string; page?: boolean }) {
       {card.type === 'story' && <PsiBlock code={code} reload={reload} psiPath={card.psiPath ?? null} />}
       {typeVisible.reviewer && <ArtifactBlock code={code} kind="review_report" title="Отчёт о ревью" />}
       {typeVisible.tester && card.type !== 'story' && <ArtifactBlock code={code} kind="qa_report" title="Отчёт о тестировании" />}
+      {/* Передача работы (СТ FNR_17 §5.3.1): handoff-документы прогона; без условий
+        по типу задачи — артефакт прогона, а не этапа, видимость решают данные */}
+      <HandoffBlock code={code} liveRun={liveRun} />
       <CommentsBlock code={code} />
       <ChronicleBlock code={code} chronicle={chronicle} liveRun={liveRun} lastLog={lastLog} />
     </>
