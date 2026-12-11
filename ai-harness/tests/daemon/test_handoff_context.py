@@ -103,7 +103,11 @@ async def _mk_run(eng, tid, agent, status_key: str = "qa_ready", stop: bool = Fa
                 "(gen_random_uuid(), :r, 1, 'tool', :m1), "
                 "(gen_random_uuid(), :r, 2, 'thinking', :m2)"
             ),
-            {"r": run, "m1": f"Edit report.py — правка блока {mark}".strip(), "m2": "сверяю контракт"},
+            {
+                "r": run,
+                "m1": f"Edit report.py — правка блока {mark}".strip(),
+                "m2": "сверяю контракт",
+            },
         )
         await s.commit()
     return str(run)
