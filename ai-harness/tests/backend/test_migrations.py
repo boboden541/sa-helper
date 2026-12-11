@@ -57,6 +57,38 @@ STATE_COLUMNS = [
 ]
 
 
+# AC-4.7.1.5 (AH-298): шесть ключей вокруг задачи — каскадное удаление (0026).
+# Понижение обязано вернуть прежнее поведение: блокировку родителя (NO ACTION).
+CASCADE_FKS = [
+    "fk_task_project_id_project",
+    "fk_checklist_task_id_task",
+    "fk_task_branch_task_id_task",
+    "fk_psi_document_story_id_task",
+    "fk_psi_run_psi_doc_id_psi_document",
+]
+SET_NULL_FKS = ["fk_checklist_item_bug_task_id_task"]
+
+
+async def _fk_deletion_actions() -> dict[str, str]:
+    """Действия ON DELETE шести ключей в каталоге базы MIG_DB (confdeltype)."""
+    import asyncpg
+
+    conn = await asyncpg.connect(MIG_URL.replace("+asyncpg", ""))
+    try:
+        rows = await conn.fetch(
+            "SELECT conname, confdeltype FROM pg_constraint WHERE conname = ANY($1::text[])",
+            [*CASCADE_FKS, *SET_NULL_FKS],
+        )
+        return {
+            r["conname"]: r["confdeltype"].decode()
+            if isinstance(r["confdeltype"], bytes)
+            else r["confdeltype"]
+            for r in rows
+        }
+    finally:
+        await conn.close()
+
+
 async def _conveyor_state():
     """Срез схемы MIG_DB: версия, столбцы 0025, тексты CHECK (types.SimpleNamespace)."""
     from types import SimpleNamespace
@@ -124,14 +156,28 @@ async def test_upgrade_downgrade_reupgrade():
     assert up1.returncode == 0, up1.stderr
     # AC-4.1.1.4: после подъёма столбцы состояния и новые ограничения на месте
     state = await _conveyor_state()
-    assert state.version == "0025", state.version
+    assert state.version == "0026", state.version
     assert state.missing_columns == [], state.missing_columns
     assert state.pause_state_def, "ck_project_pause_state не поднят"
     assert state.stop_state_def, "ck_task_run_stop_state не поднят"
     assert state.handoff_len_def, "ck_task_artifact_handoff_len не поднят"
     assert "handoff" in state.kind_def, state.kind_def
+    # AC-4.7.1.5: после подъёма пять ключей каскадируют, ссылка на баг очищается
+    actions = await _fk_deletion_actions()
+    assert len(actions) == len(CASCADE_FKS) + len(SET_NULL_FKS), actions
+    assert all(actions[name] == "c" for name in CASCADE_FKS), actions
+    assert all(actions[name] == "n" for name in SET_NULL_FKS), actions
     up2 = run("upgrade", "head")
     assert up2.returncode == 0 and "Running upgrade" not in up2.stdout, up2.stdout
+    down = run("downgrade", "0025")
+    assert down.returncode == 0, down.stderr
+    # AC-4.7.1.5: понижение на шаг возвращает всем шести ключам прежнее поведение
+    # (блокировка родителя), столбцы 0025 при этом остаются на месте
+    state = await _conveyor_state()
+    assert state.version == "0025", state.version
+    assert state.missing_columns == [], state.missing_columns
+    actions = await _fk_deletion_actions()
+    assert all(action == "a" for action in actions.values()), actions
     down = run("downgrade", "0024")
     assert down.returncode == 0, down.stderr
     # AC-4.1.1.4: понижение на шаг до головы снимает столбцы и ограничения 0025
@@ -143,11 +189,14 @@ async def test_upgrade_downgrade_reupgrade():
     assert state.stop_state_def is None, state.stop_state_def
     assert state.handoff_len_def is None, state.handoff_len_def
     assert state.kind_def is not None and "handoff" not in state.kind_def, state.kind_def
-    # повторное поднятие — без ошибки, состояние восстановлено
+    # повторное поднятие — без ошибки, состояние и каскады восстановлены
     up3 = run("upgrade", "head")
     assert up3.returncode == 0, up3.stderr
     state = await _conveyor_state()
-    assert state.version == "0025" and state.missing_columns == []
+    assert state.version == "0026" and state.missing_columns == []
+    actions = await _fk_deletion_actions()
+    assert all(actions[name] == "c" for name in CASCADE_FKS), actions
+    assert all(actions[name] == "n" for name in SET_NULL_FKS), actions
     down = run("downgrade", "base")
     assert down.returncode == 0, down.stderr
     up3 = run("upgrade", "head")

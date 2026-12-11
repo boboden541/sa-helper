@@ -31,7 +31,10 @@ class Task(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
-    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("project.id"))
+    # каскад от проекта: удаление проекта уносит задачи (СТ FNR_17 §4.7.1, AH-298);
+    # story_id ниже — без каскада: защитная сетка В-1 (чужие задачи в историях
+    # блокируют удаление, отвязывает сценарий 4.7.3)
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("project.id", ondelete="CASCADE"))
     code: Mapped[str] = mapped_column(String(16), unique=True)
     task_type_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("task_type.id"))
     title: Mapped[str] = mapped_column(String(64))
@@ -90,7 +93,7 @@ class Checklist(Base):
     __tablename__ = "checklist"
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
-    task_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("task.id"))
+    task_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("task.id", ondelete="CASCADE"))
     kind: Mapped[str] = mapped_column(String(16))  # developer|reviewer|tester|psi
     # какой версией эталона постановки план заверен (см. task.ref_version):
     # psi — ставится регистрацией версии документа; остальные — обновлением
@@ -118,9 +121,16 @@ class ChecklistItem(Base):
     )  # todo|in_progress|closed|done|failed
     psi_expected: Mapped[str | None] = mapped_column(Text)
     psi_actual: Mapped[str | None] = mapped_column(Text)
-    bug_task_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("task.id"))
+    # ссылки из других проектов на задачу не блокируют её удаление, а очищаются
+    # (СТ FNR_17 §4.7.1.2 п.3, миграция 0026): bug_task_id — СТ §4.7.1.4,
+    # linked_task_id — поведение базы с 0019 (ранее модель молчала — AC-4.7.1.3)
+    bug_task_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("task.id", ondelete="SET NULL")
+    )
     # ФНР-15: карта покрытия «пункт ПСИ ↔ задача» и признак механического переноса
-    linked_task_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("task.id"))
+    linked_task_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("task.id", ondelete="SET NULL")
+    )
     carried_from_version: Mapped[int | None] = mapped_column(Integer)
 
 
@@ -198,7 +208,11 @@ class TaskBranch(Base):
     __tablename__ = "task_branch"
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
-    task_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("task.id"), unique=True)
+    # каскад от задачи: ветка уходит вместе с ней (СТ FNR_17 §4.7.1, миграция 0026);
+    # ветки и рабочие копии на диске не трогаются (§8.2)
+    task_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("task.id", ondelete="CASCADE"), unique=True
+    )
     branch_name: Mapped[str] = mapped_column(String(64))
     worktree_path: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
