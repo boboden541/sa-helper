@@ -40,4 +40,9 @@ COPY db ./db
 ENV PYTHONPATH="/app/backend/src:/app"
 RUN pip install --no-cache-dir . && pip install --no-cache-dir 'claude-agent-sdk>=0.2.174,<0.3'
 
+# Предпуш-барьер агента (решение владельца 11.12.2026): пуш ветки задачи
+# из контейнера гоняет .githooks/pre-push — ruff и pytest должны быть в
+# образе, иначе хук падает на «No module named» и агент не может пушить.
+RUN pip install --no-cache-dir ruff pytest pytest-asyncio
+
 CMD ["python", "-m", "daemon.main"]

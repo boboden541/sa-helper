@@ -359,6 +359,26 @@ def classify_simple(
         if _rm_operands_recyclable(operands):
             return ALLOW, "рекурсивное удаление восстановимых артефактов"
         return ASK, "rm -r: не восстановимые операнды"
+    if program == "git" and len(tokens) > 1 and tokens[1] == "push":
+        # пуш разбирается по ветке: ветка задачи — норма конвейера (агент
+        # сам публикует свою работу и чинит проверки пуша); основная ветка —
+        # не агентское (пуш main идёт через гейт CI за человеком); force/
+        # удаление уже отказаны refuse-паттернами выше; неявная ветка
+        # (HEAD, без refspec) — вопрос: ветка прогона неизвестна политике.
+        refs = [t for t in tokens[2:] if not t.startswith("-")]
+        if (
+            refs
+            and refs[0] not in ("--",)
+            and "/" not in refs[0]
+            and not any(c in refs[0] for c in ":.")
+        ):
+            refs = refs[1:]  # первый аргумент — имя remote (origin и т.п.)
+        targets = [r.split(":", 1)[1] if ":" in r else r for r in refs]
+        if any(t in ("main", "master", "refs/heads/main", "refs/heads/master") for t in targets):
+            return REFUSE, "публикация основной ветки — не агентское решение"
+        if any(t.startswith("task/") or t.startswith("refs/heads/task/") for t in targets):
+            return ALLOW, "пуш ветки задачи — норма конвейера"
+        return ASK, "git push неявной ветки — нужно согласие человека"
     for pattern in ask:
         if re.search(pattern, body):
             return ASK, f"{program}: рискованная команда — нужно согласие человека"

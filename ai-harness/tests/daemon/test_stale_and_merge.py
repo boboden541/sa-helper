@@ -152,10 +152,11 @@ def _mk_conflict_repo(tmp_path, branch: str):
     return root
 
 
-async def test_merge_conflict_blocks_without_burning_attempt(_test_db, tmp_path):
-    """Конфликт слияния перед done: задача блокируется с причиной MERGE_FAILED,
-    попытка не сгорает — раньше это был failed/denied_gate и полный повтор
-    тестирования, а ретрай-лестница повторяла конфликт каждые минуты."""
+async def test_merge_conflict_hands_over_to_agent(_test_db, tmp_path):
+    """Конфликт слияния перед done больше не блокирует задачу: попытка сгорает
+    с кодом merge_conflict (GATE_RETRY_CODES — следующий прогон получает блок
+    «разреши конфликт», работа этапа не повторяется), задача остаётся на
+    статусе; исчерпание попыток даёт AUTO_BLOCK как у любой другой причины."""
     agent_id, code = await _ready_task(_test_db, status="in_testing")
     maker = _maker(_test_db)
     daemon = Daemon(maker, runner=None)
@@ -190,10 +191,10 @@ async def test_merge_conflict_blocks_without_burning_attempt(_test_db, tmp_path)
         assert applied is True
     async with maker() as s:
         task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
-        assert task.status_key == "blocked" and task.blocked_rule == "MERGE_FAILED"
-        assert task.retry_count == 0, "merge-отказ не сжигает попытку"
+        assert task.status_key == "in_testing", "задача остаётся на статусе"
+        assert task.retry_count == 1, "merge-конфликт сжигает попытку (ограничение цикла)"
         run_row = (await s.execute(sa.select(TaskRun).where(TaskRun.id == run.id))).scalar_one()
-        assert run_row.outcome == "blocked" and run_row.reason_code == "merge_failed"
+        assert run_row.outcome == "failed" and run_row.reason_code == "merge_conflict"
         note = (
             await s.execute(
                 sa.select(Notification.message).where(
@@ -201,7 +202,7 @@ async def test_merge_conflict_blocks_without_burning_attempt(_test_db, tmp_path)
                 )
             )
         ).scalar_one_or_none()
-        assert note and "слияние" in note.lower()
+        assert note and "агентом" in note.lower()
 
 
 async def test_merge_without_branch_skips_and_done(_test_db, tmp_path):
