@@ -23,6 +23,15 @@ async def main() -> None:
 
         logging.warning("DAEMON_DEMO=1 — агент работает в демонстрационном режиме")
         runner = FakeRunner()
+    elif os.getenv("DAEMON_FAKE_RUNNER") == "1":
+        # Профиль песка (FNR_18 4.3.2): пробы конвейера на fake-агентах —
+        # контракт отчёта совпадает с реальным раннером, провайдер не нужен,
+        # токены не расходуются. Только песочный демон: живой демон этим
+        # переключателем не управляется (env песка изолирован проектом compose)
+        from daemon.runner.agent_runner import FakeRunner
+
+        logging.warning("DAEMON_FAKE_RUNNER=1 — демон песка: fake-агенты (пробы без провайдера)")
+        runner = FakeRunner()
     else:
         try:
             runner = ClaudeCodeRunner()
