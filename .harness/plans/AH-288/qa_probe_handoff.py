@@ -173,12 +173,16 @@ async def test_p1_file_and_record_byte_exact(_test_db, tmp_path):
 
 
 async def test_p2_project_without_path_record_without_file(_test_db):
-    """P2 (advisory-1 ревью): у проекта нет path — запись handoff есть, файла нет,
-    в хронике пометка «у проекта нет пути», закрытие прогона не падает."""
+    """P2 (advisory-1 ревью): у проекта нет пути — запись handoff есть, файла нет,
+    в хронике пометка «у проекта нет пути», закрытие прогона не падает.
+    Уточнение тестировщика (11.12.2026, прогон AH-288): project.path NOT NULL
+    (core.py:27; UPDATE path=NULL даёт NotNullViolationError) — совет ревью
+    «project.path = NULL» неисполним; ветвь handoff.py:228 (`not project.path`)
+    достигается пустой строкой — она и используется."""
     eng = create_async_engine(URL)
     try:
         code, agent, tid = await _mk_task(eng)
-        await _set_project_path(eng, None)
+        await _set_project_path(eng, "")
         run = await _mk_run(eng, tid, agent)
         daemon = await _stopped_daemon(eng, P2_MD)
         await daemon._run_task(code, agent, "qa_ready", CFG, run)
@@ -222,9 +226,9 @@ async def test_p3_db_limit_invariant(_test_db):
                             sa.text(
                                 "INSERT INTO task_artifact (id, task_id, kind, version, "
                                 "body_md, created_by) VALUES (gen_random_uuid(), :t, :k, :v, "
-                                "repeat('х', :n::int), :a)"
+                                ":b, :a)"
                             ),
-                            {"t": tid, "k": kind, "v": ver, "n": size, "a": agent},
+                            {"t": tid, "k": kind, "v": ver, "b": "х" * size, "a": agent},
                         )
                     accepted = True
                 except IntegrityError:
