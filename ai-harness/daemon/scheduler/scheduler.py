@@ -94,12 +94,31 @@ class Daemon(
             summary["paused"] = paused
             if paused:
                 summary["launched"] = 0  # рубильник: новых агентов не запускаем
+                # проверка пути проектов исполняется и на паузе (СТ §4.2.1.2.1,
+                # AC-4.2.1.7): состояние пути — не автоматика статусов
+                try:
+                    summary["project_paths"] = await self._tick_project_paths(session, cfg)
+                except Exception as err:  # noqa: BLE001 — шаг не роняет тик
+                    logging.getLogger("daemon").warning(
+                        "проверка пути проектов не удалась (%s) — повтор следующим тиком", err
+                    )
+                    summary["project_paths"] = "error"
                 summary["interrupted"] = await self._check_interrupts(session)
                 await self._retention_tick(session)
                 return summary
             summary["blocked_no_agent"] = await self._block_unassigned(session)
             summary["mirrored"] = await self._tick_mirroring(session)
             summary["unblocked"] = await self._tick_unblock(session)
+            # проверка пути проектов (СТ FNR_17 §4.2.1.2): до отбора кандидатов —
+            # состояние пути читает 4.2.2; сбой шага не роняет тик
+            # (по образцу flap-watch/bridge)
+            try:
+                summary["project_paths"] = await self._tick_project_paths(session, cfg)
+            except Exception as err:  # noqa: BLE001 — шаг не роняет тик
+                logging.getLogger("daemon").warning(
+                    "проверка пути проектов не удалась (%s) — повтор следующим тиком", err
+                )
+                summary["project_paths"] = "error"
             # предохранитель циклов автозеркала — только сигнал, не чаще раза в 5 минут
             if not getattr(self, "_flap_watch_at", None):
                 self._flap_watch_at = 0.0

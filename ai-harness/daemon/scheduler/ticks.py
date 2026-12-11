@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import datetime as dt
 
 import sqlalchemy as sa
@@ -74,6 +75,126 @@ class TicksMixin:
                 "(порог " + str(threshold) + ") — подозрение на цикл автозеркала",
             )
         await session.commit()
+
+    def _path_check_pool(self, projects: int) -> concurrent.futures.ThreadPoolExecutor:
+        """Выделенный пул потоков шага проверки пути (ревью AH-282, B1).
+
+        task.cancel() не прерывает УЖЕ ЗАПУЩЕННЫЙ поток, а default executor
+        у единственного цикла демона один и общий: мост sync_bridge (bridge.py,
+        to_thread) ждёт его await-ом без таймаута — зависшие проверки сетевых
+        каталогов (stale NFS/SMB-маунт) в общем пуле насыщают воркеров и
+        останавливают весь тик, heartbeat протухает при живом процессе
+        (restart: unless-stopped выход процесса не ловит). Воркеры шага
+        запирают деградацию внутри шага (все проекты уходят в unknown —
+        штатное поведение по СТ §4.2.1.2.4), мост и остальные шаги продолжают
+        работать на default executor. Размер — с запасом по числу проектов,
+        потолок 32.
+        """
+        pool = getattr(self, "_path_check_executor", None)
+        if pool is None:
+            pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(max(4, projects), 32),
+                thread_name_prefix="path-check",
+            )
+            self._path_check_executor = pool
+        return pool
+
+    async def _tick_project_paths(self, session: AsyncSession, cfg: dict[str, str]) -> dict:
+        """Проверка пути всех не-архивных проектов (СТ FNR_17 §4.2.1.2).
+
+        Каждый тик, в том числе на глобальной паузе (AC-4.2.1.7); архивные
+        не проверяются (AC-4.2.1.6). Проверки каталогов — вне основного потока
+        тика (выделенный пул _path_check_pool — ревью B1) под ОБЩИМ лимитом
+        5 с на все проекты
+        (НФТ §4.2.1.5.1): по таймауту проекты без результата получают unknown,
+        позднее завершившаяся проверка результат не перезаписывает — задача
+        отменена до записи (п. 5). Запись результатов — одним executemany-
+        запросом: проект, удалённый между чтением и записью, даёт 0 строк,
+        не ошибку (AC-4.2.1.8); ORM-экземпляры не используются — stale-объект
+        удалённого проекта уронил бы flush. Уведомления — по переходам
+        (ok|unknown → missing|readonly поднимает, missing|readonly → ok
+        снимает; переход в unknown уведомление не трогает — п. 6-7).
+        Установившийся режим: чтение + запись = 2 обращения к БД (НФТ §4.2.1.5.3).
+        """
+        import asyncio
+
+        from repository.models import Project
+        from usecase.journal.notifications import raise_event, resolve
+
+        from daemon import path_check
+
+        rows = (
+            (
+                await session.execute(
+                    sa.select(Project.id, Project.mnemonic, Project.path, Project.path_status)
+                    .where(Project.is_archived.is_(False))
+                )
+            )
+            .mappings()
+            .all()
+        )
+        if not rows:
+            return {}
+
+        results: dict = {}
+        loop = asyncio.get_running_loop()
+        pool = self._path_check_pool(len(rows))
+
+        async def _check_one(project_id, host_path: str) -> None:
+            try:
+                results[project_id] = await loop.run_in_executor(
+                    pool, path_check.check_directory, host_path
+                )
+            except Exception as err:  # noqa: BLE001 — неожиданный отказ → unknown, тик живёт
+                results[project_id] = ("unknown", str(err))
+
+        tasks = [asyncio.create_task(_check_one(row["id"], row["path"])) for row in rows]
+        _, pending = await asyncio.wait(tasks, timeout=path_check.CHECK_TIMEOUT_SECONDS)
+        for task in pending:
+            task.cancel()  # поздний результат отбрасывается (СТ §4.2.1.2.5)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+        checked_at = dt.datetime.now(dt.timezone.utc)
+        params: list[dict] = []
+        for row in rows:
+            status, detail = results.get(
+                row["id"], ("unknown", path_check.UNKNOWN_TIMEOUT_DETAIL)
+            )
+            params.append(
+                {"pid": row["id"], "status": status, "checked_at": checked_at, "detail": detail}
+            )
+            if row["path_status"] in ("ok", "unknown") and status in ("missing", "readonly"):
+                await raise_event(
+                    session,
+                    row["mnemonic"],
+                    "provider_or_path_down",
+                    f"Путь проекта {row['mnemonic']} недоступен: {detail}",
+                    tech_detail=detail,
+                )
+            elif row["path_status"] in ("missing", "readonly") and status == "ok":
+                await resolve(session, row["mnemonic"], ["provider_or_path_down"])
+
+        # запись через Core-таблицу (не ORM-entity): executemany одним запросом,
+        # удалённый проект даёт 0 строк без ошибки; ORM-bulk update по списку
+        # параметров потребовал бы первичный ключ в каждом словаре
+        project_table = Project.__table__
+        await session.execute(
+            sa.update(project_table)
+            .where(project_table.c.id == sa.bindparam("pid"))
+            .values(
+                path_status=sa.bindparam("status"),
+                path_checked_at=sa.bindparam("checked_at"),
+                path_detail=sa.bindparam("detail"),
+            ),
+            params,
+        )
+        await session.commit()
+
+        counts = {"ok": 0, "missing": 0, "readonly": 0, "unknown": 0}
+        for param in params:
+            counts[param["status"]] += 1
+        return {"checked": len(params), "timed_out": bool(pending), **counts}
 
     async def _tick_unblock(self, session: AsyncSession) -> int:
         """Правило AUTO_UNBLOCK: задача в blocked из-за жёстких связей возвращается
