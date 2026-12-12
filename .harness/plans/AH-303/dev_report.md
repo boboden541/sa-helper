@@ -63,6 +63,12 @@ ORM-объекты, загруженные тиком до резерва (ст�
 
 ## Замечания по тестовой среде (не дефект продукта)
 
+Повторная верификация (второй прогон): в одном из полных прогонов `pytest tests/daemon`
+флейканул `test_handoff_document.py::test_ac_4_3_3_1_handoff_file_and_record_close_run`
+(нагрузка соседних тестов; изолированно 8 passed, повторный полный прогон — 232 passed).
+Файл теста не содержит reserve_task/rollback — к фиксу AH-303 отношения не имеет,
+в скоуп не входит.
+
 Два одновременных `tick()` на пустой `app_setting` сталкиваются на
 конкурентных вставках служебных ключей (`daemon:heartbeat`, `runlog.retention_last`,
 `daemon:settings_audit`) — pk_app_setting UniqueViolation. В проде эти ключи

@@ -25,6 +25,25 @@
 
 Отчёт этапа: `dev_report.md` в этом каталоге.
 
+## Повторная верификация (12.12, второй прогон разработчика — после обрыва предпоследней сессии)
+
+Независимый повтор всех проверок текущего HEAD (78078af), наблюдено в этом прогоне:
+
+- Контроль репро обеими сторонами: `reservation.py` временно откачен к 78349f4 →
+  `repro.py` даёт `CRASH TYPE: sqlalchemy.exc.MissingGreenlet` (текст совпадает с
+  логом QA AH-286); фикс возвращён (`git checkout HEAD --`, дифф пуст) →
+  `NO MISSINGGREENLET`. Скратч-БД ah303_repro существовала, репро идемпотентно.
+- `pytest tests/daemon` (TEST_DATABASE_URL → ai_harness_test, conftest сам
+  создаёт БД и накатывает миграции): 232 passed, 0 failed.
+  Ключевые файлы (test_tick_stops, test_double_take, test_parallel_matrix,
+  test_reserve_race_shared_session) — 19 passed; новый регресс-тест — 3 passed.
+- ruff check + ruff format --check на изменённых файлах — чисто.
+- Флейк вне скоупа: `test_handoff_document.py::test_ac_4_3_3_1_handoff_file_and_record_close_run`
+  единожды упал в полном наборе (нагрузка соседних тестов), изолированно и в
+  повторном полном прогоне — зелёный; файл не содержит reserve_task/rollback —
+  к фиксу AH-303 отношения не имеет.
+- Досье продублировано в главный checkout:
+  `/app/host-home/Desktop/my_projects/sa-helper-github/sa-helper/.harness/plans/AH-303/`.
 
 ## Симптом и корневая причина
 
