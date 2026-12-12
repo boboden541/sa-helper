@@ -4,9 +4,15 @@
 # — harness-sandbox (или HARNESS_SANDBOX_PROJECT). Пробы регистрируют созданное
 # в реестр ресурсов (mcp__harness__resource_register) — уборку делает демон.
 #
+#   scripts/sandbox.sh build # собрать образы песка (compose build по секциям build:)
 #   scripts/sandbox.sh up    # поднять песок (env из ai-harness/.env.sandbox)
 #   scripts/sandbox.sh down  # снести песок с томами (уборка вручную)
 #   scripts/sandbox.sh ps    # состояние
+#
+# env-файл подгружается в окружение shell (set -a / . file / set +a), а не через
+# --env-file: плагин compose 5.8.1 флаг --env-file не поддерживает (найдено
+# 12.12.2026, AH-295). Интерполяция ${VAR} в docker-compose.yml резолвится из
+# окружения так же, как из --env-file.
 
 set -euo pipefail
 CMD="${1:-ps}"
@@ -19,20 +25,35 @@ if [ ! -f "$ENV_FILE" ]; then
     exit 1
 fi
 
+load_env() {
+    set -a
+    # shellcheck disable=SC1090
+    . "$ENV_FILE"
+    set +a
+}
+
 case "$CMD" in
+    build)
+        cd "$DIR"
+        load_env
+        docker compose -p "$PROJECT" build backend frontend daemon
+        ;;
     up)
         cd "$DIR"
-        docker compose --env-file "$ENV_FILE" -p "$PROJECT" --profile daemon up -d
+        load_env
+        docker compose -p "$PROJECT" --profile daemon up -d
         echo "Песок ${PROJECT} поднят (порты и имена — из ${ENV_FILE})"
         ;;
     down)
         cd "$DIR"
-        docker compose --env-file "$ENV_FILE" -p "$PROJECT" --profile daemon down -v --remove-orphans
+        load_env
+        docker compose -p "$PROJECT" --profile daemon down -v --remove-orphans
         echo "Песок ${PROJECT} снесён с томами"
         ;;
     ps)
         cd "$DIR"
-        docker compose --env-file "$ENV_FILE" -p "$PROJECT" ps
+        load_env
+        docker compose -p "$PROJECT" ps
         ;;
     *)
         echo "использование: sandbox.sh up|down|ps" >&2
