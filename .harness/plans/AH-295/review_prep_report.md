@@ -28,8 +28,8 @@
 
 ## Наблюдения для ревьюера (не вердикты — вошли пунктами чеклиста)
 
-1. **Два живых канала дают разные JSON-срезы**: payload потока (live.py:78-86 — без `name`)
-   и `/pipeline-status` (pipeline.py:109-120 — с `name`, иной порядок ключей) никогда не равны
+1. **Два живых канала дают разные JSON-срезы**: payload потока (live.py:68-78 — без `name`)
+   и `/pipeline-status` (pipeline.py:95-105 — с `name`, иной порядок ключей) никогда не равны
    при `sameProjectStates` (сравнение `JSON.stringify`, projectRowModel.ts:90) — чередование
    каналов даёт лишний re-render сайдбара. Функционального вреда нет (pauseSig по составу
    mnemonic:paused не дёргает рефреш /projects), но сравнение можно strengthen.
