@@ -144,6 +144,7 @@ async def test_no_request_or_broken_channel_blocks_nothing():
 async def test_stop_hook_attached_always_and_first(monkeypatch):
     """СТ §4.3.2.2 п.1: канал крепится ВСЕГДА, когда подключён колбэк, —
     независимо от режима политики и soft_turns; в списке PreToolUse — первым."""
+
     async def stop_requested():
         return True
 
@@ -158,6 +159,7 @@ async def test_stop_hook_attached_always_and_first(monkeypatch):
     assert len(hooks) == 1 and hooks[0].matcher == ".*"
 
     options2 = _Opts()
+
     async def command_ask(cmd):
         return {"allow": True}
 
@@ -217,6 +219,7 @@ async def test_stop_instruction_wins_over_consent_question():
 async def test_nft_denial_latency_and_facts_budget(monkeypatch):
     """НФТ §4.3.2.4: отказ ≤ 1 с; сбор фактов ≤ 2 с — источник с задержкой 10 с
     не срывает доставку, факт заменяется пометкой."""
+
     async def stop_requested():
         return True
 

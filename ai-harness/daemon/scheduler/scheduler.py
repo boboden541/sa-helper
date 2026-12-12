@@ -28,6 +28,7 @@ from daemon.scheduler.helpers import (
 from daemon.scheduler.launch import LaunchMixin
 from daemon.scheduler.reports import ReportMixin
 from daemon.scheduler.run import RunMixin
+from daemon.scheduler.stops import StopsMixin
 from daemon.scheduler.support import SupportMixin
 from daemon.scheduler.ticks import TicksMixin
 from daemon.scheduler.verification import VerificationMixin
@@ -51,6 +52,7 @@ class Daemon(
     ReportMixin,
     VerificationMixin,
     HandoffMixin,
+    StopsMixin,
 ):
     def __init__(self, sessionmaker, runner) -> None:
         self._maker = sessionmaker
@@ -73,6 +75,14 @@ class Daemon(
             }
             await self._touch_active(session)
             summary["heartbeat_lost"] = await self._sweep_dead_runs(session, cfg)
+            # шаг остановки прогонов (СТ FNR_17 §4.3.1, AH-286): до ветки
+            # глобальной паузы — работает в обоих ветках, и до отбора
+            # кандидатов (_launch_ready). Ключи — плоские int: лог главного
+            # цикла печатает summary при любом truthy значении
+            (
+                summary["stop_requested"],
+                summary["stopped"],
+            ) = await self._tick_stops(session, cfg)
             # глобальный пульс демона для compose-healthcheck (анализ 06.11:
             # у daemon-контейнера healthcheck не было вовсе)
             await session.execute(
@@ -83,6 +93,27 @@ class Daemon(
                 )
             )
             await session.commit()
+            # аудит критических настроек демона (FNR_18 4.1.1-доп): внешняя
+            # мутация (SQL мимо API, правка в БД) попадает в журнал настроек
+            # в течение одного тика; сбой шага не роняет тик
+            try:
+                summary["settings_changed"] = await self._tick_settings_audit(session)
+            except Exception as err:  # noqa: BLE001 — шаг не роняет тик
+                logging.getLogger("daemon").warning(
+                    "аудит настроек не удался (%s) — повтор следующим тиком", err
+                )
+                summary["settings_changed"] = "error"
+            # уборка ресурсов проб по реестру (FNR_18 4.2.3): прогоны, закрытые
+            # в окне, с открытыми записями qa_resource — любой исход закрытия;
+            # сбой шага не роняет тик, неудачные ресурсы остаются открытыми
+            try:
+                reaped = await self._tick_qa_cleanup(session)
+                summary["reaped"] = len(reaped.get("reaped") or [])
+            except Exception as err:  # noqa: BLE001 — шаг не роняет тик
+                logging.getLogger("daemon").warning(
+                    "уборка ресурсов не удалась (%s) — повтор следующим тиком", err
+                )
+                summary["reaped"] = "error"
             # пауза конвейера (решение владельца 28.10.2026 «подержать задачу
             # в конкретном статусе»): замораживается ВСЯ автоматика статусов —
             # зеркала историй и автоблокировка не исполняются, статусы
@@ -153,8 +184,29 @@ class Daemon(
                     "мост LiteLLM: sync не удался (%s) — повтор следующим тиком", err
                 )
                 summary["bridge"] = "error"
+            # стековые операции (FNR_18 4.2.5) — ДО запуска новых агентов:
+            # окно = пустой конвейер, запуск новых в этом же тике закрыл бы окно
+            try:
+                summary["stack_ops"] = await self._tick_stack_ops(session, cfg)
+            except Exception as err:  # noqa: BLE001 — шаг не роняет тик
+                logging.getLogger("daemon").warning(
+                    "стековые операции не удались (%s) — повтор следующим тиком", err
+                )
+                summary["stack_ops"] = "error"
             summary["launched"] = await self._launch_ready(session, cfg, standing)
             summary["interrupted"] = await self._check_interrupts(session)
+            # ночной дозор осиротевших ресурсов проб (FNR_18 4.2.4): раз в сутки,
+            # по образцу ретеншна; сбой не роняет тик
+            try:
+                sweep = await self._tick_qa_orphan_sweep(session)
+                summary["orphan_sweep"] = len(sweep.get("registry") or []) + len(
+                    sweep.get("containers") or []
+                )
+            except Exception as err:  # noqa: BLE001 — шаг не роняет тик
+                logging.getLogger("daemon").warning(
+                    "ночной дозор не удался (%s) — повтор следующим тиком", err
+                )
+                summary["orphan_sweep"] = "error"
             await self._retention_tick(session)
             return summary
 

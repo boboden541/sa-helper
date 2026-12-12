@@ -137,7 +137,14 @@ async def update_project(session: AsyncSession, project_id: uuid.UUID, fields: d
     if "mnemonic" in fields and fields["mnemonic"].upper() != project.mnemonic:
         raise DomainError("Мнемоника неизменна после создания", field="mnemonic")
     if "path" in fields and fields["path"] != project.path:
+        # смена пути сбрасывает состояние пути (СТ FNR_17 §4.5.2.2 п.10): прежняя
+        # проверка демона относилась к старому пути — новая ждёт ближайшего тика
+        # (4.2.1, daemon/path_check.py); сброс только ПОСЛЕ успешного prepare_path,
+        # отказ правки состояние не меняет
         project.path = prepare_path(fields["path"])
+        project.path_status = "unknown"
+        project.path_checked_at = None
+        project.path_detail = None
     if "name" in fields and fields["name"]:
         project.name = fields["name"].strip()[:64]
     if "description" in fields:

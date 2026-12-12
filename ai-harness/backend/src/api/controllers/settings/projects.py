@@ -35,7 +35,15 @@ async def projects_list(
     import sqlalchemy as sa
     from repository.models import Task
 
-    rows = (await session.execute(sa.select(Project).order_by(Project.mnemonic))).scalars().all()
+    # Состояние конвейера (СТ FNR_17 §4.5.2.5): пауза с автором (автор мог быть
+    # удалён — SET NULL) и состояние пути читаются из базы без обращений к ФС
+    rows = (
+        await session.execute(
+            sa.select(Project, User.name)
+            .outerjoin(User, User.id == Project.paused_by)
+            .order_by(Project.mnemonic)
+        )
+    ).all()
     # открытые задачи: все типы, статусы не терминальные по flow-версии самой
     # задачи (решение владельца 28.10.2026 — жёсткий список done/canceled
     # ломал счётчик при кастомных статусных моделях)
@@ -70,8 +78,15 @@ async def projects_list(
             "isArchived": p.is_archived,
             "description": p.description,
             "openCount": counts.get(p.mnemonic, 0),
+            # Состояние конвейера (СТ FNR_17 §4.5.2.5)
+            "isPaused": p.paused,
+            "pausedAt": p.paused_at.isoformat() if p.paused_at else None,
+            "pausedBy": author_name,
+            "pauseReason": p.pause_reason,
+            "pathStatus": p.path_status,
+            "pathDetail": p.path_detail,
         }
-        for p in rows
+        for p, author_name in rows
     ]
 
 
