@@ -378,10 +378,21 @@ async def _seed_full(session, mnemonic: str, ref: dict) -> dict:
 
 
 async def _daemon_closes_run(session, run_id, delay: float = 0.3) -> int:
-    """Имитация демона 4.3.1 (риск 8 досье): после начала ожидания сценария
-    проставляет факт остановки — исход «прерван», код paused, время остановки
+    """Имитация демона 4.3.1 (риск 8 досье): дожидается пометки сценария
+    (демон закрывает только помеченные — stops.py:139-150), затем проставляет
+    факт остановки — исход «прерван», код paused, время остановки
     (stops.py:167-193 — stopped_at коммитится вместе с закрытием прогона)."""
     await asyncio.sleep(delay)
+    for _ in range(50):  # ≤2.5 с — дальше сценарий и сам сдал бы 503
+        marked = (
+            await session.execute(
+                sa_text("SELECT project_deleting FROM task_run WHERE id = :i"),
+                {"i": str(run_id)},
+            )
+        ).scalar_one_or_none()
+        if marked:
+            break
+        await asyncio.sleep(0.05)
     result = await session.execute(
         sa_text(
             "UPDATE task_run SET stop_requested_at = now(), stopped_at = now(), "
