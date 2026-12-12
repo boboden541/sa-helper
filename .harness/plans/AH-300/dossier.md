@@ -147,8 +147,8 @@
 | GR-10 ключ команд | `ai-harness/backend/src/usecase/settings/command_policy.py:12-17` | `_key(project_id)` = `policy.allowed_commands:<id>` — чистить по этому ключу |
 | GR-11 запрет мнемоники | `ai-harness/backend/src/usecase/settings/projects.py:103-113`, `ai-harness/backend/src/repository/models/core.py:47-52` | `DeadMnemonic` + проверка в `create_project` (уже работает — AC-4.7.3.8 переиспользует) |
 | GR-12 герметичность тестов остановки | `ai-harness/tests/daemon/test_tick_stops.py:1-16` | свой движок на цикле теста, живые сопрограммы в `daemon._active`, dispose+terminate в finally; `_ready_task`/`_maker` из test_heartbeat_retry |
-| GR-13 помощники сценариев | `ai-harness/tests/backend/test_pause_scenarios.py:24-70` | `_sandbox_project` (tmp_path + create_project), `_task_with_run` (незавершённый прогон) — копировать в новый тест-файл |
-| GR-14 каскадные справочники | `ai-harness/tests/backend/test_project_cascade_delete.py:30-70` | `_cleanup_projects` (мнемоники CD%), `_ref` (id из seed), состав связанных записей для AC-4.7.3.8 |
+| GR-13 помощники сценариев | `ai-harness/tests/backend/test_pause_scenarios.py:23-70` | `_sandbox_project` (tmp_path + create_project), `_task_with_run` (незавершённый прогон) — копировать в новый тест-файл |
+| GR-14 каскадные справочники | `ai-harness/tests/backend/test_project_cascade_delete.py:30-70` | `EXPECTED_FKS` (:30), `_cleanup_projects` (мнемоники CD%), `_ref` (id из seed), состав связанных записей для AC-4.7.3.8 |
 | GR-15 жизненный цикл (MODIFY) | `ai-harness/tests/backend/test_settings_rest.py:194-229` | `test_project_lifecycle` — добавить `confirm="ZZ"` в `delete_project` (новая сигнатура) |
 | GR-16 предпросмотр-тесты | `ai-harness/tests/backend/test_delete_preview.py` | образцы завязки межпроектных связей (4 группы) для AC-4.7.3.2/11 |
 
@@ -159,7 +159,7 @@
 | `ai-harness/backend/src/usecase/settings/projects.py:234-250` | MODIFY: сценарий удаления | rewrite `delete_project` → 4 шага; соседями идут `set_paused` (:167) и `delete_preview` (:253) — переиспользовать |
 | `ai-harness/backend/src/api/controllers/settings/projects.py:172-181` | MODIFY: маршрут | тело запроса, коды 400/409/500/503 |
 | `ai-harness/daemon/scheduler/stops.py:76-77,139-150` | AS-IS (4.3.1): зоны остановки | признак `project_deleting` уже читается демоном — сценарий не дублирует остановку |
-| `ai-harness/backend/src/repository/models/task.py:226-274` | модель прогона | `finished_at`, `stop_requested_at`/`stopped_at` (:266-269), `project_deleting` (:270-274 — пишется сценарием) |
+| `ai-harness/backend/src/repository/models/task.py:226-273` | модель прогона | `finished_at`, `stop_requested_at`/`stopped_at` (:266-269), `project_deleting` (:270-273 — пишется сценарием) |
 | `ai-harness/backend/src/repository/models/core.py:34-38` | пауза проекта | `paused`, `paused_at`, `paused_by` (SET NULL), `pause_reason`; CHECK — 0025 |
 | `ai-harness/backend/src/repository/models/task.py:45` | `Task.story_id` | отвязка чужих задач (9a): `story_id` → NULL, ключ остаётся блокирующим (защитная сетка В-1); сама модель `task` — :27 |
 | `ai-harness/backend/src/repository/models/journal.py:102-127` | `Notification.code` | чистка по кодам задач и мнемонике |
