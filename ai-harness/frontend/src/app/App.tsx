@@ -4,13 +4,16 @@
 
 import { useEffect, useRef, useState } from 'react'
 declare const __APP_BUILD__: string
-import { api, type TaskCard } from '../api/client'
+import { api, type PipelineWarning, type TaskCard } from '../api/client'
 import { Board } from '../features/board/Board'
 import { CreateDialog } from '../features/task-create/CreateDialog'
 import { ListView } from '../features/task-list/ListView'
 import { Settings } from '../features/settings/Settings'
 import { TaskView } from '../features/task-card/TaskView'
 import { EveChat } from '../features/assistant/Eve'
+import { PipelineButton } from '../features/pipeline/PipelineButton'
+import { daemonLineKey } from '../features/pipeline/model'
+import { usePipeline } from '../features/pipeline/usePipeline'
 import { Login } from './Login'
 import { useApp } from './store'
 import { currentToasts, subscribeToasts, toast } from '../shared/toast'
@@ -167,30 +170,21 @@ export function App() {
       setProjCounts(Object.fromEntries(list.map((x) => [x.mnemonic, x.openCount ?? 0])))
     }).catch(() => {})
   }, [view])
-  const [warnings, setWarnings] = useState<{ level: string; message: string; goto?: string }[]>([])
-  const [pipelinePaused, setPipelinePaused] = useState(false)
+  const [warnings, setWarnings] = useState<PipelineWarning[]>([])
   const [connInfo, setConnInfo] = useState<{ name: string; model: string } | null | undefined>(undefined)
   useEffect(() => {
-    void api.pipelineStatus().then((r) => {
-      setWarnings(r.warnings)
-      setPipelinePaused(Boolean((r as { paused?: boolean }).paused))
-    }).catch(() => {})
     void api.requestProviders().then((list) => {
       const a = list.find((c) => c.isActive)
       setConnInfo(a ? { name: a.name, model: a.model } : null)
     }).catch(() => setConnInfo(null))
   }, [view])
+  // Кнопка конвейера (AH-293, СТ §5.1.1): машина состояний и обновление
+  // (live ≤1 c + опрос 60 c + смена экрана) — в хуке, вид — в PipelineButton
+  const pipeline = usePipeline(view)
+  // плашка предупреждений (5.1.2 — вид не меняем) читает тот же ответ статуса
+  useEffect(() => { setWarnings(pipeline.status?.warnings ?? []) }, [pipeline.status])
 
-  const togglePipeline = () => {
-    const to = !pipelinePaused
-    const label = to ? 'Поставить конвейер на паузу?' : 'Возобновить конвейер?'
-    const detail = to
-      ? 'Автоматика остановлена: агенты не запускаются, зеркала историй и автоблокировки не исполняются — статусы задач зафиксированы, можно «подержать задачу» в любом статусе. Чат Eve продолжит работать.'
-      : 'Демон возобновит автоматике: запуск агентов, зеркала историй, автоблокировки.'
-    if (!window.confirm(`${label}\n\n${detail}`)) return
-    void api.pipelinePause(to).then(() => setPipelinePaused(to))
-      .catch((err: Error) => { toast(err.message, 'bad') })
-  }
+  const togglePipeline = pipeline.toggle
 
   const onEveCreate = () => setCreateOpen(true)
   useEffect(() => {
@@ -295,9 +289,12 @@ export function App() {
         ))}
         <div className="side-foot">
           <div className="daemon">
-            {pipelinePaused
-              ? <><span className="dot" style={{ background: '#cf4436' }} /> Демон · ПАУЗА — статусы зафиксированы</>
-              : <><span className="dot ok pulse" /> Демон · тик 30 с · агенты на своих статусах</>}
+            {/* СТ §5.1.1.2.12 (AH-293): «Демон не отвечает» старше «ПАУЗА» */}
+            {daemonLineKey(pipeline.phase, pipeline.status) === 'down'
+              ? <><span className="dot" /> Демон не отвечает</>
+              : daemonLineKey(pipeline.phase, pipeline.status) === 'paused'
+                ? <><span className="dot" style={{ background: '#cf4436' }} /> Демон · ПАУЗА — статусы зафиксированы</>
+                : <><span className="dot ok pulse" /> Демон · тик 30 с · агенты на своих статусах</>}
           </div>
           <button className={`ghost-btn ${view === 'settings' ? 'active' : ''}`} style={{ width: '100%' }}
             onClick={() => navigate('#settings/flow')}>⚙ Настройки</button>
@@ -358,24 +355,10 @@ export function App() {
               )}
             </div>
           </details>
-          <button className={`pipeline-btn ${pipelinePaused ? 'paused' : ''}`}
-            onClick={togglePipeline}
-            title={pipelinePaused ? 'Конвейер на паузе — автоматика остановлена, статусы зафиксированы. Нажмите, чтобы возобновить.'
-              : 'Конвейер работает — нажмите, чтобы поставить на паузу (агенты не запускаются, зеркала и автоблокировки не исполняются).'}
-            aria-label="Рубильник конвейера">
-            {pipelinePaused ? (
-              <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
-                <path d="M4 2.5v9l7.5-4.5z" fill="currentColor" />
-              </svg>
-            ) : (
-              <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
-                <rect x="3" y="2.5" width="3" height="9" rx="1" fill="currentColor" />
-                <rect x="8" y="2.5" width="3" height="9" rx="1" fill="currentColor" />
-              </svg>
-            )}
-            <span className="dot" style={{ background: pipelinePaused ? '#cf4436' : '#25935b' }} />
-            <span className="pl-label">{pipelinePaused ? 'пауза' : 'конвейер'}</span>
-          </button>
+          <PipelineButton stateKey={pipeline.stateKey}
+            activeRuns={pipeline.status?.activeRuns ?? 0}
+            pausedProjects={pipeline.status?.pausedProjects ?? 0}
+            onToggle={togglePipeline} />
           <button className="icon-btn" onClick={toggleTheme} aria-label="Переключить тему">
             {theme === 'dark' ? '☀' : '☾'}
           </button>
