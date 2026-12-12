@@ -20,7 +20,9 @@ from daemon.scheduler.helpers import _chronicle, _retry_at_from_run
 
 
 class LaunchMixin:
-    async def _launch_ready(self, session: AsyncSession, cfg: dict[str, str]) -> int:
+    async def _launch_ready(
+        self, session: AsyncSession, cfg: dict[str, str], standing: dict | None = None
+    ) -> int:
         # рубильник конвейера (решение владельца 26.10.2026): на паузе новых агентов не запускаем
         paused = (
             await session.execute(
@@ -29,6 +31,13 @@ class LaunchMixin:
         ).scalar_one_or_none()
         if paused == "true":
             return 0
+        if standing is None:
+            # прямые вызовы (тесты, прежние точки) читают снапшот сами;
+            # в tick() снапшот передаётся — одно состояние на весь тик
+            # (СТ FNR_17 §4.2.2.2.1)
+            from repository.project_queries import project_conveyor_states
+
+            standing = await project_conveyor_states(session)
         now = dt.datetime.now(dt.timezone.utc)
         # reserved_by НЕ фильтруем в SQL: параллельные задачи живут с пустым
         # reserved_by при активных прогонах; эксклюзивный резерв отсеивается
@@ -167,6 +176,15 @@ class LaunchMixin:
         for row in rows:
             task = row.Task
             type_key = row.type_key
+            # Отбор кандидатов (СТ FNR_17 §4.2.2.2.2): запуск заблокирован
+            # «стоящим» проектом (пауза, архив, путь missing/readonly — единый
+            # расчёт 4.1.2) — задача не доходит до лимитов, автоблокировки
+            # цикла запусков и резерва: попытка не списывается, хроника не
+            # пишется, резерв не занимается. Пропуск ДО ready.append. Задача
+            # без проекта (project_id NULL) в снапшоте не значится — как раньше.
+            st = standing.get(task.project_id)
+            if st is not None and st.state.blocked:
+                continue
             if task.reserved_by is not None:
                 continue  # эксклюзивный резерв держит другая копия демона — не трогаем
             agent_rows = assignments.get((str(task.task_type_id), task.status_key))

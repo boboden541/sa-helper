@@ -18,10 +18,20 @@ from daemon.scheduler.helpers import _chronicle
 
 
 class TicksMixin:
-    async def _tick_mirroring(self, session: AsyncSession) -> int:
-        """Пересчёт зеркалирования всех живых историй (постановка: каждый тик)."""
+    async def _tick_mirroring(self, session: AsyncSession, standing: dict | None = None) -> int:
+        """Пересчёт зеркалирования всех живых историй (постановка: каждый тик).
+
+        Заморозка (СТ FNR_17 §4.2.2.2.5-6): статус истории «стоящего» проекта
+        (пауза ∪ архив) в тике не пересчитывается — решает проект САМОЙ
+        истории, даже если статусы её задач в других проектах изменились;
+        история активного проекта пересчитывается по своим задачам как раньше,
+        даже если часть их стоит. Ручные пересчёты (привязка к истории, отчёт
+        агента) не через этот метод — не заморожены (СТ п.9)."""
+        from repository.project_queries import project_conveyor_states
         from usecase.story.mirror import recompute_story_mirroring
 
+        if standing is None:
+            standing = await project_conveyor_states(session)
         stories = (
             (
                 await session.execute(
@@ -35,6 +45,9 @@ class TicksMixin:
         )
         changed = 0
         for story in stories:
+            st = standing.get(story.project_id)
+            if st is not None and (st.state.paused or st.state.archived):
+                continue
             if await recompute_story_mirroring(session, story):
                 changed += 1
         return changed
@@ -196,19 +209,26 @@ class TicksMixin:
             counts[param["status"]] += 1
         return {"checked": len(params), "timed_out": bool(pending), **counts}
 
-    async def _tick_unblock(self, session: AsyncSession) -> int:
+    async def _tick_unblock(self, session: AsyncSession, standing: dict | None = None) -> int:
         """Правило AUTO_UNBLOCK: задача в blocked из-за жёстких связей возвращается
         в работу автоматически, когда последний блокер закрыт (решение владельца
         29.10.2026 — «перевод должен работать по правилам flow», подпись ребра
         «Автоматом или ручное вмешательство»). Природа блокера определяется
         наличием связей blocked_by; задачи без связей (провалы агентов, конфликт
         слияния) остаются человеку — по СТ. Истории не трогаем: их ведут зеркала
-        M1/M5. Один переход за вызов, событие с rule_code в хронику."""
+        M1/M5. Один переход за вызов, событие с rule_code в хронику.
+
+        Заморозка (СТ FNR_17 §4.2.2.2.7): задачи «стоящих» проектов (пауза ∪
+        архив) не возвращаются в работу, даже если блокираторы закрылись."""
         from domain.transition.engine import STAGE_ORDER, Subject, check_edge
         from domain.transition.graph import load_graph
         from repository.models import FlowTransition, FlowVersion
+        from repository.project_queries import project_conveyor_states
         from usecase.task.gates import load_gate_data
         from usecase.task.transition import TransitionDenied, apply_transition, task_flow_version_id
+
+        if standing is None:
+            standing = await project_conveyor_states(session)
 
         rows = (
             await session.execute(
@@ -223,6 +243,17 @@ class TicksMixin:
         ).all()
         returned = 0
         for task, _type_key in rows:
+            # заморозка правила (СТ FNR_17 §4.2.2.2.7): «стоящий» проект —
+            # пауза ∪ архив; задача без проекта (NULL) — как раньше
+            st = standing.get(task.project_id)
+            if st is not None and (st.state.paused or st.state.archived):
+                continue
+            # природа блокера — наличие связей blocked_by ЛЮБЫХ (решение
+            # 29.10.2026: «есть связи blocked_by и все блокеры закрыты»);
+            # фильтр открытых — только в still_open ниже. До 12.12.2026 здесь
+            # стоял фильтр открытых, и правило не срабатывало никогда: пустой
+            # список закрытых блокеров уходил в «не зависимости» раньше
+            # проверки still_open (найдено тестом AC-4.2.2.3 AH-283).
             blockers = (
                 (
                     await session.execute(
@@ -231,7 +262,6 @@ class TicksMixin:
                         .where(
                             TaskRelation.from_task == task.id,
                             TaskRelation.kind == "blocked_by",
-                            Task.status_key.notin_(("done", "canceled")),
                         )
                     )
                 )
