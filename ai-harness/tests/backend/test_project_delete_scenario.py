@@ -30,7 +30,6 @@ import sqlalchemy as sa
 from repository.models import (
     ChatMessage,
     Chronicle,
-    DeadMnemonic,
     EveIntent,
     FlowVersion,
     Notification,
@@ -41,7 +40,6 @@ from repository.models import (
     User,
 )
 from sqlalchemy import text as sa_text
-
 from usecase.settings import projects as projects_uc
 
 _DELETE_REASON = "удаление проекта"
@@ -56,13 +54,11 @@ _STOP_MSG = (
 
 
 async def _actor(session):
-    from repository.models import User
 
     return (await session.execute(sa.select(User).where(User.name == "Алексей"))).scalar_one()
 
 
 async def _sandbox_project(session, mnemonic: str, tmp_path):
-    from repository.models import Project
     from usecase.settings.projects import ProjectInput, create_project
 
     project = await create_project(
@@ -177,9 +173,8 @@ async def _make_task(
 async def _insert(session, table: str, **values) -> uuid.UUID:
     cols = ", ".join(f'"{c}"' for c in ("id", *values))
     placeholders = ", ".join(("gen_random_uuid()", *(f":{c}" for c in values)))
-    return (
-        await session.execute(sa_text(f"INSERT INTO {table} ({cols}) VALUES ({placeholders}) RETURNING id"), values)
-    ).scalar_one()
+    stmt = sa_text(f"INSERT INTO {table} ({cols}) VALUES ({placeholders}) RETURNING id")
+    return (await session.execute(stmt, values)).scalar_one()
 
 
 async def _insert_pair(session, table: str, **values) -> None:
@@ -197,7 +192,11 @@ async def _count(session, table: str, where: str, params: dict) -> int:
 async def _finished_run(session, ref: dict, task_id: uuid.UUID) -> uuid.UUID:
     """Завершённый прогон: ожидание сценария проходит сразу (демон не нужен)."""
     return await _insert(
-        session, "task_run", task_id=task_id, agent_id=ref["author"], status_key="in_progress",
+        session,
+        "task_run",
+        task_id=task_id,
+        agent_id=ref["author"],
+        status_key="in_progress",
         finished_at=datetime.datetime.now(datetime.UTC),
     )
 
@@ -228,32 +227,59 @@ async def _seed_full(session, mnemonic: str, ref: dict) -> dict:
         for kind in ("developer", "psi")
     }
     dev_item = await _insert(
-        session, "checklist_item", checklist_id=checklists["developer"], position=1,
-        kind="item", status="todo", text="пункт разработчика",
+        session,
+        "checklist_item",
+        checklist_id=checklists["developer"],
+        position=1,
+        kind="item",
+        status="todo",
+        text="пункт разработчика",
     )
     psi_item = await _insert(
-        session, "checklist_item", checklist_id=checklists["psi"], position=1,
-        kind="item", status="todo", text="пункт ПСИ",
+        session,
+        "checklist_item",
+        checklist_id=checklists["psi"],
+        position=1,
+        kind="item",
+        status="todo",
+        text="пункт ПСИ",
     )
     branch = await _insert(
-        session, "task_branch", task_id=child, branch_name=f"task/{mnemonic[:4]}-102",
+        session,
+        "task_branch",
+        task_id=child,
+        branch_name=f"task/{mnemonic[:4]}-102",
         worktree_path="/tmp/wt-del",
     )
     doc = await _insert(session, "psi_document", story_id=story, version=1, author_id=ref["author"])
-    psi_run = await _insert(session, "psi_run", psi_doc_id=doc, run_by=ref["author"], passed=1, failed=0)
+    psi_run = await _insert(
+        session, "psi_run", psi_doc_id=doc, run_by=ref["author"], passed=1, failed=0
+    )
     run_item = await _insert(
-        session, "psi_run_item", psi_run_id=psi_run, item_id=psi_item, position=1,
-        item_text="пункт ПСИ", status="done",
+        session,
+        "psi_run_item",
+        psi_run_id=psi_run,
+        item_id=psi_item,
+        position=1,
+        item_text="пункт ПСИ",
+        status="done",
     )
     run = await _finished_run(session, ref, child)
     run_log = await _insert(session, "task_run_log", run_id=run, seq=1, kind="prompt", text="промт")
     payload = await _insert(
-        session, "chronicle_payload", body="промт целиком",
+        session,
+        "chronicle_payload",
+        body="промт целиком",
         expires_at=datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=1),
     )
     chronicle = await _insert(
-        session, "chronicle", task_id=child, event_type="field", author_kind="human",
-        message="событие хроники", payload_id=payload,
+        session,
+        "chronicle",
+        task_id=child,
+        event_type="field",
+        author_kind="human",
+        message="событие хроники",
+        payload_id=payload,
     )
     comment = await _insert(
         session, "task_comment", task_id=story, author_id=ref["author"], body="комментарий"
@@ -262,31 +288,58 @@ async def _seed_full(session, mnemonic: str, ref: dict) -> dict:
     await _insert_pair(session, "task_tag", task_id=story, tag_id=tag)
     await _insert_pair(session, "task_assignee", task_id=story, user_id=ref["author"])
     artifact = await _insert(
-        session, "task_artifact", task_id=child, kind="handoff", body_md="передача работы",
+        session,
+        "task_artifact",
+        task_id=child,
+        kind="handoff",
+        body_md="передача работы",
         created_by=ref["author"],
     )
-    relation = await _insert(session, "task_relation", from_task=child, to_task=plain, kind="do_after")
+    relation = await _insert(
+        session, "task_relation", from_task=child, to_task=plain, kind="do_after"
+    )
     check = await _insert(
-        session, "task_check", task_id=child, batch_id=uuid.uuid4(), origin="agent",
+        session,
+        "task_check",
+        task_id=child,
+        batch_id=uuid.uuid4(),
+        origin="agent",
         **{"check": "harness_check", "title": "Программная проверка", "passed": True},
     )
     claim = await _insert(
-        session, "task_claim", task_id=child, text="ключевое утверждение",
-        confidence="observed", status="verified",
+        session,
+        "task_claim",
+        task_id=child,
+        text="ключевое утверждение",
+        confidence="observed",
+        status="verified",
     )
     unknown = await _insert(
-        session, "unknown", task_id=child, question="что не выяснено?",
-        question_hash=f"{mnemonic.lower()}-hash", severity="low", status="open",
+        session,
+        "unknown",
+        task_id=child,
+        question="что не выяснено?",
+        question_hash=f"{mnemonic.lower()}-hash",
+        severity="low",
+        status="open",
     )
-    question = await _insert(session, "task_question", task_id=child, question="вопрос человеку", kind="question")
+    question = await _insert(
+        session, "task_question", task_id=child, question="вопрос человеку", kind="question"
+    )
     # уведомления: по коду задачи (notifications.py:110) и по мнемонике проекта
     # (ticks.py:396-398, provider_or_path_down)
     note_task = await _insert(
-        session, "notification", code=f"{mnemonic[:4]}-102", event_key="blocked",
+        session,
+        "notification",
+        code=f"{mnemonic[:4]}-102",
+        event_key="blocked",
         message="Задача заблокирована",
     )
     note_mnemonic = await _insert(
-        session, "notification", code=mnemonic, event_key="provider_or_path_down",
+        session,
+        "notification",
+        code=mnemonic,
+        event_key="provider_or_path_down",
         message="Провайдер или путь проекта недоступны",
     )
     # ключ разрешённых команд проекта (command_policy._key)
@@ -296,13 +349,31 @@ async def _seed_full(session, mnemonic: str, ref: dict) -> dict:
     )
     await session.commit()
     return {
-        "pid": pid, "story": story, "child": child, "plain": plain,
-        "checklists": checklists, "dev_item": dev_item, "psi_item": psi_item,
-        "branch": branch, "doc": doc, "psi_run": psi_run, "run_item": run_item,
-        "run": run, "run_log": run_log, "payload": payload, "chronicle": chronicle,
-        "comment": comment, "tag": tag, "artifact": artifact, "relation": relation,
-        "check": check, "claim": claim, "unknown": unknown, "question": question,
-        "note_task": note_task, "note_mnemonic": note_mnemonic,
+        "pid": pid,
+        "story": story,
+        "child": child,
+        "plain": plain,
+        "checklists": checklists,
+        "dev_item": dev_item,
+        "psi_item": psi_item,
+        "branch": branch,
+        "doc": doc,
+        "psi_run": psi_run,
+        "run_item": run_item,
+        "run": run,
+        "run_log": run_log,
+        "payload": payload,
+        "chronicle": chronicle,
+        "comment": comment,
+        "tag": tag,
+        "artifact": artifact,
+        "relation": relation,
+        "check": check,
+        "claim": claim,
+        "unknown": unknown,
+        "question": question,
+        "note_task": note_task,
+        "note_mnemonic": note_mnemonic,
     }
 
 
@@ -360,7 +431,9 @@ async def test_ac_4_7_3_1_wrong_confirm_400(client, session, actor_id, tmp_path)
     assert after == before
     # регистр не учитывается: мнемоника в нижнем регистре проходит
     r = await client.request(
-        "DELETE", f"/api/v1/projects/{dz.id}", json={"confirm": "del2", "acknowledgeCrossProject": True}
+        "DELETE",
+        f"/api/v1/projects/{dz.id}",
+        json={"confirm": "del2", "acknowledgeCrossProject": True},
     )
     assert r.status_code == 200, r.text  # регистр не учитывается; признак без связей игнорируется
 
@@ -385,7 +458,9 @@ async def test_ac_4_7_3_2_cross_project_without_ack_409(client, session, tmp_pat
     assert after == before, "отказ 409 не меняет данные"
 
     r = await client.request(
-        "DELETE", f"/api/v1/projects/{dz.id}", json={"confirm": "DEL3", "acknowledgeCrossProject": True}
+        "DELETE",
+        f"/api/v1/projects/{dz.id}",
+        json={"confirm": "DEL3", "acknowledgeCrossProject": True},
     )
     assert r.status_code == 200, r.text
 
@@ -400,7 +475,9 @@ async def test_ac_4_7_3_2_with_ack_deletes(client, session, tmp_path):
     await session.commit()
 
     r = await client.request(
-        "DELETE", f"/api/v1/projects/{dz.id}", json={"confirm": "DEL4", "acknowledgeCrossProject": True}
+        "DELETE",
+        f"/api/v1/projects/{dz.id}",
+        json={"confirm": "DEL4", "acknowledgeCrossProject": True},
     )
     assert r.status_code == 200, r.text
     assert r.json()["ok"] is True
@@ -513,7 +590,9 @@ async def test_ac_4_7_3_6_export_file_contents(client, session, tmp_path, monkey
     # числа meta.counts обязаны совпасть с предпросмотром (§4.7.3.5)
     preview = (await client.get(f"/api/v1/projects/{seeded['pid']}/delete-preview")).json()
 
-    r = await client.request("DELETE", f"/api/v1/projects/{seeded['pid']}", json={"confirm": "DEL8"})
+    r = await client.request(
+        "DELETE", f"/api/v1/projects/{seeded['pid']}", json={"confirm": "DEL8"}
+    )
     assert r.status_code == 200, r.text
     filename = r.json()["deleted"]["exportFile"]
 
@@ -571,16 +650,16 @@ async def test_ac_4_7_3_6_export_file_contents(client, session, tmp_path, monkey
 # ---------- AC-4.7.3.7: экспорт не записан — 500 без удаления ----------
 
 
-async def test_ac_4_7_3_7_export_failed_500_no_delete(
-    client, session, tmp_path, monkeypatch
-):
+async def test_ac_4_7_3_7_export_failed_500_no_delete(client, session, tmp_path, monkeypatch):
     blocker = tmp_path / "not-a-dir"
     blocker.write_text("файл вместо каталога", encoding="utf-8")
     monkeypatch.setenv("HARNESS_EXPORTS_DIR", str(blocker))
     ref = await _ref(session)
     seeded = await _seed_full(session, "DEL9", ref)
 
-    r = await client.request("DELETE", f"/api/v1/projects/{seeded['pid']}", json={"confirm": "DEL9"})
+    r = await client.request(
+        "DELETE", f"/api/v1/projects/{seeded['pid']}", json={"confirm": "DEL9"}
+    )
     assert r.status_code == 500, r.text
     assert r.json()["message"] == "Не удалось сохранить экспорт — удаление отменено"
 
@@ -602,7 +681,9 @@ async def test_ac_4_7_3_8_no_leftovers_mnemonic_dead(client, session, tmp_path, 
     ref = await _ref(session)
     seeded = await _seed_full(session, "DEL10", ref)
 
-    r = await client.request("DELETE", f"/api/v1/projects/{seeded['pid']}", json={"confirm": "DEL10"})
+    r = await client.request(
+        "DELETE", f"/api/v1/projects/{seeded['pid']}", json={"confirm": "DEL10"}
+    )
     assert r.status_code == 200, r.text
 
     for table, row_id in [
@@ -675,7 +756,9 @@ async def test_ac_4_7_3_9_eve_and_journal_intact(client, session, actor_id, tmp_
     )
     await session.commit()
 
-    r = await client.request("DELETE", f"/api/v1/projects/{seeded['pid']}", json={"confirm": "DEL11"})
+    r = await client.request(
+        "DELETE", f"/api/v1/projects/{seeded['pid']}", json={"confirm": "DEL11"}
+    )
     assert r.status_code == 200, r.text
     filename = r.json()["deleted"]["exportFile"]
 
@@ -685,7 +768,7 @@ async def test_ac_4_7_3_9_eve_and_journal_intact(client, session, actor_id, tmp_
     # прежняя запись журнала на месте + новая запись об удалении
     old_entry = await _journal(session, "Проект DEL11 правка пути")
     assert old_entry["who"] == "Алексей"
-    entry = await _journal(session, f"Проект DEL11 удалён")
+    entry = await _journal(session, "Проект DEL11 удалён")
     assert entry["entity"] == "project"
     assert entry["who"] == "Алексей", "автор — актор запроса"
     assert filename in entry["summary"], "в журнале имя файла экспорта"
@@ -703,12 +786,16 @@ async def test_ac_4_7_3_10_disk_untouched(client, session, tmp_path, monkeypatch
     dz = await _sandbox_project(session, "DEL12", tmp_path)
     task_id = await _make_task(session, ref, dz.id, "DL12-101", "Задача с веткой", None)
     await _insert(
-        session, "task_branch", task_id=task_id, branch_name="task/DL12-101",
+        session,
+        "task_branch",
+        task_id=task_id,
+        branch_name="task/DL12-101",
         worktree_path=str(tmp_path / "wt-dl12"),
     )
     await _finished_run(session, ref, task_id)
     # git-ветка задачи и файлы handoff на диске
-    assert subprocess.run(["git", "branch", "task/DL12-101"], cwd=dz.path, capture_output=True).returncode == 0
+    branching = subprocess.run(["git", "branch", "task/DL12-101"], cwd=dz.path, capture_output=True)
+    assert branching.returncode == 0
     handoffs = pathlib.Path(dz.path) / ".harness" / "handoffs"
     handoffs.mkdir(parents=True, exist_ok=True)
     handoff = handoffs / "DL12-101.md"
@@ -723,9 +810,12 @@ async def test_ac_4_7_3_10_disk_untouched(client, session, tmp_path, monkeypatch
     # строка ветки ушла каскадом, диск не тронут (§4.7.3.2 п.11)
     assert await _count(session, "task_branch", "task_id = :i", {"i": task_id}) == 0
     assert pathlib.Path(dz.path).is_dir(), "папка проекта на диске"
-    assert subprocess.run(
-        ["git", "rev-parse", "--verify", "task/DL12-101"], cwd=dz.path, capture_output=True
-    ).returncode == 0, "ветка task/<код> на диске цела"
+    assert (
+        subprocess.run(
+            ["git", "rev-parse", "--verify", "task/DL12-101"], cwd=dz.path, capture_output=True
+        ).returncode
+        == 0
+    ), "ветка task/<код> на диске цела"
     assert handoff.read_text(encoding="utf-8") == "передача работы"
     assert marker.read_text(encoding="utf-8") == "код проекта"
 
@@ -792,7 +882,9 @@ async def test_ac_4_7_3_12_midway_error_rollback(client, session, tmp_path, monk
     monkeypatch.setattr(projects_uc, "_delete_project_command_key", _boom)
     before = await _snapshot_counts(session)
 
-    r = await client.request("DELETE", f"/api/v1/projects/{seeded['pid']}", json={"confirm": "DEL14"})
+    r = await client.request(
+        "DELETE", f"/api/v1/projects/{seeded['pid']}", json={"confirm": "DEL14"}
+    )
     assert r.status_code == 500, r.text
     assert "Не удалось" in r.json()["message"]
 
@@ -802,9 +894,12 @@ async def test_ac_4_7_3_12_midway_error_rollback(client, session, tmp_path, monk
     assert await _count(session, "project", "id = :i", {"i": seeded["pid"]}) == 1
     assert await _count(session, "task", "id = :i", {"i": seeded["child"]}) == 1
     assert await _count(session, "notification", "id = :i", {"i": seeded["note_task"]}) == 1
-    assert await _count(
-        session, "app_setting", "key = :k", {"k": f"policy.allowed_commands:{seeded['pid']}"}
-    ) == 1
+    assert (
+        await _count(
+            session, "app_setting", "key = :k", {"k": f"policy.allowed_commands:{seeded['pid']}"}
+        )
+        == 1
+    )
     # dead_mnemonic без мнемоники (шаг 4e не дожил до фиксации)
     assert await _count(session, "dead_mnemonic", "mnemonic = :m", {"m": "DEL14"}) == 0
 

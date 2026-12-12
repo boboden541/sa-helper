@@ -228,9 +228,14 @@ async def test_project_lifecycle(session, actor_id, tmp_path, monkeypatch):
 
     # удаление требует подтверждения мнемоникой (СТ FNR_17 §4.7.3.4, AH-300)
     with pytest.raises(Exception, match="Для удаления введите мнемонику"):
-        await delete_project(session, p.id, actor_id=actor_id, confirm="ИНАЯ")
+        await delete_project(session, p.id, actor_id=actor_id, actor_name="Алексей", confirm="ИНАЯ")
     await delete_project(
-        session, p.id, actor_id=actor_id, confirm="zz", acknowledge_cross_project=False
+        session,
+        p.id,
+        actor_id=actor_id,
+        actor_name="Алексей",
+        confirm="zz",
+        acknowledge_cross_project=False,
     )
     with pytest.raises(Exception, match="не переиспользуется"):
         await create_project(session, ProjectInput(name="Дубль", mnemonic="zz", path=str(target)))
