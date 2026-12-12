@@ -11,6 +11,7 @@ import logging
 
 import sqlalchemy as sa
 from repository.models import Assignment, FlowStatus, Task, TaskType, User
+from repository.project_queries import project_conveyor_states
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from daemon.bridge import sync_bridge
@@ -137,9 +138,18 @@ class Daemon(
                 summary["interrupted"] = await self._check_interrupts(session)
                 await self._retention_tick(session)
                 return summary
-            summary["blocked_no_agent"] = await self._block_unassigned(session)
-            summary["mirrored"] = await self._tick_mirroring(session)
-            summary["unblocked"] = await self._tick_unblock(session)
+            # Единый расчёт состояния проектов за тик (СТ FNR_17 §4.2.2.2.1):
+            # снапшот читается РОВНО один раз и служит всему тику — отбор
+            # кандидатов и три правила автоматики решают по одному состоянию
+            # проектов (иначе отбор и правила разошлись бы по времени).
+            # Точка — после ветки глобальной паузы: она правила не исполняет,
+            # снапшот там не нужен. Результат шага проверки пути (_tick_project_paths
+            # ниже) входит в силу со СЛЕДУЮЩЕГО тика — перечитывать снапшот после
+            # него запрещено (штатная задержка ≤ 1 тик по НФТ §4.2.1.5.2).
+            standing = await project_conveyor_states(session)
+            summary["blocked_no_agent"] = await self._block_unassigned(session, standing)
+            summary["mirrored"] = await self._tick_mirroring(session, standing)
+            summary["unblocked"] = await self._tick_unblock(session, standing)
             # проверка пути проектов (СТ FNR_17 §4.2.1.2): до отбора кандидатов —
             # состояние пути читает 4.2.2; сбой шага не роняет тик
             # (по образцу flap-watch/bridge)
@@ -183,7 +193,7 @@ class Daemon(
                     "стековые операции не удались (%s) — повтор следующим тиком", err
                 )
                 summary["stack_ops"] = "error"
-            summary["launched"] = await self._launch_ready(session, cfg)
+            summary["launched"] = await self._launch_ready(session, cfg, standing)
             summary["interrupted"] = await self._check_interrupts(session)
             # ночной дозор осиротевших ресурсов проб (FNR_18 4.2.4): раз в сутки,
             # по образцу ретеншна; сбой не роняет тик
@@ -213,7 +223,7 @@ class Daemon(
 
     # --- блокировки и автоматика -------------------------------------------
 
-    async def _block_unassigned(self, session: AsyncSession) -> int:
+    async def _block_unassigned(self, session: AsyncSession, standing: dict | None = None) -> int:
         """Задача на «рабочем» статусе без назначенного агента → blocked (ФТ-ah-63).
 
         «Рабочий» статус определяют ДАННЫЕ flow: класс стадии (kind) —
@@ -223,13 +233,21 @@ class Daemon(
         применяется без правок демона (инцидент 09.12.2026: пользовательский
         терминальный «Завершено» ловил AUTO_BLOCK, т.к. литеральный список
         «не-рабочих» статусов его не знал). Статусы историй управляются
-        зеркалом M1–M6 — истории не автоблокируются (решение 28.10.2026)."""
+        зеркалом M1–M6 — истории не автоблокируются (решение 28.10.2026).
+
+        Правило не срабатывает по задачам «стоящих» проектов (СТ FNR_17
+        §4.2.2.2.4): стоящий = пауза ∪ архив (§4.2.2.1.2); проект с
+        недоступным путём правило НЕ замораживает. standing — снапшот
+        проекта_conveyor_states за тик; None → правило читает его само
+        (прямые вызовы в тестах)."""
         from domain.flow.behaviors import (
             K_ACCEPTANCE,
             K_REVIEW,
             K_WORK,
         )
 
+        if standing is None:
+            standing = await project_conveyor_states(session)
         agent_stage_kinds = (K_WORK, K_REVIEW, K_ACCEPTANCE)
         rows = (
             await session.execute(
@@ -250,6 +268,11 @@ class Daemon(
         ).all()
         blocked = 0
         for task, _type_key in rows:
+            # заморозка правила (СТ FNR_17 §4.2.2.2.4): «стоящий» проект —
+            # пауза ∪ архив; задача без проекта (NULL) — как раньше
+            st = standing.get(task.project_id)
+            if st is not None and (st.state.paused or st.state.archived):
+                continue
             has_agent = (
                 await session.execute(
                     sa.select(sa.func.count())
