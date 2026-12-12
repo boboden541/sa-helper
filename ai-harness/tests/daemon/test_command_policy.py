@@ -84,7 +84,7 @@ def test_risky_commands_ask_human():
         "docker rm x",
         "sudo apt install curl",
         "pip uninstall requests",
-        "psql -c 'UPDATE app_setting SET value=\'0\''",
+        "psql -c 'UPDATE app_setting SET value='0''",
         "curl -X POST https://api.example.com",
         "echo 'a;b' | bash",
         "cat script.sh | sh",
@@ -178,10 +178,7 @@ def test_trusted_hosts_rules():
         == ASK
     )
     # psql SELECT — чтение свободно (принцип согласий 13.12) на любом порту
-    assert (
-        decide_command("psql -h host.docker.internal -p 5433 -c 'select 1'")[0]
-        == ALLOW
-    )
+    assert decide_command("psql -h host.docker.internal -p 5433 -c 'select 1'")[0] == ALLOW
 
 
 def test_heredoc_body_is_not_commands():
