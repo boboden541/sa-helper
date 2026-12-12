@@ -180,8 +180,7 @@ async def test_sweep_reaps_dead_slots(_test_db):
     async with maker() as s:
         await s.execute(
             sa.text(
-                "UPDATE task_run SET heartbeat_at = now() - interval '310 seconds' "
-                "WHERE id = :r"
+                "UPDATE task_run SET heartbeat_at = now() - interval '310 seconds' WHERE id = :r"
             ),
             {"r": rid_done},
         )
@@ -269,9 +268,7 @@ async def test_stuck_slots_raise_notification(_test_db):
     # живой прогон не алертит: слот тот же, но task_run в БД жив
     daemon2 = Daemon(maker, runner=None)
     async with maker() as s:
-        await s.execute(
-            sa.text("UPDATE task_run SET finished_at = NULL WHERE id = :r"), {"r": rid}
-        )
+        await s.execute(sa.text("UPDATE task_run SET finished_at = NULL WHERE id = :r"), {"r": rid})
         await s.commit()
     t2 = asyncio.get_running_loop().create_task(_body_forever())
     _plant(daemon2, rid, code, agent_id, t2)

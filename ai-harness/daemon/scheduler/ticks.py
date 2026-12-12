@@ -572,9 +572,7 @@ class TicksMixin:
             {"n": now, "rids": run_ids},
         )
         live_keys = set(run_ids)
-        codes = sorted(
-            {m["task_code"] for rid, m in self._runs.items() if rid in live_keys}
-        )
+        codes = sorted({m["task_code"] for rid, m in self._runs.items() if rid in live_keys})
         await session.execute(
             sa.text(
                 "UPDATE task SET heartbeat_at = :n WHERE reserved_by IS NOT NULL "
@@ -613,14 +611,18 @@ class TicksMixin:
                 reaped.append(rid)  # мусорный ключ учёта живым прогоном быть не может
         if checked:
             rows = (
-                await session.execute(
-                    sa.text(
-                        "SELECT id::text FROM task_run "
-                        "WHERE id = ANY(:rids) AND finished_at IS NULL"
-                    ),
-                    {"rids": checked},
+                (
+                    await session.execute(
+                        sa.text(
+                            "SELECT id::text FROM task_run "
+                            "WHERE id = ANY(:rids) AND finished_at IS NULL"
+                        ),
+                        {"rids": checked},
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             live = set(rows)
             reaped.extend(str(rid) for rid in rest if str(rid) not in live)
         for rid in reaped:
