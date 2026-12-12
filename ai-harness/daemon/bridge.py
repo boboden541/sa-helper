@@ -78,9 +78,7 @@ async def sync_bridge(session: AsyncSession) -> str | None:
     bridge-тиком рестартовал ЖИВОЙ сайдкар ai-harness-litellm, гася сессии
     живого конвейера). Веточные и песочные демоны (их БД != ai_harness)
     синхронизацию моста не выполняют вовсе."""
-    dbname = (
-        await session.execute(sa.text("SELECT current_database()"))
-    ).scalar_one()
+    dbname = (await session.execute(sa.text("SELECT current_database()"))).scalar_one()
     if dbname != LIVE_DB:
         return None
     conns = (
