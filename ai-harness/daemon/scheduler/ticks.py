@@ -126,8 +126,9 @@ class TicksMixin:
         rows = (
             (
                 await session.execute(
-                    sa.select(Project.id, Project.mnemonic, Project.path, Project.path_status)
-                    .where(Project.is_archived.is_(False))
+                    sa.select(
+                        Project.id, Project.mnemonic, Project.path, Project.path_status
+                    ).where(Project.is_archived.is_(False))
                 )
             )
             .mappings()
@@ -158,9 +159,7 @@ class TicksMixin:
         checked_at = dt.datetime.now(dt.timezone.utc)
         params: list[dict] = []
         for row in rows:
-            status, detail = results.get(
-                row["id"], ("unknown", path_check.UNKNOWN_TIMEOUT_DETAIL)
-            )
+            status, detail = results.get(row["id"], ("unknown", path_check.UNKNOWN_TIMEOUT_DETAIL))
             params.append(
                 {"pid": row["id"], "status": status, "checked_at": checked_at, "detail": detail}
             )

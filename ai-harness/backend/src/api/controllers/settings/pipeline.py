@@ -18,7 +18,9 @@ router = APIRouter()
 async def pipeline_status(
     session: AsyncSession = Depends(get_session), actor: User = Depends(get_actor)
 ):
-    """Глобальные предупреждения конвейера (warnbar, ФТ-ah-35/49/70)."""
+    """Состояние конвейера (СТ FNR_17 §4.5.2.4): пауза, живость демона, активные/
+    останавливающиеся прогоны, предупреждения и состояния проектов — только
+    база, без обращений к ФС (состояние пути пишет демон, 4.2.1)."""
     return await pipeline_uc.status(session)
 
 
