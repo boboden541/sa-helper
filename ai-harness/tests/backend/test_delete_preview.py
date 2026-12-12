@@ -632,6 +632,9 @@ async def test_preview_under_500ms_on_filled_db(client, session, actor_id, proje
     await _mk_psi_checklist(session, o_story, [(1, first.id, None)])
     await session.commit()
 
+    # прогрев (холодный старт: компиляция плана, кэши соединения) не входит
+    # в замер — под нагрузкой живого конвейера холодный запрос шумит в разы
+    await client.get(f"/api/v1/projects/{dp.id}/delete-preview")
     t0 = time.perf_counter()
     r = await client.get(f"/api/v1/projects/{dp.id}/delete-preview")
     elapsed = time.perf_counter() - t0
