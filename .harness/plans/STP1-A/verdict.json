@@ -1,0 +1,12 @@
+{
+ "requested_tick1": 3,
+ "stopped_tick1": 0,
+ "requested_tick2": 0,
+ "stopped_tick2": 0,
+ "marked_mine": true,
+ "foreign_null": true,
+ "timestamp_stable": true,
+ "chronicle_not_duplicated": true,
+ "rollback_rowcount": 3,
+ "final_all_clear": true
+}

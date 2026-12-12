@@ -1,0 +1,27 @@
+--- snapshot before @ 2026-12-11T19:59:21.139308+00:00 (daemon_pulse=2026-12-11T19:59:02.541299)
+    AH    paused=False AH-282       stop_req=NULL stopped=NULL
+    STP1  paused=True  STP1-A       stop_req=NULL stopped=NULL
+    STP2  paused=True  STP2-D       stop_req=NULL stopped=NULL
+    STP2  paused=True  STP2-D-FGN   stop_req=NULL stopped=NULL
+=== шаг _tick_stops (тик 1): stop_requested=3, stopped=0 (реестр демона: 0 прогонов)
+--- snapshot after1 @ 2026-12-11T19:59:21.154249+00:00 (daemon_pulse=2026-12-11T19:59:02.541299)
+    AH    paused=False AH-282       stop_req=NULL stopped=NULL
+    STP1  paused=True  STP1-A       stop_req=SET  stopped=NULL
+    STP2  paused=True  STP2-D       stop_req=SET  stopped=NULL
+    STP2  paused=True  STP2-D-FGN   stop_req=SET  stopped=NULL
+=== AC-4.3.1.1 после тика 1: мой(STP1-A) размечен=True, чужой(AH-282, проект без паузы) NULL=True, requested=3
+=== шаг _tick_stops (тик 2): stop_requested=0, stopped=0 (реестр демона: 0 прогонов)
+--- snapshot after2 @ 2026-12-11T19:59:56.200665+00:00 (daemon_pulse=2026-12-11T19:59:32.593588)
+    AH    paused=False AH-282       stop_req=NULL stopped=NULL
+    STP1  paused=True  STP1-A       stop_req=SET  stopped=NULL
+    STP2  paused=True  STP2-D       stop_req=SET  stopped=NULL
+    STP2  paused=True  STP2-D-FGN   stop_req=SET  stopped=NULL
+=== AC-4.3.1.1 после тика 2: время запроса не изменилось=True, хроника не задублирована=True, requested=0, stopped=0
+=== откат: размечено обратно (stop_requested_at=NULL): 3 прогон(ов)
+--- snapshot final @ 2026-12-11T19:59:56.206271+00:00 (daemon_pulse=2026-12-11T19:59:32.593588)
+    AH    paused=False AH-282       stop_req=NULL stopped=NULL
+    STP1  paused=True  STP1-A       stop_req=NULL stopped=NULL
+    STP2  paused=True  STP2-D       stop_req=NULL stopped=NULL
+    STP2  paused=True  STP2-D-FGN   stop_req=NULL stopped=NULL
+=== финал: все незавершённые прогоны без запроса и без остановки=True
+VERDICT: {"requested_tick1": 3, "stopped_tick1": 0, "requested_tick2": 0, "stopped_tick2": 0, "marked_mine": true, "foreign_null": true, "timestamp_stable": true, "chronicle_not_duplicated": true, "rollback_rowcount": 3, "final_all_clear": true}

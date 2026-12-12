@@ -1,0 +1,16 @@
+2026-12-11 16:17:53,899 root INFO демон запущен (тик 30 с)
+2026-12-11 16:17:53,956 root INFO тик: {'launched': 1, 'blocked_no_agent': 0, 'mirrored': 0, 'heartbeat_lost': 0, 'paused': False, 'bridge': None, 'stop_requested': 0, 'stopped': 0, 'unblocked': 0, 'interrupted': 0}
+2026-12-11 16:17:53,987 claude_agent_sdk._internal.transport.subprocess_cli INFO Using bundled Claude Code CLI: /usr/local/lib/python3.11/site-packages/claude_agent_sdk/_bundled/claude
+[claude-code:unrecognized_model] {"model":"glm-5.3-flash","query_source":"generate_session_title"}
+2026-12-11 17:01:28,913 root INFO тик: {'launched': 0, 'blocked_no_agent': 0, 'mirrored': 0, 'heartbeat_lost': 0, 'paused': False, 'bridge': None, 'stop_requested': 1, 'stopped': 0, 'unblocked': 0, 'interrupted': 0}
+2026-12-11 17:22:01,670 root INFO тик: {'launched': 1, 'blocked_no_agent': 0, 'mirrored': 0, 'heartbeat_lost': 6, 'paused': False, 'bridge': None, 'stop_requested': 0, 'stopped': 0, 'unblocked': 0, 'interrupted': 0}
+2026-12-11 17:22:01,682 claude_agent_sdk._internal.transport.subprocess_cli INFO Using bundled Claude Code CLI: /usr/local/lib/python3.11/site-packages/claude_agent_sdk/_bundled/claude
+[claude-code:unrecognized_model] {"model":"glm-5.3-flash","query_source":"generate_session_title"}
+2026-12-11 17:23:01,777 root INFO тик: {'launched': 3, 'blocked_no_agent': 0, 'mirrored': 0, 'heartbeat_lost': 0, 'paused': False, 'bridge': None, 'stop_requested': 0, 'stopped': 0, 'unblocked': 0, 'interrupted': 0}
+2026-12-11 17:23:01,792 claude_agent_sdk._internal.transport.subprocess_cli INFO Using bundled Claude Code CLI: /usr/local/lib/python3.11/site-packages/claude_agent_sdk/_bundled/claude
+2026-12-11 17:23:01,794 claude_agent_sdk._internal.transport.subprocess_cli INFO Using bundled Claude Code CLI: /usr/local/lib/python3.11/site-packages/claude_agent_sdk/_bundled/claude
+2026-12-11 17:23:01,804 claude_agent_sdk._internal.transport.subprocess_cli INFO Using bundled Claude Code CLI: /usr/local/lib/python3.11/site-packages/claude_agent_sdk/_bundled/claude
+[claude-code:unrecognized_model] {"model":"glm-5.3-flash","query_source":"generate_session_title"}
+[claude-code:unrecognized_model] {"model":"glm-5.3-flash","query_source":"generate_session_title"}
+[claude-code:unrecognized_model] {"model":"glm-5.3-flash","query_source":"generate_session_title"}
+2026-12-11 17:35:32,832 root INFO тик: {'launched': 0, 'blocked_no_agent': 0, 'mirrored': 0, 'heartbeat_lost': 0, 'paused': True, 'bridge': None, 'stop_requested': 4, 'stopped': 0, 'interrupted': 0}

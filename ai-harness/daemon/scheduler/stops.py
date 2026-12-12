@@ -1,0 +1,216 @@
+"""Шаг тика «остановка прогонов» (СТ FNR_17 §4.3.1, AH-286).
+
+Единый механизм, которым обе паузы и удаление проекта останавливают агентов:
+
+- фаза A (разметка): незавершённым не-чат прогонам трёх зон — все при глобальной
+  паузе `daemon.paused`, прогоны задач паузного проекта (`project.paused`),
+  прогоны с признаком `project_deleting` (пишет сценарий удаления 4.7.3) —
+  ставится запрос на остановку `task_run.stop_requested_at` (миграция 0025) и
+  пишется хроника «Работа остановлена человеком: <причина>». Повторные тики
+  время и хронику не дублируют.
+- фаза B (принудительная остановка): прогоны ЭТОГО демона (чужие не трогаются —
+  правило 11 СТ, их закроет очистка по потере пульса) по решению «сейчас ли»:
+  раннер без доставки команды (`can_deliver_stop=False`, контракт AH-287),
+  признак удаления проекта, нулевой срок или истёкший срок
+  `daemon.stop_grace_seconds` → cancel + ожидание выхода ≤ 60 с. Время
+  фактической остановки — момент РЕАЛЬНОГО выхода сопрограммы (finally
+  `_run_task` / фолбэк здесь); не вышла за 60 с — ошибка в журнал демона,
+  stopped_at не ставится, повтор на следующем тике (правило 13). Незакрытый
+  отчётом прогон закрывается: исход «прерван», код `paused`, резерв снят,
+  открытые вопросы закрыты, попытка НЕ списывается.
+
+Миксин подключается в Daemon (scheduler.py); вызов — в tick() до ветки
+глобальной паузы (шаг работает в обеих ветках) и до отбора кандидатов.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import logging
+import uuid
+
+import sqlalchemy as sa
+from repository.models import Project, Task, TaskRun, User
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from daemon.config import stop_grace_seconds
+from daemon.runner.reservation import release_reservation
+from daemon.scheduler.helpers import _chronicle
+
+log = logging.getLogger("daemon")
+
+# СТ §4.3.1.2 п.13: сопрограмма не вышла после отмены — ошибка и повтор на
+# следующем тике; 60 с — из канона
+_FORCE_WAIT_SECONDS = 60
+
+
+class StopsMixin:
+    async def _tick_stops(self, session: AsyncSession, cfg: dict[str, str]) -> tuple[int, int]:
+        """Шаг остановки прогонов: (поставлено запросов, остановлено принудительно)."""
+        requested = await self._mark_stop_requests(session)
+        # транзакция разметки закрывается до ожиданий выхода сопрограмм —
+        # idle-in-transaction на время ожидания замораживала тики (29.10.2026)
+        await session.commit()
+        stopped = await self._force_stops(session, cfg)
+        return requested, stopped
+
+    # --- фаза A: разметка зон ----------------------------------------------
+
+    async def _mark_stop_requests(self, session: AsyncSession) -> int:
+        """Запрос на остановку незавершённым не-чат прогонам трёх зон (СТ
+        §4.3.1.2 п.2–4). Причина — более конкретная зона: удаление проекта >
+        пауза проекта > пауза конвейера. Закрытым прогонам запрос не ставится."""
+        paused = (
+            await session.execute(
+                sa.text("SELECT value FROM app_setting WHERE key = 'daemon.paused'")
+            )
+        ).scalar_one_or_none() == "true"
+        stmt = (
+            sa.select(TaskRun, Task, Project)
+            .join(Task, Task.id == TaskRun.task_id)
+            .join(Project, Project.id == Task.project_id)
+            .join(User, User.id == TaskRun.agent_id)
+            .where(TaskRun.finished_at.is_(None), User.is_chat_bot.is_(False))
+        )
+        if not paused:  # глобальная зона — все не-чат; иначе — только конкретные
+            stmt = stmt.where(sa.or_(Project.paused.is_(True), TaskRun.project_deleting.is_(True)))
+        now = dt.datetime.now(dt.timezone.utc)
+        marked = 0
+        chronicled: set = set()  # хроника — на задачу, не на прогон
+        for run, task, project in (await session.execute(stmt)).all():
+            if run.stop_requested_at is not None:
+                continue  # запрос уже стоит — время и хронику не трогаем
+            if run.project_deleting:
+                reason = f"удаление проекта {project.mnemonic}"
+            elif project.paused:
+                reason = f"пауза проекта {project.mnemonic}"
+            else:
+                reason = "пауза конвейера"  # глобальная зона
+            # условный UPDATE: идемпотентность под гонкой соседнего демона
+            await session.execute(
+                sa.update(TaskRun)
+                .where(TaskRun.id == run.id, TaskRun.stop_requested_at.is_(None))
+                .values(stop_requested_at=now)
+            )
+            if task.id not in chronicled:
+                chronicled.add(task.id)
+                session.add(
+                    _chronicle(task.id, "stop_requested", f"Работа остановлена человеком: {reason}")
+                )
+            marked += 1
+        return marked
+
+    # --- фаза B: принудительная остановка -----------------------------------
+
+    async def _force_stops(self, session: AsyncSession, cfg: dict[str, str]) -> int:
+        """Принудительная остановка прогонов этого демона (СТ §4.3.1.2 п.5–7, 13).
+        Сопрограммы вышли — время остановки по факту; не вышли за 60 с — ошибка
+        в журнал демона, stopped_at не ставится, повтор на следующем тике."""
+        if not self._active:
+            return 0
+        grace = stop_grace_seconds(cfg)
+        can_deliver = getattr(self.runner, "can_deliver_stop", False)
+        now = dt.datetime.now(dt.timezone.utc)
+        run_ids = []
+        for rid in self._active:
+            try:
+                run_ids.append(uuid.UUID(str(rid)))
+            except (ValueError, AttributeError, TypeError):
+                continue  # мусорный ключ учёта — шаг не трогает
+        rows = (
+            await session.execute(
+                sa.select(TaskRun, Task, Project)
+                .join(Task, Task.id == TaskRun.task_id)
+                .join(Project, Project.id == Task.project_id)
+                .where(TaskRun.id.in_(run_ids))
+            )
+        ).all()
+        # транзакция закрыта до ожиданий выхода сопрограмм (урок 29.10.2026)
+        await session.commit()
+
+        stopped: list[tuple[uuid.UUID, uuid.UUID, str]] = []
+        for run, task, project in rows:
+            t = self._active.get(str(run.id))
+            if t is None or t.done():
+                continue  # сопрограмма вышла сама (отчёт агента) — не наша отмена
+            if run.stop_requested_at is None:
+                continue  # запроса нет — шаг не останавливает
+            if run.project_deleting:
+                reason = f"удаление проекта {project.mnemonic}"
+            elif project.paused:
+                reason = f"пауза проекта {project.mnemonic}"
+            else:
+                reason = "пауза конвейера"
+            force_now = (
+                not can_deliver
+                or run.project_deleting
+                or grace == 0
+                or now >= run.stop_requested_at + dt.timedelta(seconds=grace)
+            )
+            if not force_now:
+                continue  # срок ожидания не истёк — агент может завершиться сам
+            t.cancel()
+            _done, pending = await asyncio.wait({t}, timeout=_FORCE_WAIT_SECONDS)
+            if pending:
+                log.error(
+                    "сопрограмма прогона %s не вышла после отмены за %d с — "
+                    "повтор остановки на следующем тике",
+                    run.id,
+                    _FORCE_WAIT_SECONDS,
+                )
+                continue  # stopped_at не ставится (правило 13)
+            self._active.pop(str(run.id), None)
+            self._runs.pop(str(run.id), None)
+            stopped.append((run.id, task.id, reason))
+
+        for run_id, task_id, reason in stopped:
+            # время фактической остановки: сопрограмма уже вышла; фолбэк, если
+            # finally прогона не успел (идемпотентно по stopped_at IS NULL)
+            await session.execute(
+                sa.update(TaskRun)
+                .where(TaskRun.id == run_id, TaskRun.stopped_at.is_(None))
+                .values(stopped_at=dt.datetime.now(dt.timezone.utc))
+            )
+            # закрыть только НЕзакрытый отчётом прогон (гонка «отчёт ↔ cancel»)
+            finished = (
+                await session.execute(sa.select(TaskRun.finished_at).where(TaskRun.id == run_id))
+            ).scalar_one_or_none()
+            if finished is None:
+                from daemon.questions import close_open_questions
+
+                await close_open_questions(session, str(run_id))
+                await release_reservation(
+                    session,
+                    task_id,
+                    str(run_id),
+                    "interrupted",
+                    f"Работа остановлена человеком: {reason}",
+                    reason_code="paused",
+                    commit=False,
+                )
+        if stopped:
+            await session.commit()
+        return len(stopped)
+
+    async def _mark_stopped_at(self, run_id) -> None:
+        """Best-effort отметка фактической остановки (СТ §4.3.1.2 п.9): момент
+        РЕАЛЬНОГО выхода сопрограммы прогона. Вызывается из внешнего finally
+        `_run_task` — отдельная короткая сессия, сбой не роняет прогон.
+        Основной путь закрытия остановленного прогона — _accept_stopped_run
+        (AH-288); finally покрывает остаточные выходы (stale-гвард, сбой приёма)
+        и случай «агент успел закрыться сам в окне срока»."""
+        if not run_id:
+            return
+        try:
+            async with self._maker() as s:
+                await s.execute(
+                    sa.text(
+                        "UPDATE task_run SET stopped_at = now() "
+                        "WHERE id = :r AND stop_requested_at IS NOT NULL AND stopped_at IS NULL"
+                    ),
+                    {"r": str(run_id)},
+                )
+                await s.commit()
+        except Exception:  # noqa: BLE001 — finally не роняет прогон
+            log.warning("mark stopped_at failed for %s", run_id, exc_info=True)

@@ -16,8 +16,224 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from daemon.runner.reservation import release_reservation
 from daemon.scheduler.helpers import _chronicle
 
+# Аудит настроек демона (FNR_18 4.1.1-доп, инцидент 12.12.2026: max_parallel=0
+# через exec-SQL мимо API): критические ключи сравниваются со снапшотом каждый
+# тик; внешняя мутация (SQL руками агента, правка в БД, любая дорога) попадает
+# в журнал настроек в течение одного тика — кто/когда/было→стало.
+SETTINGS_AUDIT_KEY = "daemon:settings_audit"
+SETTINGS_AUDIT_KEYS = (
+    "daemon.max_parallel",
+    "daemon.tick_seconds",
+    "daemon.max_attempts",
+    "daemon.retry_pauses_minutes",
+    "daemon.soft_turns",
+    "daemon.max_turns",
+    "daemon.timeout_start_seconds",
+    "daemon.timeout_work_seconds",
+    "daemon.acceptance_budget_minutes",
+    "daemon.warn_runs_per_task",
+    "daemon.max_runs_per_task",
+    "daemon.stall_runs",
+    "daemon.check_timeout_seconds",
+    "daemon.question_wait_minutes",
+    "daemon.command_policy",
+    "daemon.command_refuse",
+    "daemon.command_ask",
+    "daemon.stop_grace_seconds",
+)
+
 
 class TicksMixin:
+    async def _tick_qa_cleanup(self, session: AsyncSession) -> dict:
+        """Уборка ресурсов проб (FNR_18 4.2.3): прогоны, закрытые в окне,
+        с открытыми записями реестра — гасятся при любом исходе закрытия
+        (успех/отказ/обрыв/свип). По-ресурсная изоляция отказов; живой контур
+        и demo_data не убираются (пропуск с вопросом владельцу)."""
+        from usecase.qa.cleanup import reap_recently_closed
+
+        return await reap_recently_closed(session, session.get_bind, window_seconds=300)
+
+    async def _tick_qa_orphan_sweep(self, session: AsyncSession) -> dict:
+        """Ночной дозор (FNR_18 4.2.4): раз в сутки — осиротевшие записи реестра
+        и Exited-контейнеры проектов задач. Сбой шага не роняет тик."""
+        from usecase.qa.cleanup import nightly_orphan_sweep
+
+        return await nightly_orphan_sweep(session)
+
+    async def _tick_stack_ops(self, session: AsyncSession, cfg: dict[str, str]) -> int:
+        """Стековые операции (FNR_18 4.2.5): окно рестарта — исполнение при
+        пустом конвейере, TTL отложенных, реконсиляция executing (рестарт убил
+        процесс демона; оживший демон подтверждает операцию как done). Одна
+        операция за тик. Рестарт — отчуждённый процесс: переживает смерть демона."""
+        import asyncio as aio
+        import datetime as dt
+
+        from infrastructure.paths import host_to_container
+        from repository.models import Project, QaStackOp, Task, TaskRun
+
+        if (cfg.get("daemon.stack_op_enabled") or "true") == "false":
+            return 0
+        try:
+            ttl = int(cfg.get("daemon.stack_op_ttl_minutes") or 30)
+        except ValueError:
+            ttl = 30
+        now = dt.datetime.now(dt.timezone.utc)
+        ops = (
+            await session.execute(
+                sa.select(QaStackOp)
+                .where(QaStackOp.status.in_(("requested", "deferred", "executing")))
+                .order_by(QaStackOp.created_at)
+            )
+        ).scalars()
+        active = (
+            await session.execute(
+                sa.select(sa.func.count()).select_from(TaskRun).where(TaskRun.finished_at.is_(None))
+            )
+        ).scalar_one()
+        handled = 0
+        for op in ops:
+            if op.status == "executing":
+                # реконсиляция: executing старше 3 минут + этот демон жив =
+                # рестарт состоялся (иначе бы тик не шёл)
+                if op.updated_at and now - op.updated_at > dt.timedelta(minutes=3):
+                    op.status = "done"
+                    op.executed_at = now
+                    await self._stack_op_chronicle(
+                        session, op.task_id, "Рестарт демона выполнен (окно рестарта)"
+                    )
+                    await session.commit()
+                    handled += 1
+                continue
+            if now - op.created_at > dt.timedelta(minutes=ttl):
+                op.status = "expired"
+                await self._stack_op_chronicle(
+                    session,
+                    op.task_id,
+                    f"Стековая операция истекла (TTL {ttl} мин) — вопрос владельцу",
+                )
+                await session.commit()
+                continue
+            if active > 0:
+                if op.status == "requested":
+                    op.status = "deferred"
+                    await self._stack_op_chronicle(
+                        session,
+                        op.task_id,
+                        f"Стековая операция отложена: конвейер непуст ({active} активных)",
+                    )
+                    await session.commit()
+                continue
+            # окно: конвейер пуст — исполняем; отчуждённый дочерний процесс
+            # переживает смерть демона (рестарт гасит контейнер прямо сейчас)
+            task_row = await session.get(Task, op.task_id)
+            project = await session.get(Project, task_row.project_id) if task_row else None
+            repo_container = host_to_container(project.path) if project and project.path else None
+            if not repo_container:
+                op.status = "failed"
+                await self._stack_op_chronicle(
+                    session,
+                    op.task_id,
+                    "Стековая операция не удалась: путь проекта трекера не найден",
+                )
+                await session.commit()
+                continue
+            op.status = "executing"
+            op.updated_at = now
+            await session.commit()
+            compose_dir = f"{str(repo_container).rstrip('/')}/ai-harness"
+            script = f"sleep 2 && cd '{compose_dir}' && docker compose up -d daemon"
+            aio.create_subprocess_exec(
+                "/bin/sh",
+                "-c",
+                script,
+                stdout=aio.subprocess.DEVNULL,
+                stderr=aio.subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            await self._stack_op_chronicle(
+                session, op.task_id, "Окно рестарта: конвейер пуст — исполняется рестарт демона"
+            )
+            handled += 1
+            return handled  # одна операция за тик
+        return handled
+
+    @staticmethod
+    async def _stack_op_chronicle(session: AsyncSession, task_id, text: str) -> None:
+        from daemon.scheduler.helpers import _chronicle
+
+        session.add(_chronicle(task_id, "auto", text))
+        await session.commit()
+
+    async def _tick_settings_audit(self, session: AsyncSession) -> int:
+        """Детектор внешних мутаций критических настроек демона. Ключи,
+        журналируемые собственными usecase-ами (daemon.paused, runlog.retention_days,
+        agents.tools_dir), в набор не входят — чтобы не дублировать журнал.
+        Первый прогон только фиксирует снапшот. Возвращает число расхождений."""
+        import json
+
+        from repository.models import AppSetting, User
+        from usecase.journal.settings_journal import record_and_commit
+
+        rows = (
+            await session.execute(
+                sa.select(AppSetting.key, AppSetting.value).where(
+                    AppSetting.key.in_(SETTINGS_AUDIT_KEYS)
+                )
+            )
+        ).all()
+        current = dict(rows)
+        snap = await session.get(AppSetting, SETTINGS_AUDIT_KEY)
+        prev: dict | None = None
+        if snap is not None:
+            try:
+                prev = json.loads(snap.value)
+            except (TypeError, ValueError):
+                prev = None
+        if prev is None:
+            await self._upsert_setting(session, SETTINGS_AUDIT_KEY, json.dumps(current))
+            await session.commit()
+            return 0
+        diffs: list[dict] = [
+            {"field": key, "old": prev.get(key, "(нет)"), "new": value}
+            for key, value in current.items()
+            if prev.get(key) != value
+        ]
+        diffs += [
+            {"field": key, "old": prev[key], "new": "(ключ удалён)"}
+            for key in prev
+            if key not in current
+        ]
+        if diffs:
+            who = (
+                await session.execute(
+                    sa.select(User.id)
+                    .where(User.is_chat_bot.is_(False))
+                    .order_by(User.created_at)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if who:
+                await record_and_commit(
+                    session,
+                    who,
+                    "settings",
+                    "Внешнее изменение настроек демона (аудит тика; путь — вне настроек-ресурсов)",
+                    diffs,
+                )
+        await self._upsert_setting(session, SETTINGS_AUDIT_KEY, json.dumps(current))
+        await session.commit()
+        return len(diffs)
+
+    @staticmethod
+    async def _upsert_setting(session: AsyncSession, key: str, value: str) -> None:
+        await session.execute(
+            sa.text(
+                "INSERT INTO app_setting (key, value) VALUES (:k, :v) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+            ),
+            {"k": key, "v": value},
+        )
+
     async def _tick_mirroring(self, session: AsyncSession) -> int:
         """Пересчёт зеркалирования всех живых историй (постановка: каждый тик)."""
         from usecase.story.mirror import recompute_story_mirroring
@@ -343,18 +559,50 @@ class TicksMixin:
         ).all()
         lost = 0
         for run, task in dead:
-            # по прогону (parallel: у задачи живёт соседний прогон — не трогаем)
-            await release_reservation(
-                session, task.id, str(run.id), "failed", "heartbeat пропал — возврат в очередь"
-            )
-            task.retry_count += 1
-            session.add(
-                _chronicle(
+            if run.stop_requested_at is not None:
+                # СТ FNR_17 §4.3.1.2 п.12 (AH-286): прогон с запросом, потерявший
+                # пульс, — процесса не существует (в т.ч. после перезапуска
+                # демона): закрыть как остановленный — «прерван»/paused, время
+                # остановки = момент закрытия, попытка НЕ списывается, вопросы
+                # закрыты — запрос переживает перезапуск, живя в базе
+                from daemon.questions import close_open_questions
+
+                await close_open_questions(session, str(run.id))
+                await release_reservation(
+                    session,
                     task.id,
-                    "heartbeat",
-                    f"Heartbeat пропал — резерв снят (попытка {run.attempt_no})",
+                    str(run.id),
+                    "interrupted",
+                    "heartbeat пропал — прогон закрыт очисткой по запросу на остановку",
+                    reason_code="paused",
+                    commit=False,
                 )
-            )
+                await session.execute(
+                    sa.update(TaskRun)
+                    .where(TaskRun.id == run.id, TaskRun.stopped_at.is_(None))
+                    .values(stopped_at=now)
+                )
+                session.add(
+                    _chronicle(
+                        task.id,
+                        "heartbeat",
+                        "Heartbeat пропал — прогон с запросом на остановку закрыт "
+                        "очисткой (попытка не списана)",
+                    )
+                )
+            else:
+                # по прогону (parallel: у задачи живёт соседний прогон — не трогаем)
+                await release_reservation(
+                    session, task.id, str(run.id), "failed", "heartbeat пропал — возврат в очередь"
+                )
+                task.retry_count += 1
+                session.add(
+                    _chronicle(
+                        task.id,
+                        "heartbeat",
+                        f"Heartbeat пропал — резерв снят (попытка {run.attempt_no})",
+                    )
+                )
             lost += 1
         if lost:
             await session.commit()

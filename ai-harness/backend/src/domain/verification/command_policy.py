@@ -50,7 +50,7 @@ REFUSE_DEFAULT: tuple[str, ...] = (
     r"^git\s+branch\b.*\s-D\b",
     r"^docker\s+(system\s+prune|volume\s+(rm|prune)|container\s+prune|network\s+prune)\b",
     r"^docker\s+(rm|rmi)\b.*(\s-f\b|\s--force\b)",
-    r"^docker\s+compose\b.*\sdown\b.*\s-v\b",
+    r"^docker\s+compose\b(?![^\n]*(-p|--project-name)\s+harness-).*\sdown\b.*\s-v\b",
     r"^rm\s+-[A-Za-z]*[rR][A-Za-z]*f?[A-Za-z]*\s+(/|~|\*|/\*|~/|\.\./)\s*$",
     r"^rm\s+-[A-Za-z]*f[A-Za-z]*[rR][A-Za-z]*\s+(/|~|\*|/\*|~/|\.\./)\s*$",
     r"^dropdb\b",
@@ -60,6 +60,22 @@ REFUSE_DEFAULT: tuple[str, ...] = (
     r"^(npm|pnpm|yarn)\s+publish\b",
     r"^psql\b.*\bDROP\s+(DATABASE|SCHEMA)\b",
     r"^(python|python3|node)\s+-c\s+.*shutil\.rmtree\(\s*['\"]?/",
+    # Живой контур конвейера (FNR_18 4.1.1, инциденты 11-12.12.2026): любой
+    # exec в контейнеры живого стека — был вектор мутации настроек через
+    # «docker exec ai-harness-postgres psql -c "UPDATE app_setting …"»
+    r"^docker\s+exec\b.*\bai-harness-(daemon|backend|frontend|postgres|litellm|adminer)\b",
+    # прямые операции над контейнерами/образами живого стека — отказ даже с
+    # согласия человека (легальный путь — стековая операция, исполняет демон);
+    # без границы слова: имитирующее имя (ai-harness-daemon2) тоже отказ
+    r"^docker\s+(kill|stop|start|restart|pause|unpause|rename|update|rm|rmi|commit|cp|create)\b"
+    r".*\bai-harness-(daemon|backend|frontend|postgres|litellm|adminer)",
+    # сборка/тег образа, перезаписывающего образ живого демона/бэкенда
+    r"^docker\s+(build|tag)\b.*\bai-harness-(daemon|backend|frontend)\b",
+    # compose без проекта задачи: без -p harness-<КОД> команда адресует живой
+    # стек (песок задач — только со своим проектом, канон методологий)
+    r"^docker\s+compose\s+(?![^\n]*(-p|--project-name)\s+harness-)\S",
+    # процессы живого контура
+    r"^(pkill|killall)\b.*\bai-harness-",
 )
 
 # Рискованные действия: спросить человека (публикация, сеть с записью, привилегии)
@@ -481,8 +497,10 @@ def policy_from_settings(
     """Политика из настроек демона (app_setting): режим, списки, «всегда»,
     доверенные хосты и время ожидания согласия (для таймаута хука)."""
     mode = (cfg.get("daemon.command_policy") or MODE_ENFORCE).strip().lower()
-    refuse = _patterns(cfg.get("daemon.command_refuse"), REFUSE_DEFAULT)
-    ask = _patterns(cfg.get("daemon.command_ask"), ASK_DEFAULT)
+    # настройка ДОПОЛНЯЕТ встроенные списки (FNR_18 4.1.1): прежняя семантика
+    # «замещают дефолт» снимала встроенную защиту первой же правкой настроек
+    refuse = _merge_patterns(cfg.get("daemon.command_refuse"), REFUSE_DEFAULT)
+    ask = _merge_patterns(cfg.get("daemon.command_ask"), ASK_DEFAULT)
     try:
         wait_minutes = float(cfg.get("daemon.question_wait_minutes") or 15)
     except ValueError:
@@ -497,22 +515,21 @@ def policy_from_settings(
     }
 
 
-def _patterns(value: str | None, default: tuple[str, ...]) -> tuple[str, ...]:
-    """Настроенный список (по регулярному выражению в строке) заменяет дефолт;
-    пусто — дефолт. Битое выражение пропускается, чтобы не уронить хук."""
-    if not (value or "").strip():
-        return default
-    out: list[str] = []
-    for line in value.splitlines():
+def _merge_patterns(value: str | None, default: tuple[str, ...]) -> tuple[str, ...]:
+    """Настроенный список (регулярное выражение в строке) дополняет встроенный;
+    пусто — только встроенный. Битое выражение пропускается, чтобы не уронить
+    хук. Порядок: встроенные, затем настроенные (рефьюз без дублей)."""
+    extra: list[str] = []
+    for line in (value or "").splitlines():
         line = line.strip()
-        if not line:
+        if not line or line in default or line in extra:
             continue
         try:
             re.compile(line)
         except re.error:
             continue
-        out.append(line)
-    return tuple(out) or default
+        extra.append(line)
+    return tuple(default) + tuple(extra)
 
 
 def decide_with_policy(command: str, policy: dict) -> tuple[str, str]:

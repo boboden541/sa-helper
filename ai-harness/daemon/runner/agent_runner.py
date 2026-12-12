@@ -77,6 +77,11 @@ class RunRequest:
     # инструмент недоступен. Та же доменная логика, что у блока tasks_create
     # отчёта (AH-195): идемпотентность по title — общий хелпер с ним
     create_tasks: Callable[..., Awaitable[dict]] | None = None
+    # регистрация ресурса пробы ПО ХОДУ РАБОТЫ (FNR_18 4.2.2): resource_register(
+    # kind, ref, note) -> {ok, id, updated}; None — недоступен. Пишет в
+    # qa_resource: перечень созданного переживает смерть сессии, уборка (4.2.3)
+    # и дозор (4.2.4) работают по реестру
+    resource_register: Callable[..., Awaitable[dict]] | None = None
     command_policy: dict | None = None
     command_ask: Callable[[str], Awaitable[dict]] | None = None
     # канал доставки команды остановки (СТ §4.3.2, AH-287): опрос отметки

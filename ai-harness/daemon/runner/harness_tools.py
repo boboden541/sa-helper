@@ -52,6 +52,14 @@ def harness_tools_note(req: RunRequest) -> str:
         "инструментом ПЕРЕД отчётом: битые ссылки путь:строка чинятся сразу, "
         "а не отклоняют переход гейтом и не сжигают прогон."
     )
+    if req.resource_register is not None:
+        lines.append(
+            "- mcp__harness__resource_register — СОЗДАЛ ресурс (docker-контейнер/стек "
+            "проекта, базу данных, образ, демо-данные в системе) — СРАЗУ зарегистрируй: "
+            "{kind: container|stack|database|image|demo_data, ref: имя/тег, note}. "
+            "По реестру демон сам чистит созданное при любом исходе; незарегистрированное "
+            "остаётся мусором и считается дефектом прогона."
+        )
     if not lines:
         return ""
     return "# Инструменты конвейера (вызывай, не полагайся на текст)\n" + "\n".join(lines)
@@ -184,11 +192,60 @@ def verify_claims_impl(req: RunRequest):
     return verify_claims
 
 
+def resource_register_impl(req: RunRequest):
+    """Инструмент resource_register (FNR_18 4.2.2): «создал ресурс — зарегистрируй».
+    Одно обращение — одна запись реестра qa_resource; пара «тип + ссылка»
+    уникальна, повторная регистрация обновляет (updated=true). Прогон и задача
+    подставляются колбэком из контекста прогона — агент их не передаёт.
+    Отказ инструмента — текстом агенту, не падение прогона (по образцу create_tasks)."""
+
+    async def resource_register(args, ctx=None):
+        data = args or {}
+        kind = str(data.get("kind") or "").strip()
+        ref = str(data.get("ref") or "").strip()
+        note = data.get("note")
+        if not kind or not ref:
+            return {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "kind и ref обязательны: тип ресурса "
+                        "(container|stack|database|image|demo_data) и ссылка "
+                        "(имя контейнера/стека, имя базы, тег образа)",
+                    }
+                ]
+            }
+        try:
+            result = await req.resource_register(
+                kind=kind, ref=ref, note=str(note) if note else None
+            )
+        except Exception as err:  # noqa: BLE001 — отказ текстом, не сбой прогона
+            return {
+                "content": [
+                    {"type": "text", "text": f"resource_register не выполнен: {str(err)[:300]}"}
+                ]
+            }
+        await req.emit(
+            "resource",
+            text=f"ресурс зарегистрирован: {kind} {ref}"
+            + (" (обновлён)" if result.get("updated") else ""),
+            data=result,
+        )
+        return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
+
+    return resource_register
+
+
 def harness_server(sdk, req: RunRequest):
     """In-process MCP-сервер «harness»; None — SDK без поддержки или без инструментов."""
     tool = getattr(sdk, "tool", None)
     create = getattr(sdk, "create_sdk_mcp_server", None)
-    no_tools = req.ask_person is None and req.self_check is None and req.create_tasks is None
+    no_tools = (
+        req.ask_person is None
+        and req.self_check is None
+        and req.create_tasks is None
+        and req.resource_register is None
+    )
     if tool is None or create is None or no_tools:
         return None
     tools: list = []
@@ -231,6 +288,18 @@ def harness_server(sdk, req: RunRequest):
         )(verify_claims_impl(req))
     )
     names.append("verify_claims")
+    if req.resource_register is not None:
+        tools.append(
+            tool(
+                "resource_register",
+                "Зарегистрировать ресурс, созданный тобой в ходе пробы (контейнер, "
+                "стек, база, образ, демо-данные): по реестру демон сам убирает "
+                "созданное при любом исходе прогона. Незарегистрированное остаётся "
+                "мусором в системе",
+                {"kind": str, "ref": str, "note": str},
+            )(resource_register_impl(req))
+        )
+        names.append("resource_register")
     return create("harness", tools=tools), names
 
 
