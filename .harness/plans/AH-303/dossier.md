@@ -3,6 +3,29 @@
 Дата: 12.12.2026. Составил: Планировщик (прогон после обрыва предыдущей сессии —
 репро-скрипты той сессии сохранены здесь и сделаны идемпотентными).
 
+## Итог разработки (12.12.2026, фикс выполнен)
+
+- Коммит 879f841 `fix(daemon)`: exclusive — `rowcount != 1` → `return None`
+  без rollback; parallel — вставка `task_run` + heartbeat-UPDATE в savepoint
+  `begin_nested`, IntegrityError → `return None` (откат только savepoint).
+  Семантика резервации не тронута. Golden Reference соблюдён.
+- Коммит 6bf9542 `test(daemon)`: `ai-harness/tests/daemon/test_reserve_race_shared_session.py`
+  — три регресс-теста на ОБЩЕЙ сессии тика (exclusive, parallel, гонка двух
+  полных `tick()` двух демонов по 8 задачам). RED-гейт: на пре-фикс коде все
+  три падают ровно с `sqlalchemy.exc.MissingGreenlet` (проверено временным
+  откатом `reservation.py` к 78349f4).
+- Контроль репро: после фикса `repro.py` (скратч-БД ah303_repro) →
+  `NO MISSINGGREENLET` (до фикса — `CRASH TYPE: sqlalchemy.exc.MissingGreenlet`).
+- Прогон: `pytest tests/daemon` — 232 passed (baseline до правок: 16 passed
+  по трём смежным файлам); ruff check + format — чисто.
+- Неизвестность U-6351255f (какой атрибут триггернул refresh первым в живом
+  прогоне QA) закрыта как не влияющая: rollback expirил ВСЕ объекты сессии —
+  падал любой синхронный доступ; регресс-тесты фиксируют падение на
+  атрибутах id/status_key/retry_count/code, фикс устраняет expiry целиком.
+
+Отчёт этапа: `dev_report.md` в этом каталоге.
+
+
 ## Симптом и корневая причина
 
 QA AH-286 (свип №10, oneshot_tick.py, попытка 3 от 07:20–07:23 12.12.2026):
