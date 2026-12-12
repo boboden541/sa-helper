@@ -405,6 +405,15 @@ def classify_simple(
         if _rm_operands_recyclable(operands):
             return ALLOW, "рекурсивное удаление восстановимых артефактов"
         return ASK, "rm -r: не восстановимые операнды"
+    if program in ("chmod", "chown"):
+        # права на свои скрипты проб — техническая операция QA (принцип
+        # согласий 13.12.2026: «chmod +x /tmp/probe.sh» не должен ждать
+        # человека); системные/абсолютные вне temp — по-прежнему вопрос
+        operands = [t for t in tokens[1:] if not t.startswith("-")]
+        if operands and all(
+            o.startswith(("/tmp/", "./", "../")) or not o.startswith("/") for o in operands
+        ):
+            return ALLOW, "chmod/chown во temp/относительных путях песка"
     if program == "git" and len(tokens) > 1 and tokens[1] == "push":
         # пуш агенту не нужен вовсе (решение владельца 11.12.2026): ветки
         # задач живут локально, публикацию и слияние в origin выполняет

@@ -382,3 +382,17 @@ def test_db_clients_read_free_write_asks():
     # source файла — свободен (то же, что bash script.sh), eval — вопрос
     assert decide_command("source /tmp/x/helpers.sh")[0] == ALLOW
     assert decide_command('eval "$CMD"')[0] == ASK
+
+
+def test_chmod_in_temp_and_relative_paths_is_free():
+    """chmod/chown своих пробных скриптов (temp/относительные пути) —
+    техническая операция QA, не вопрос человеку; системные пути — вопрос."""
+    for cmd in (
+        "chmod +x /tmp/ah294-ui/wait_ok.sh",
+        "chmod +x ./probe.sh",
+        "chmod 755 ../scripts/run.sh",
+        "chown harness harness-sandbox-data",
+    ):
+        assert decide_command(cmd)[0] == ALLOW, cmd
+    for cmd in ("chmod 777 /etc/passwd", "chown root /usr/bin/docker"):
+        assert decide_command(cmd)[0] == ASK, cmd
