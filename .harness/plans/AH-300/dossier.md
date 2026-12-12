@@ -137,7 +137,7 @@
 |---|---|---|
 | GR-1 пауза проекта с журналом | `ai-harness/backend/src/usecase/settings/projects.py:167-231` | `set_paused` — образец паузы с причиной/автором/временем (CHECK ck_project_pause_state — все 4 поля вместе), подсчёт незавершённых не-чат прогонов, `record_and_commit` |
 | GR-2 текущее удаление (замена) | `ai-harness/backend/src/usecase/settings/projects.py:234-250` | `delete_project` — точка MODIFY: подсчёт задач, `DeadMnemonic`, `session.delete(project)`; запрет «есть задачи» убирается |
-| GR-3 reuse предпросмотра | `ai-harness/backend/src/usecase/settings/projects.py:253-273` | `delete_preview` → `_delete_counts` (7 чисел для meta.counts) и `_cross_project` (признак `hasCrossProject` для проверки 409) — ВЫЗЫВАТЬ, не дублировать SQL |
+| GR-3 reuse предпросмотра | `ai-harness/backend/src/usecase/settings/projects.py:253-475` | `delete_preview` → `_delete_counts` (7 чисел для meta.counts) и `_cross_project` (признак `hasCrossProject` для проверки 409) — ВЫЗЫВАТЬ, не дублировать SQL |
 | GR-4 маршрут (MODIFY) | `ai-harness/backend/src/api/controllers/settings/projects.py:172-181` | `projects_delete` — добавить pydantic-модель тела (`extra="forbid"`, как `ProjectPauseIn` :147-150), `uuid_or_400`, `DomainError → ApiError(400)`; `ApiError(409/500/503)` вручную |
 | GR-5 двухслойные ошибки | `ai-harness/backend/src/api/middleware/errors.py:10-25` | `ApiError(status_code, message, tech=...)` → JSON `{message, techDetail}`; 503 `techDetail` — «runs_without_stop=N» |
 | GR-6 зоны остановки демона | `ai-harness/daemon/scheduler/stops.py:60-102,139-150` | шаг 4.3.1 ЧИТАЕТ `project_deleting` (:77 — зона разметки, :147 — `force_now` без срока): сценарий только ставит признак, остановку делает демон |
@@ -180,7 +180,7 @@
   `_delete_counts` и `_cross_project`; состав 7 чисел не меняется.
 - **Демон (читается):** шаг 4.3.1 — сценарий ставит `project_deleting`, демон
   останавливает и ставит `stopped_at` (AH-286, в main, смержено 6a4dc7b 12.12).
-- **stand.json (меняется):** описание DELETE-эндпоинта — см. чеклист п.12
+- **stand.json (меняется):** описание DELETE-эндпоинта — см. чеклист п.13
   (блокирующий пункт).
 - **UI (не входит):** диалог 5.4.1 — отдельная задача; ответ 503 и поле
   `techDetail` — контракт для него уже в СТ.

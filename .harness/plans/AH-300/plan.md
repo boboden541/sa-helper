@@ -28,7 +28,7 @@ developer-чеклистом из 13 пунктов (создан в задач�
   остановку делает его шаг 4.3.1 (`daemon/scheduler/stops.py:76-77,139-150`).
 - Тесты: `tests/backend/test_project_delete_scenario.py` (13 AC, имена — досье §1.5;
   герметичность остановки — образец `tests/daemon/test_tick_stops.py:1-16`,
-  помощники — `test_pause_scenarios.py:24-70`) + `test_settings_rest.py:194-229`
+  помощники — `test_pause_scenarios.py:23-70`) + `test_settings_rest.py:194-229`
   (жизненный цикл: добавить confirm).
 - НЕ входит: UI 5.4.1, восстановление из экспорта (только вручную, СТ §7.2.9),
   удаление папки/веток handoff на диске (решение владельца).
