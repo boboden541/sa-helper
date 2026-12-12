@@ -75,6 +75,17 @@ class Daemon(
             }
             await self._touch_active(session)
             summary["heartbeat_lost"] = await self._sweep_dead_runs(session, cfg)
+            # страховка зависших слотов запусков (AH-305, инцидент 11.12.2026):
+            # done-таски и прогоны, закрытые/отсутствующие в БД, вычищаются до
+            # отбора кандидатов — иначе молчаливый break по len(_active) >=
+            # max_parallel глушит очередь; сбой шага не роняет тик
+            try:
+                summary["slots_reaped"] = await self._sweep_stale_slots(session)
+            except Exception as err:  # noqa: BLE001 — шаг не роняет тик
+                logging.getLogger("daemon").warning(
+                    "свип слотов не удался (%s) — повтор следующим тиком", err
+                )
+                summary["slots_reaped"] = "error"
             # шаг остановки прогонов (СТ FNR_17 §4.3.1, AH-286): до ветки
             # глобальной паузы — работает в обоих ветках, и до отбора
             # кандидатов (_launch_ready). Ключи — плоские int: лог главного
@@ -193,6 +204,16 @@ class Daemon(
                     "стековые операции не удались (%s) — повтор следующим тиком", err
                 )
                 summary["stack_ops"] = "error"
+            # наблюдаемость молчаливого стопа очереди (AH-305): занятый лимит
+            # параллелизма без живых прогонов в БД — уведомление владельцу;
+            # сбой шага не роняет тик
+            try:
+                summary["stuck_slots"] = await self._tick_stuck_slots(session, cfg)
+            except Exception as err:  # noqa: BLE001 — шаг не роняет тик
+                logging.getLogger("daemon").warning(
+                    "проверка зависших слотов не удалась (%s) — повтор следующим тиком", err
+                )
+                summary["stuck_slots"] = "error"
             summary["launched"] = await self._launch_ready(session, cfg, standing)
             summary["interrupted"] = await self._check_interrupts(session)
             # ночной дозор осиротевших ресурсов проб (FNR_18 4.2.4): раз в сутки,
