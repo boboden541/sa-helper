@@ -65,13 +65,13 @@ postgres :5433 — self-hosted исключение). Порты/схемы/эн
 
 | AC | Тест (имя) | Пункт чеклиста |
 |---|---|---|
-| AC-5.2.1.1 | `pause_toggle_one_click_calls_api` | 5 |
-| AC-5.2.1.2 | `row_tooltip_names_time_author_reason` | 9 |
-| AC-5.2.1.3 | `unavailable_path_icon_tooltip_and_goto` | 6 |
-| AC-5.2.1.4 | `unknown_path_no_icon_hint` | 6 |
-| AC-5.2.1.5 | `stopping_icon_disappears_when_runs_closed` | 7 |
-| AC-5.2.1.6 | `pause_and_path_show_both_indicators` | 7, 8 |
-| AC-5.2.1.7 | `pause_toast_counts_agents_to_stop` | 10 |
-| AC-5.2.1.8 | `error_rolls_back_row_and_toasts` | 10 |
-| AC-5.2.1.9 | `cross_tab_pause_arrives_via_stream` / `poll_fallback_refreshes_row` | 4, 11 |
-| границы | `archived_hidden_board_filter_untouched` / `paused_row_tint_is_amber` | 8, 12 |
+| AC-5.2.1.1 | `pause_toggle_one_click_calls_api` | 6 |
+| AC-5.2.1.2 | `row_tooltip_names_time_author_reason` | 10 |
+| AC-5.2.1.3 | `unavailable_path_icon_tooltip_and_goto` | 7 |
+| AC-5.2.1.4 | `unknown_path_no_icon_hint` | 7 |
+| AC-5.2.1.5 | `stopping_icon_disappears_when_runs_closed` | 8 |
+| AC-5.2.1.6 | `pause_and_path_show_both_indicators` | 8, 9 |
+| AC-5.2.1.7 | `pause_toast_counts_agents_to_stop` | 11 |
+| AC-5.2.1.8 | `error_rolls_back_row_and_toasts` | 11 |
+| AC-5.2.1.9 | `cross_tab_pause_arrives_via_stream` / `poll_fallback_refreshes_row` | 3, 4, 5, 12 |
+| границы | `archived_hidden_board_filter_untouched` / `paused_row_tint_is_amber` | 9, 12 |

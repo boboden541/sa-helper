@@ -181,16 +181,20 @@ pathCheckedAt, stopping}] (pipeline.py:109-120).
 
 | AC | Что проверяем | Пункт чеклиста | Тест (имя) |
 |---|---|---|---|
-| AC-5.2.1.1 | одно нажатие ⏸/▶ → POST pause, время/автор пишет бэкенд (AH-284) | 5 | `pause_toggle_one_click_calls_api` |
-| AC-5.2.1.2 | title строки: время, автор, причина («причина не указана» при null) | 9 | `row_tooltip_names_time_author_reason` |
-| AC-5.2.1.3 | missing/readonly → ⚠ + title (деталь+когда проверено), клик → #settings/projects | 6 | `unavailable_path_icon_tooltip_and_goto` |
-| AC-5.2.1.4 | unknown → значка нет, в подсказке «Путь ещё не проверен» | 6 | `unknown_path_no_icon_hint` |
-| AC-5.2.1.5 | stopping=true → ◼, после закрытия прогонов исчезает | 7 | `stopping_icon_disappears_when_runs_closed` |
-| AC-5.2.1.6 | пауза + недоступный путь → оба индикатора + тонирование | 7, 8 | `pause_and_path_show_both_indicators` |
-| AC-5.2.1.7 | тост после постановки: число агентов к остановке (stopRequested) | 10 | `pause_toast_counts_agents_to_stop` |
-| AC-5.2.1.8 | ошибка POST → строка не изменилась, тост с текстом ошибки | 10 | `error_rolls_back_row_and_toasts` |
-| AC-5.2.1.9 | событие ≤2 с / опрос ≤60 с — пауза другой вкладки видна | 4, 11 | `cross_tab_pause_arrives_via_stream` / `poll_fallback_refreshes_row` |
-| границы | архив скрыт; фильтр доски не меняется; янтарный (не красный) | 8, 12 | `archived_hidden_board_filter_untouched` / `paused_row_tint_is_amber` |
+| AC-5.2.1.1 | одно нажатие ⏸/▶ → POST pause, время/автор пишет бэкенд (AH-284) | 6 | `pause_toggle_one_click_calls_api` |
+| AC-5.2.1.2 | title строки: время, автор, причина («причина не указана» при null) | 10 | `row_tooltip_names_time_author_reason` |
+| AC-5.2.1.3 | missing/readonly → ⚠ + title (деталь+когда проверено), клик → #settings/projects | 7 | `unavailable_path_icon_tooltip_and_goto` |
+| AC-5.2.1.4 | unknown → значка нет, в подсказке «Путь ещё не проверен» | 7 | `unknown_path_no_icon_hint` |
+| AC-5.2.1.5 | stopping=true → ◼, после закрытия прогонов исчезает | 8 | `stopping_icon_disappears_when_runs_closed` |
+| AC-5.2.1.6 | пауза + недоступный путь → оба индикатора + тонирование | 8, 9 | `pause_and_path_show_both_indicators` |
+| AC-5.2.1.7 | тост после постановки: число агентов к остановке (stopRequested) | 11 | `pause_toast_counts_agents_to_stop` |
+| AC-5.2.1.8 | ошибка POST → строка не изменилась, тост с текстом ошибки | 11 | `error_rolls_back_row_and_toasts` |
+| AC-5.2.1.9 | событие ≤2 с / опрос ≤60 с — пауза другой вкладки видна | 3, 4, 5, 12 | `cross_tab_pause_arrives_via_stream` / `poll_fallback_refreshes_row` |
+| границы | архив скрыт; фильтр доски не меняется; янтарный (не красный) | 9, 12 | `archived_hidden_board_filter_untouched` / `paused_row_tint_is_amber` |
 
-Бэкенд-тесты (пункт 2): `activity_snapshot_includes_project_states`,
+Пункты чеклиста: 2 — клиент/типы, 3 — бэкенд-снапшот потока, 4 — red-тесты бэкенда,
+5 — живой слой (SSE + опрос 60 с), 6 — строка варианта А и переключатель, 7 — индикаторы
+пути, 8 — значок остановки, 9 — тонирование, 10 — подсказка строки, 11 — тосты,
+12 — тесты фронта, границы, регресс и CHANGELOG.
+Бэкенд-тесты (пункт 4): `activity_snapshot_includes_project_states`,
 `project_states_snapshot_hides_archived`, `project_states_snapshot_marks_stopping`.
