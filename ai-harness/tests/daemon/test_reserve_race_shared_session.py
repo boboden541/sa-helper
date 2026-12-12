@@ -16,11 +16,14 @@ parallel IntegrityError) — без MissingGreenlet.
 
 from __future__ import annotations
 
+import asyncio
+
 import sqlalchemy as sa
-from repository.models import Task, TaskType, User
+from repository.models import Assignment, Task, TaskType, User
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from daemon.runner.reservation import reserve_task
+from daemon.scheduler.scheduler import Daemon
 
 
 def _maker(engine):
@@ -40,9 +43,7 @@ async def _seed_contested_task(_test_db):
         type_id = (
             await s.execute(sa.select(TaskType.id).where(TaskType.key == "common_task"))
         ).scalar_one()
-        a = (
-            await s.execute(sa.select(User).where(User.name == "Разработчик"))
-        ).scalar_one()
+        a = (await s.execute(sa.select(User).where(User.name == "Разработчик"))).scalar_one()
         b = (await s.execute(sa.select(User).where(User.name == "Тестировщик"))).scalar_one()
         await s.execute(
             sa.text(
@@ -99,9 +100,7 @@ async def test_reserve_race_keeps_shared_session_usable_exclusive(_test_db):
         assert loser_view.code == "AH-9902"
 
         # сессия пригодна для дальнейшей работы тика
-        alive = (
-            await s_tick.execute(sa.select(sa.func.count()).select_from(Task))
-        ).scalar_one()
+        alive = (await s_tick.execute(sa.select(sa.func.count()).select_from(Task))).scalar_one()
         assert alive == 1
 
 
@@ -117,9 +116,7 @@ async def test_reserve_race_keeps_shared_session_usable_parallel(_test_db):
 
     # «тик»: одна сессия; агент A пытается взять второй прогон — IntegrityError
     async with maker() as s_tick:
-        loser_view = (
-            await s_tick.execute(sa.select(Task).where(Task.id == task_id))
-        ).scalar_one()
+        loser_view = (await s_tick.execute(sa.select(Task).where(Task.id == task_id))).scalar_one()
         assert loser_view is not None
 
         again = await reserve_task(s_tick, task_id, agent_a, "in_progress", mode="parallel")
@@ -134,3 +131,78 @@ async def test_reserve_race_keeps_shared_session_usable_parallel(_test_db):
         other = await reserve_task(s_tick, task_id, agent_b, "in_progress", mode="parallel")
         assert other, "второй агент резервирует в той же сессии после чужого IntegrityError"
         assert loser_view.retry_count == 0
+
+
+async def _seed_ready_tasks(_test_db, n: int) -> str:
+    """n готовых задач + назначение replacement живому не-сервисному агенту
+    («Разработчик»): матрица launch-цикла берёт только is_service=False."""
+    async with _maker(_test_db)() as s:
+        await s.execute(
+            sa.text(
+                "TRUNCATE task, task_run, task_tag, tag, chronicle, notification, "
+                "assignment RESTART IDENTITY CASCADE"
+            )
+        )
+        await s.execute(sa.text("UPDATE project SET next_number = 1"))
+        type_id = (
+            await s.execute(sa.select(TaskType.id).where(TaskType.key == "common_task"))
+        ).scalar_one()
+        agent = (await s.execute(sa.select(User).where(User.name == "Разработчик"))).scalar_one()
+        await s.execute(
+            sa.insert(Assignment).values(
+                task_type_id=type_id, status_key="in_progress", user_id=agent.id
+            )
+        )
+        # стационарное состояние живого демона: служебные ключи app_setting
+        # уже существуют. Иначе два ОДНОВРЕМЕННЫХ тика на пустой таблице
+        # вставляют одни и те же ключи в один момент — конкурентная вставка
+        # даёт pk_app_setting UniqueViolation (гонка тестовой среды, не
+        # дефект резервации; в проде ключи созданы первым тиком давно).
+        # retention_last = сегодня: шаг retention выходит сразу, как в проде.
+        await s.execute(
+            sa.text(
+                "INSERT INTO app_setting (key, value) VALUES "
+                "('daemon:heartbeat', ''), ('daemon:settings_audit', '{}'), "
+                "('runlog.retention_last', to_char(now() at time zone 'utc', 'YYYY-MM-DD')) "
+                "ON CONFLICT (key) DO NOTHING"
+            )
+        )
+        await s.execute(
+            sa.text(
+                "INSERT INTO task (id, project_id, code, task_type_id, title, "
+                "description_md, status_key, flow_version_id, priority, author_id) "
+                "SELECT gen_random_uuid(), p.id, 'AH-' || (2000 + g), :t, 'Готов ' || g, '', "
+                "'in_progress', fv.id, 'medium', u.id "
+                'FROM project p, task_type tt, flow_version fv, "user" u, '
+                "generate_series(1, :n) g "
+                "WHERE p.mnemonic='AH' AND tt.key='common_task' "
+                "AND fv.task_type_id = tt.id AND fv.is_current AND u.name='Алексей'"
+            ),
+            {"t": str(type_id), "n": n},
+        )
+        await s.commit()
+        return str(agent.id)
+
+
+async def test_concurrent_ticks_loser_survives_without_missing_greenlet(_test_db):
+    """Сценарий QA AH-286 (свип №10 + гонка двух тиков): два демона тикают
+    одновременно по общему пулу готовых задач; тик, проигравший гонку
+    резерва, завершается ШТАТНО — раньше rollback в reserve_task валил его
+    с MissingGreenlet, и всё после стоп-шага терялось."""
+    await _seed_ready_tasks(_test_db, 8)
+    maker = _maker(_test_db)
+    daemons = [Daemon(maker, runner=None), Daemon(maker, runner=None)]
+
+    # полный tick(): свип + стоп-шаг + launch — обе копии одновременно
+    summaries = await asyncio.gather(*(d.tick() for d in daemons))
+
+    launched = sum(s["launched"] for s in summaries)
+    assert launched == 8, f"каждая задача взята ровно один раз, взято {launched}"
+    assert all(s["stop_requested"] == 0 for s in summaries)  # стоп-шаг исполнился
+
+    # гасим фоновые _go (runner=None → ошибочный путь держит сессии),
+    # иначе teardown не дропнет БД — по образцу test_parallel_matrix.py
+    for d in daemons:
+        for t in list(d._active.values()):
+            t.cancel()
+        await asyncio.gather(*d._active.values(), return_exceptions=True)
