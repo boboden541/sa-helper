@@ -4,7 +4,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 declare const __APP_BUILD__: string
-import { api, type TaskCard } from '../api/client'
+import { api, type PipelineProject, type PipelineWarning, type TaskCard } from '../api/client'
 import { Board } from '../features/board/Board'
 import { CreateDialog } from '../features/task-create/CreateDialog'
 import { ListView } from '../features/task-list/ListView'
@@ -13,6 +13,7 @@ import { TaskView } from '../features/task-card/TaskView'
 import { EveChat } from '../features/assistant/Eve'
 import { Login } from './Login'
 import { useApp } from './store'
+import { NotifRow, WarnBar } from './warnings'
 import { currentToasts, subscribeToasts, toast } from '../shared/toast'
 import { installUndoHotkey, lastUndoLabel, subscribeUndo, undoLast } from '../shared/undo'
 import { approvalsMuted, refreshApprovals, subscribeApprovals, toggleApprovalsMute } from '../shared/approvals'
@@ -167,12 +168,16 @@ export function App() {
       setProjCounts(Object.fromEntries(list.map((x) => [x.mnemonic, x.openCount ?? 0])))
     }).catch(() => {})
   }, [view])
-  const [warnings, setWarnings] = useState<{ level: string; message: string; goto?: string }[]>([])
+  const [warnings, setWarnings] = useState<PipelineWarning[]>([])
+  const [pipelineProjects, setPipelineProjects] = useState<PipelineProject[]>([])
   const [pipelinePaused, setPipelinePaused] = useState(false)
   const [connInfo, setConnInfo] = useState<{ name: string; model: string } | null | undefined>(undefined)
   useEffect(() => {
     void api.pipelineStatus().then((r) => {
       setWarnings(r.warnings)
+      // имя и время проверки пути плашка берёт из projects[] того же ответа —
+      // один снимок на плашку и кнопку (СТ FNR_17 §5.1.2.2 п.7)
+      setPipelineProjects(r.projects ?? [])
       setPipelinePaused(Boolean((r as { paused?: boolean }).paused))
     }).catch(() => {})
     void api.requestProviders().then((list) => {
@@ -200,6 +205,10 @@ export function App() {
   }, [])
 
   if (needLogin) return <Login onDone={() => { setNeedLogin(false); reload() }} />
+
+  // ключ вида плашки — мнемоника проекта (warnings[].project): имя и
+  // pathCheckedAt берутся из projects[] того же ответа pipeline-status
+  const projectsByName = Object.fromEntries(pipelineProjects.map((p) => [p.mnemonic, p]))
 
   // строки реестра команд: общий вид для «⚡ Команда» (широкий экран) и «⋯» (узкий)
   const cmdRows = (closeMenu: boolean) => (
@@ -341,17 +350,12 @@ export function App() {
                   onClick={() => setApprovalsMute(toggleApprovalsMute())}>{approvalsMute ? '🔇' : '🔊'}</button>
               </div>
               {notifications.map((n) => (
-                <div key={n.id} className="notif" onClick={() => {
-                  navigate(`#${n.code}`)
-                  // обработано человеком — снимаем из «Система ждёт человека», счётчик падает
-                  void api.notificationResolve(n.id).catch(() => {}).finally(() => refreshApprovals())
-                }}>
-                  <div className="nb">
-                    <div className="nt">{n.message}</div>
-                    <div className="ns">клик — открыть задачу</div>
-                  </div>
-                  <span className="nc">{n.code}</span>
-                </div>
+                <NotifRow key={n.id} n={n} navigate={navigate} onResolve={(id) => {
+                  // код задачи: обработано человеком — снимаем из «Система ждёт
+                  // человека», счётчик падает; код-проект резолвит NotifRow нельзя —
+                  // снятие делает демон при ok (СТ FNR_17 §5.1.2.2 п.10, ticks.py:391)
+                  void api.notificationResolve(id).catch(() => {}).finally(() => refreshApprovals())
+                }} />
               ))}
               {notifications.length === 0 && (
                 <div className="notif"><div className="nb"><div className="nt">Всё разрешено</div></div></div>
@@ -382,11 +386,9 @@ export function App() {
         </header>
 
         {warnings.map((w, i) => (
-          <div key={i} className="warnbar">
-            <span className="wi">⚠</span>
-            <span><b>{w.level === 'danger' ? 'Конвейер приостановлен' : 'Предупреждение'}</b> — {w.message}</span>
-            {w.goto && <button className="btn small" onClick={() => navigate(w.goto!)}>Перейти в настройки</button>}
-          </div>
+          // заголовок по ТИПУ предупреждения (СТ FNR_17 §5.1.2): прежний выбор
+          // по уровню заменён на warningView по kind (AC-5.1.2.1)
+          <WarnBar key={i} w={w} projectsByName={projectsByName} navigate={navigate} />
         ))}
         {view !== 'settings' && !isTaskPage && filters}
         {view !== 'settings' && !isTaskPage && project && (

@@ -90,6 +90,30 @@ export interface TaskCard {
 
 export interface GateInfo { allowed: string[]; denied: { to: string; reason: string }[] }
 
+// Предупреждение конвейера (СТ FNR_17 §4.5.2.4, backend usecase/settings/pipeline.py):
+// kind выбирает заголовок плашки на фронте (§5.1.2); project/techDetail заполняются
+// только у недоступного пути проекта
+export interface PipelineWarning {
+  kind?: string
+  level: string
+  message: string
+  goto?: string
+  project?: string
+  techDetail?: string
+}
+
+// Состояние проекта в ответе pipeline-status (projects[]): имя и время проверки
+// пути нужны плашке — текст «Проект <название> (<мнемоника>)» и техблок «проверено»
+export interface PipelineProject {
+  mnemonic: string
+  name: string
+  paused: boolean
+  pathStatus: string
+  pathDetail: string | null
+  pathCheckedAt: string | null
+  stopping: boolean
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     headers: { 'Content-Type': 'application/json' },
@@ -216,7 +240,7 @@ export const api = {
       method: 'POST', body: JSON.stringify({ paused, reason: reason || null }),
     }),
   pipelineStatus: () =>
-    request<{ warnings: { level: string; message: string; goto?: string }[] }>('/api/v1/pipeline-status'),
+    request<{ warnings: PipelineWarning[]; projects: PipelineProject[] }>('/api/v1/pipeline-status'),
   queue: () => request<{ working: { code: string; status: string; agent: string; minutes?: number }[]; waiting: { code: string; status: string; attempts: number }[]; blocked: { code: string; reason: string }[] }>('/api/v1/queue'),
   pipelineHealth: (hours = 24) =>
     request<{
