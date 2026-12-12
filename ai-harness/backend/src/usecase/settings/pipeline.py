@@ -1,58 +1,124 @@
-"""Рубильник конвейера и глобальные предупреждения (ФТ-ah-32/35/49/70, B3).
+"""Рубильник конвейера, состояние конвейера и журнал настроек (ФТ-ah-32/35/49/70; B3).
 
-Логика перенесена из контроллера settings (расщепление B1) без изменений
-поведения: контроллер только парсит вход и возвращает ответ.
+Состояние конвейера (СТ FNR_17 §4.5.2) собирается ТОЛЬКО из базы — ни одного
+обращения к ФС: состояние пути проекта читается как сохранённое (пишет его
+демон, 4.2.1), живость демона — по пульсу daemon:heartbeat, счётчики прогонов —
+по task_run. Контроллер только парсит вход и возвращает ответ.
 """
 
 from __future__ import annotations
 
+import datetime as dt
+
 import sqlalchemy as sa
-from repository.models import User
+from domain.pipeline_state import daemon_alive, stop_grace_seconds
+from repository.models import AppSetting, Connection, Task, TaskRun, User
+from repository.project_queries import project_conveyor_states
 from sqlalchemy.ext.asyncio import AsyncSession
+
+# Ключи демона, читаемые одним SELECT (НФТ §4.5.2.6: ≤6 запросов на вызов)
+_DAEMON_KEYS = ("daemon.paused", "daemon:heartbeat", "daemon.stop_grace_seconds")
 
 
 async def status(session: AsyncSession) -> dict:
-    """Глобальные предупреждения конвейера (warnbar, ФТ-ah-35/49/70)."""
-    import os
+    """Состояние конвейера (СТ FNR_17 §4.5.2.4): пауза, живость демона, активные
+    и останавливающиеся прогоны, предупреждения, состояния проектов.
+
+    РОВНО 5 запросов независимо от числа проектов (НФТ ≤6): (1) параметры демона
+    одним SELECT; (2) счёт активных подключений; (3) снапшот состояний всех
+    проектов (AH-281, без фильтра архива — архив отфильтровывается в Python);
+    (4) активные/останавливающиеся прогоны одним SELECT с двумя агрегатами;
+    (5) проекты с запросом на остановку (GROUP BY). Предупреждение пути — одно
+    на проект с состоянием missing|readonly вне архива; слово «приостановлен»
+    в тексте не употребляется (СТ §4.5.2.4, поле message).
+    """
+    values = dict(
+        (
+            await session.execute(
+                sa.select(AppSetting.key, AppSetting.value).where(AppSetting.key.in_(_DAEMON_KEYS))
+            )
+        ).all()
+    )
+    active_connections = (
+        await session.execute(
+            sa.select(sa.func.count()).select_from(Connection).where(Connection.is_active.is_(True))
+        )
+    ).scalar_one()
+    snapshots = await project_conveyor_states(session)
+    active_runs, stopping_runs = (
+        await session.execute(
+            sa.select(sa.func.count(), sa.func.count(TaskRun.stop_requested_at))
+            .select_from(TaskRun)
+            .join(User, User.id == TaskRun.agent_id)
+            .where(TaskRun.finished_at.is_(None), User.is_chat_bot.is_(False))
+        )
+    ).one()
+    # проекты, у которых есть незавершённые не-чат прогоны с запросом на остановку
+    stopping_projects = set(
+        (
+            await session.execute(
+                sa.select(Task.project_id)
+                .select_from(TaskRun)
+                .join(Task, Task.id == TaskRun.task_id)
+                .join(User, User.id == TaskRun.agent_id)
+                .where(
+                    TaskRun.finished_at.is_(None),
+                    TaskRun.stop_requested_at.is_not(None),
+                    User.is_chat_bot.is_(False),
+                )
+                .group_by(Task.project_id)
+            )
+        ).scalars()
+    )
 
     warnings: list[dict] = []
-    no_active = (
-        await session.execute(sa.text("SELECT count(*) FROM connection WHERE is_active"))
-    ).scalar_one()
-    if not no_active:
+    if not active_connections:
         warnings.append(
             {
+                "kind": "no_active_connection",
                 "level": "warn",
                 "message": "ИИ-провайдер не подключён: агенты конвейера не запустятся",
                 "goto": "#settings/providers",
             }
         )
-    broken = (
-        (await session.execute(sa.text("SELECT mnemonic FROM project WHERE is_archived = false")))
-        .scalars()
-        .all()
+    active_states = sorted(
+        (s for s in snapshots.values() if not s.state.archived), key=lambda s: s.mnemonic
     )
-    from infrastructure.paths import host_to_container
-
-    for mnemonic in broken:
-        row = (
-            await session.execute(
-                sa.text("SELECT path FROM project WHERE mnemonic = :m"), {"m": mnemonic}
-            )
-        ).scalar_one_or_none()
-        real = host_to_container(row) if row else None
-        if real and not (os.path.isdir(real) and os.access(real, os.W_OK)):
+    for snap in active_states:
+        if snap.state.path_blocked:  # missing|readonly (СТ §4.5.2.2 п.3)
             warnings.append(
                 {
+                    "kind": "project_path_unavailable",
                     "level": "danger",
-                    "message": f"Путь проекта {mnemonic} недоступен: конвейер приостановлен",
+                    "message": f"Путь проекта {snap.mnemonic} недоступен",
                     "goto": "#settings/projects",
+                    "project": snap.mnemonic,
+                    "techDetail": snap.path_detail,
                 }
             )
-    paused = (
-        await session.execute(sa.text("SELECT value FROM app_setting WHERE key = 'daemon.paused'"))
-    ).scalar_one_or_none()
-    return {"warnings": warnings, "paused": paused == "true"}
+    return {
+        "paused": values.get("daemon.paused") == "true",
+        "daemonAlive": daemon_alive(
+            values.get("daemon:heartbeat"), now=dt.datetime.now(dt.timezone.utc)
+        ),
+        "activeRuns": active_runs,
+        "stoppingRuns": stopping_runs,
+        "pausedProjects": sum(1 for s in active_states if s.state.paused),
+        "stopGraceSeconds": stop_grace_seconds(values.get("daemon.stop_grace_seconds")),
+        "warnings": warnings,
+        "projects": [
+            {
+                "mnemonic": s.mnemonic,
+                "name": s.name,
+                "paused": s.state.paused,
+                "pathStatus": s.state.path_status,
+                "pathDetail": s.path_detail,
+                "pathCheckedAt": s.path_checked_at.isoformat() if s.path_checked_at else None,
+                "stopping": s.id in stopping_projects,
+            }
+            for s in active_states
+        ],
+    }
 
 
 async def pause(session: AsyncSession, actor: User, *, paused: bool, reason: str | None) -> dict:
