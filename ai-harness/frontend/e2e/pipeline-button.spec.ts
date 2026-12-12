@@ -49,14 +49,16 @@ function mockStatus(page: import('@playwright/test').Page, over: Partial<Status>
 let originalPaused: boolean | null = null
 
 test.beforeAll(async ({ request }) => {
-  originalPaused = (await readStatus(request)).paused
+  // preview без бэкенда (мок-режим) — API недоступен: мутаций не будет, restore не нужен
+  originalPaused = await readStatus(request).then((s) => s.paused).catch(() => null)
 })
 
 test.afterAll(async ({ request }) => {
-  // восстановление исходного флага — обязательное условие мутации в e2e
-  if (originalPaused !== null && (await readStatus(request)).paused !== originalPaused) {
-    await setPaused(request, originalPaused)
-  }
+  // восстановление исходного флага — обязательное условие мутации в e2e;
+  // API мог отвалиться между beforeAll и afterAll — тогда и мутировать некем
+  if (originalPaused === null) return
+  const current = await readStatus(request).then((s) => s.paused).catch(() => null)
+  if (current !== null && current !== originalPaused) await setPaused(request, originalPaused)
 })
 
 test('работает: состояние совпадает с оракулом API, число прогонов и «весь конвейер»', async ({ page, request }) => {
@@ -126,6 +128,31 @@ test('нет связи: серый «нет связи», кнопка неак
   await expect(page.locator(BTN)).toHaveAttribute('data-state', 'offline')
   await expect(page.locator(BTN)).toContainText('нет связи')
   await expect(page.locator(BTN)).toBeDisabled()
+  await expect(page.locator('.pipeline-pp')).toHaveCount(0)
+})
+
+test('нет связи после успешного ответа: число и метка скрываются (правило 10, BF-1)', async ({ page }) => {
+  let failing = false
+  await page.route('**/api/v1/pipeline-status', (route) => {
+    if (failing) return route.abort()
+    return route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify(status({ activeRuns: 1, pausedProjects: 2 })),
+    })
+  })
+  await page.goto(`${BASE}/#board`)
+  // успешный ответ: «работает» с числом и меткой «пауза в 2 проектах»
+  await expect(page.locator(BTN)).toHaveAttribute('data-state', 'running')
+  await expect(page.locator('.pipeline-pp')).toHaveAttribute('data-paused-projects', '2')
+  await expect(page.locator('.pl-runs')).toHaveText('1')
+  // смена экрана перечитывает статус (СТ §5.1.1.2.7) — теперь запрос падает:
+  // stale-число и stale-метка при «нет связи» не показываются
+  failing = true
+  await page.evaluate(() => { window.location.hash = '#list' })
+  await expect(page.locator(BTN)).toHaveAttribute('data-state', 'offline')
+  await expect(page.locator(BTN)).toContainText('нет связи')
+  await expect(page.locator(BTN)).toBeDisabled()
+  await expect(page.locator('.pl-runs')).toHaveCount(0)
   await expect(page.locator('.pipeline-pp')).toHaveCount(0)
 })
 

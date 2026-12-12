@@ -144,6 +144,27 @@ describe('«нет связи» (AC-5.1.1.9)', () => {
     expect(document.querySelector('.pipeline-pp')).toBeNull()
   })
 
+  it('test_ac_5_1_1_9_rule10_after_success: успех с меткой → ошибка прячет число и метку', async () => {
+    // правило 10 действует и при ошибке ПОСЛЕ успешного ответа: stale-число
+    // и stale-метка при «нет связи» недостоверны (BF-1 ревью 12.12.2026)
+    pipelineStatus.mockResolvedValueOnce(STATUS({ activeRuns: 1, pausedProjects: 2 }))
+    pipelineStatus.mockRejectedValue(new Error('boom'))
+    render(<Harness />)
+    // успешный ответ: «работает» с числом и меткой «пауза в 2 проектах»
+    expect(await screen.findByText('пауза в 2 проектах')).toBeTruthy()
+    expect(document.querySelector('.pl-runs')?.textContent).toBe('1')
+    // ошибка следующего запроса: «нет связи», число и метка не показываются
+    await act(async () => {
+      live.listener?.()
+      await new Promise((r) => setTimeout(r, 950)) // дебаунс ≤1 c
+    })
+    expect(await screen.findByText('нет связи')).toBeTruthy()
+    expect(button().getAttribute('data-state')).toBe('offline')
+    expect((button() as HTMLButtonElement).disabled).toBe(true)
+    expect(document.querySelector('.pl-runs')).toBeNull()
+    expect(document.querySelector('.pipeline-pp')).toBeNull()
+  })
+
   it('после ошибки следующий запрос идёт по общему правилу (правило 10)', async () => {
     pipelineStatus.mockRejectedValueOnce(new Error('boom'))
     pipelineStatus.mockResolvedValue(STATUS())

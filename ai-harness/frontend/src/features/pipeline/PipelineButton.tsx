@@ -61,7 +61,9 @@ export function PipelineButton({ stateKey, activeRuns, pausedProjects, onToggle 
         {showsRuns(stateKey) && <span className="pl-runs num">{activeRuns}</span>}
         <span className="pl-scope">весь конвейер</span>
       </button>
-      {pausedProjects > 0 && (
+      {/* правило 10 (СТ §5.1.1.2.1): в служебных фазах (загрузка, «нет связи»)
+        число и метка не показываются — pausedProjects может быть stale (BF-1) */}
+      {!passive && pausedProjects > 0 && (
         <span className="pipeline-pp" data-paused-projects={pausedProjects}
           title="Проекты на паузе: глобальный рубильник конвейера их не меняет (5.2.1)">
           {/* узкий экран переключает пару pp-long/pp-short на «пауза: N» через CSS */}
