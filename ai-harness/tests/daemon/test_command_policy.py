@@ -334,3 +334,31 @@ def test_live_contour_survives_arbitrary_settings():
     ):
         verdict, _ = decide_with_policy(cmd, weird)
         assert verdict == REFUSE, cmd
+
+
+def test_trusted_port_range_for_sandboxes():
+    """Диапазон доверенных портов (FNR_18): песочницы берут случайный порт
+    из 21000–29999 — пробы API песка не спрашивают человека; живой стек
+    (8000 из манифеста) и прочие порты — прежние правила."""
+    trusted = frozenset({"host.docker.internal:21000-29999"})
+    for cmd in (
+        "curl -s -m 10 -X POST http://host.docker.internal:24000/api/v1/tasks -d '{}'",
+        "curl -s -m 10 -X POST http://host.docker.internal:21333/test",
+        "curl -s http://host.docker.internal:29999/health",
+    ):
+        assert decide_command(cmd, trusted_hosts=trusted)[0] == ALLOW, cmd
+    # вне диапазона — прежние правила (недоверенный хост)
+    assert (
+        decide_command(
+            "curl -s -m 10 -X POST http://host.docker.internal:8000/api -d '{}'",
+            trusted_hosts=trusted,
+        )[0]
+        == ASK
+    )
+    assert (
+        decide_command(
+            "curl -s -m 10 -X POST http://host.docker.internal:20999/api -d '{}'",
+            trusted_hosts=trusted,
+        )[0]
+        == ASK
+    )

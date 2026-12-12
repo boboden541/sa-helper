@@ -294,6 +294,28 @@ def _curl_host(tokens: list[str]) -> tuple[str, int] | None:
     return None
 
 
+def _host_trusted(host: str, port: int, trusted: frozenset[str] | set[str]) -> bool:
+    """Доверие хосту: точное «host:port» ИЛИ диапазон «host:lo-hi» (FNR_18:
+    песочницы берут случайный порт из 21000–29999 — каждая новая песочница
+    не должна спрашивать человека). Диапазон — только на том же хосте."""
+    target = f"{(host or '').lower()}:{port}"
+    if target in trusted:
+        return True
+    prefix = f"{(host or '').lower()}:"
+    for entry in trusted or ():
+        if not entry.startswith(prefix):
+            continue
+        rest = entry[len(prefix) :]
+        if "-" in rest:
+            try:
+                lo, hi = (int(x) for x in rest.split("-", 1))
+            except ValueError:
+                continue
+            if lo <= port <= hi:
+                return True
+    return False
+
+
 def classify_simple(
     part: str,
     refuse: tuple[str, ...],
@@ -365,7 +387,7 @@ def classify_simple(
         if method == "DELETE":
             return ASK, "curl/wget DELETE — нужно согласие человека"
         host_port = _curl_host(tokens)
-        if host_port is not None and f"{host_port[0]}:{host_port[1]}" in trusted_hosts:
+        if host_port is not None and _host_trusted(host_port[0], host_port[1], trusted_hosts):
             return ALLOW, f"доверенный хост стенда {host_port[0]}:{host_port[1]}"
         if method in ("POST", "PUT", "PATCH"):
             return ASK, f"{method}-запрос на недоверенный хост"
