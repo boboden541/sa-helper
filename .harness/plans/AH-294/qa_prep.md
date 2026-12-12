@@ -37,9 +37,16 @@ AC-5.1.2.1…7), dev_report v2 (8/8, ветка `task/AH-294` @ `f0ff10e`), revi
    frontend 21088 / postgres 21333, своя база `ai_harness_sandbox`, том
    `harness-sandbox_pgdata`, демон с fake-агентами (`DAEMON_FAKE_RUNNER=1`,
    `.env.sandbox.example:43`) — провайдер не нужен, токены не расходуются.
+   **Имя песка — уникальное для задачи**: на 12.12.2026 на машине уже работает
+   чужой песок `harness-sandbox-*` (порты 21000/21088/21333 — заняты им) и стеки
+   других задач (`harness-ah285-*`, `harness-ah303-*`) — чужое не трогать. В своём
+   `.env.sandbox` переопределить: `HARNESS_SANDBOX_PROJECT=harness-ah294` (или
+   одноимённый `COMPOSE_PROJECT_NAME`), контейнеры `harness-ah294-{postgres,
+   backend,frontend,daemon}`, том `harness-ah294_pgdata`, база `ai_harness_ah294`,
+   свободные порты (например backend 21100, frontend 21188, postgres 21334).
    Созданный стек зарегистрировать `mcp__harness__resource_register`
-   {kind: stack, ref: harness-sandbox} — уборку демон досмотрит при любом исходе;
-   ручная уборка — `scripts/sandbox.sh down`.
+   {kind: stack, ref: harness-ah294} — уборку демон досмотрит при любом исходе;
+   ручная уборка — `HARNESS_SANDBOX_PROJECT=harness-ah294 scripts/sandbox.sh down`.
 2. **Образ фронтенда — из дерева ветки.** Песок по умолчанию переиспользует образы
    живого стека (`AH_FRONTEND_IMAGE=ai-harness-frontend:latest`,
    `.env.sandbox.example:37`), а фича AH-294 есть только в ветке `task/AH-294`.
@@ -53,9 +60,11 @@ AC-5.1.2.1…7), dev_report v2 (8/8, ветка `task/AH-294` @ `f0ff10e`), revi
    первый human в dev-режиме (`api/deps.py:25-26`).
 4. Живой стек `:8000/:8088` — только пункт real-smoke (последний в чеклисте), без
    мутаций живых проектов/путей. Образ `:8088` собирается вручную и может отставать
-   от main (штамп сборки — в подсказке логотипа, `__APP_BUILD__`): если слияния ещё
-   нет в штампе — гнать смоук на preview свежего dist (`USE_PREVIEW=1`, порт 4173)
-   или запросить `stack_op` в отчёте тестировщика.
+   от main (штамп сборки — в подсказке логотипа, `__APP_BUILD__`); наблюдение
+   12.12.2026: образ `ai-harness-frontend:latest` собран 11.12.2026 08:07 — раньше
+   коммитов ветки AH-294 (12.12), значит фичи в бандле `:8088` нет. Real-smoke —
+   на preview свежего dist (`USE_PREVIEW=1`, порт 4173) либо после слияния и
+   пересборки живого образа (запросить `stack_op` в отчёте тестировщика).
 
 ## Карта AC → пункты чеклиста тестировщика
 
