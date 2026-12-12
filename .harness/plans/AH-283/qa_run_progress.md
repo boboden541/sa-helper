@@ -106,3 +106,13 @@ daemon.paused='true' (читается scheduler.py:92 каждый тик). Д�
   никогда (осиротевший task_run) — кандидат в дефект seed/отбора вне скоупа, лечилось SQL в
   песке (удалены story-строки матрицы + осиротевший run).
 - Отчёт этапа: .harness/plans/AH-283/qa_run_report.md
+
+## 13.12 — перепрогон: конфликт слияния разрешён
+- Merge main→task/AH-283 = 677349f; конфликтные hunks — scheduler.py (1) и ticks.py (1),
+  решение «обе стороны» (шаги main FNR_18/AH-286 + мой снапшот standing и 4 потребителя
+  заморозки). Детали — qa_run_report.md §9.
+- Среда: merge в этой worktree невозможен (.claude — симлинк, git «beyond a symbolic
+  link») — слияние в detached /tmp/ah283-mw, перенос reset'ом, materialize кроме .claude;
+  temp worktree удалена.
+- Регресс на слитом коде: daemon 239 passed, backend 403 passed (1-й прогон: тайминговый
+  флак test_preview_under_500ms — порознь 10/10, повтор зелёный), ruff All checks passed.
