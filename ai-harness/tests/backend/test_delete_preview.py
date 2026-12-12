@@ -631,6 +631,9 @@ async def test_preview_under_500ms_on_filled_db(client, session, actor_id, proje
     await _mk_relation(session, first, o_task, "do_after")
     await _mk_psi_checklist(session, o_story, [(1, first.id, None)])
     await session.commit()
+    # актуальная статистика после массовых вставок: без ANALYZE планировщик
+    # уходит в seq-scan и порог 500 мс (СТ §4.7.2.6) ломается на грязной БД
+    await session.execute(sa.text("ANALYZE task, chronicle, task_run, task_relation"))
 
     # прогрев (холодный старт: компиляция плана, кэши соединения) не входит
     # в замер — под нагрузкой живого конвейера холодный запрос шумит в разы
