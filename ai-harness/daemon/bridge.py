@@ -31,6 +31,8 @@ log = logging.getLogger("daemon")
 MODEL_PREFIX = "har-"
 CONFIG_PATH = os.getenv("BRIDGE_CONFIG_PATH", "/app/bridge-config/config.yaml")
 BRIDGE_CONTAINER = os.getenv("BRIDGE_CONTAINER", "ai-harness-litellm")
+# живая БД: только её демон управляет мостом (FNR_18 — см. docstring sync_bridge)
+LIVE_DB = os.getenv("DAEMON_LIVE_DB", "ai_harness")
 
 
 def render_config(rows: list[tuple[str, str, str, str]]) -> str:
@@ -69,7 +71,18 @@ async def sync_bridge(session: AsyncSession) -> str | None:
 
     Хэш в app_setting обновляется ТОЛЬКО после успешного рестарта: упавший
     рестарт оставит хэш старым — следующий тик повторит (сайдкар жив, конфиг
-    свежий на диске, но процесс не перечитал)."""
+    свежий на диске, но процесс не перечитал).
+
+    ТОЛЬКО ЖИВАЯ БАЗА (FNR_18, инцидент 13.12: веточный/песочный демон —
+    python-процесс с env песка или наследованным env тестировщика — своим
+    bridge-тиком рестартовал ЖИВОЙ сайдкар ai-harness-litellm, гася сессии
+    живого конвейера). Веточные и песочные демоны (их БД != ai_harness)
+    синхронизацию моста не выполняют вовсе."""
+    dbname = (
+        await session.execute(sa.text("SELECT current_database()"))
+    ).scalar_one()
+    if dbname != LIVE_DB:
+        return None
     conns = (
         (await session.execute(sa.select(Connection).where(Connection.protocol == "openai")))
         .scalars()
@@ -77,10 +90,14 @@ async def sync_bridge(session: AsyncSession) -> str | None:
     )
     from usecase.settings.connections import get_decrypted_token
 
-    rows = [
-        (str(c.id), c.url or "", c.model or "", await get_decrypted_token(session, c))
-        for c in conns
-    ]
+    rows = []
+    for c in conns:
+        try:
+            token = await get_decrypted_token(session, c)
+        except Exception as err:  # noqa: BLE001 — один битый токен не роняет мост
+            log.warning("мост LiteLLM: нечитаемый токен подключения %s (%s)", c.name, err)
+            continue
+        rows.append((str(c.id), c.url or "", c.model or "", token))
     rendered = render_config(rows)
     digest = hashlib.sha256(rendered.encode()).hexdigest()
     stored = (
