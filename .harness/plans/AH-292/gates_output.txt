@@ -1,0 +1,33 @@
+# AH-292 — вывод гейтов ревью (2026-12-12T13:26Z, worktree task/AH-292)
+
+== ruff check ==
+All checks passed!
+== ruff format --check ==
+289 files already formatted
+== check_file_length ==
+OK: все файлы <= 800 строк (baseline: 0)
+eve.py строк: 800 (лимит 800)
+== check_status_literals ==
+OK: литеральных нарушений сверх baseline (1) нет
+== check_claude_content ==
+OK: контент .claude в порядке (26 скилов, 25 команд, доки синхронны)
+== pytest test_eve_pause.py (GREEN, код ветки) ==
+6 passed in 1.45s
+== pytest test_eve_pause.py (RED на коде a822b68 — подмена eve.py/eve_agent.py, восстановлено) ==
+6 failed in 1.30s (все 6 тестов падают на старом коде — не фиктивные)
+== pytest tests (полный регресс) ==
+638 passed, 1 warning in 58.14s
+
+== git diff --stat a822b68...HEAD (объём дифа: границы задачи) ==
+ .harness/plans/AH-292/dev_report.md                |  69 ++++
+ .harness/plans/AH-292/dossier.md                   | 147 +++++++
+ .harness/plans/AH-292/gates_output.txt             |  19 +
+ .harness/plans/AH-292/plan.md                      |  75 ++++
+ .harness/plans/AH-292/review_findings.md           | 100 +++++
+ .harness/plans/AH-292/review_prep.md               |  61 +++
+ .harness/plans/AH-292/review_report.md             | 127 ++++++
+ ai-harness/CHANGELOG.md                            |  29 ++
+ ai-harness/backend/src/usecase/assistant/eve.py    |  76 +++-
+ .../backend/src/usecase/assistant/eve_agent.py     | 170 +++++---
+ ai-harness/tests/backend/test_eve_pause.py         | 428 +++++++++++++++++++++
+ 11 files changed, 1243 insertions(+), 58 deletions(-)
