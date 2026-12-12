@@ -99,6 +99,7 @@ class LaunchMixin:
                         TaskRun.attempt_no,
                         TaskRun.outcome,
                         TaskRun.status_key,
+                        TaskRun.reason_code,
                     )
                     .where(
                         TaskRun.task_id.in_([row.Task.id for row in rows]),
@@ -148,8 +149,13 @@ class LaunchMixin:
                         sa.or_(
                             _TR.reason_code.is_(None),
                             # timeout_start не сжигает попытку (reports.py) —
-                            # и бюджет прогонов задачи его не считает
-                            _TR.reason_code.notin_(("soft_turns", "stale_status", "timeout_start")),
+                            # и бюджет прогонов задачи его не считает;
+                            # handoff/paused (передача работы, СТ §4.4.1) тоже
+                            # вне бюджета: 10 остановок паузой — не «цикл не
+                            # сходится», ни warning, ни RUN_LIMIT (AH-290)
+                            _TR.reason_code.notin_(
+                                ("soft_turns", "stale_status", "timeout_start", "handoff", "paused")
+                            ),
                         ),
                         sa.or_(_T.runs_reset_at.is_(None), _TR.started_at > _T.runs_reset_at),
                     )
@@ -223,6 +229,34 @@ class LaunchMixin:
                 ):
                     continue
                 ready.append((task, type_key, uid, "parallel" if parallel else "replacement", _p))
+
+        # СТ FNR_17 §4.4.1 (AH-290): повторное чтение пауз между отбором и
+        # циклом запусков — снапшот тика мог устареть, пока шёл отбор; пауза,
+        # поставленная после снапшота, запусков не даёт и резервов не
+        # занимается. Полный снапшот НЕ перечитывается (одно состояние на тик
+        # — СТ §4.2.2.2.1, задержка path-состояния ≤ 1 тик сохраняется):
+        # читаются только флаги пауз.
+        paused_again = (
+            await session.execute(
+                sa.text("SELECT value FROM app_setting WHERE key = 'daemon.paused'")
+            )
+        ).scalar_one_or_none()
+        if paused_again == "true":
+            return 0
+        cand_projects = {item[0].project_id for item in ready if item[0].project_id is not None}
+        paused_projects: set = set()
+        if cand_projects:
+            paused_projects = set(
+                (
+                    await session.execute(
+                        sa.select(Project.id).where(
+                            Project.id.in_(cand_projects), Project.paused.is_(True)
+                        )
+                    )
+                ).scalars()
+            )
+            if paused_projects:
+                ready = [item for item in ready if item[0].project_id not in paused_projects]
 
         # правило очереди по зависимостям (решение владельца 29.10.2026):
         # приоритет → сперва задачи, которые сами разблокируют других
