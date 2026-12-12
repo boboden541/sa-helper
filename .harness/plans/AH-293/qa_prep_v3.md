@@ -25,7 +25,9 @@
 ## 2. №19 — подъём стенда (сценарий A — штатный; B — если реестр-чистка сняла контейнеры)
 
 **Сценарий A (текущее состояние: backend/daemon живы):** поднять ТОЛЬКО отсутствующие
-postgres+litellm скриптом `bash .harness/plans/AH-293/qa/round3_setup.sh` (его `run_if_absent`
+postgres+litellm скриптом `bash .harness/plans/AH-293/qa/round3_setup.sh` (скрипт раунда 3,
+закоммичен в досье ветки этим раундом — раньше жил одной незакоммиченной копией в досье
+главного чекаута; его `run_if_absent`
 пропускает существующие backend/daemon, создаёт postgres на томе `pgdata` и litellm на томе
 `bridge`, дождётся healthy, проверит backend healthz, напечатает состояние БД и pipeline-status).
 НЕ запускать голый `HARNESS_SANDBOX_PROJECT=harness-ah293 scripts/sandbox.sh up` (факт 1).
