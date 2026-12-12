@@ -89,7 +89,7 @@ ASK_DEFAULT: tuple[str, ...] = (
     r"^pip3?\s+uninstall\b",
     r"^(npm|pnpm|yarn)\s+(unpublish|deprecate|owner)\b",
     r"^(psql|mysql|mongo|mongosh|redis-cli)\b",
-    r"^(eval|exec|source)\b",
+    r"^(eval|exec)\b",
     r"^git\s+gc\b",
     r"^git\s+filter-(branch|repo)\b",
     r"^git\s+reflog\s+expire\b",
@@ -97,6 +97,14 @@ ASK_DEFAULT: tuple[str, ...] = (
 
 # «скачать и выполнить» — отказ без вариантов
 _CURL_PIPE_SHELL = re.compile(r"^(curl|wget)\b.*\|\s*(ba|z|da)?sh\b", re.S)
+
+# запись/админ в БД через клиентские утилиты — вопрос человеку; SELECT,
+# инроспекция information_schema и чтение — свободны (принцип согласий)
+_DB_WRITE_RE = re.compile(
+    r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|GRANT|REVOKE|COPY|"
+    r"VACUUM|REINDEX|pg_terminate_backend|pg_reload_conf|pg_drop|pg_resetwal)\b",
+    re.IGNORECASE,
+)
 
 _WRAPPERS = {"nohup", "time", "nice", "env", "command"}
 _ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=\S*\s+")
@@ -413,6 +421,14 @@ def classify_simple(
         if any(t in ("main", "master", "refs/heads/main", "refs/heads/master") for t in targets):
             return REFUSE, "публикация основной ветки — не агентское решение"
         return REFUSE, "пуш выполняет владелец — агенты держат ветки задач локально"
+    # DB-клиенты (принцип согласий 13.12.2026: чтение — свободно, запись —
+    # вопрос человеку): инроспекция схем и SELECT — рутина QA-проб; запись,
+    # DDL и админ-функции — сознательное действие. Живая БД не выделяется
+    # портом: запись в ЛЮБУЮ базу агент делает осознанно.
+    if program in ("psql", "mysql", "mongosh", "redis-cli"):
+        if _DB_WRITE_RE.search(body):
+            return ASK, f"{program}: запись/админ в БД — нужно согласие человека"
+        return ALLOW, ""
     for pattern in ask:
         if re.search(pattern, body):
             return ASK, f"{program}: рискованная команда — нужно согласие человека"
