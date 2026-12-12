@@ -157,11 +157,21 @@ test('нет связи после успешного ответа: число �
 })
 
 test('подтверждение называет N и M; после ответа кнопка сразу «пауза» (мок)', async ({ page }) => {
-  await mockStatus(page, { activeRuns: 2, stopGraceSeconds: 180 })
-  await page.route('**/api/v1/pipeline-pause', (route) => route.fulfill({
+  // мок — согласованный мини-сервер: GET переключается после POST (QA-находка 1,
+  // AH-293). Прибитый GET отвечал stale-paused:false и перечитанным refresh
+  // гасил мгновенный «пауза» из ответа POST — тест флаковал в полном прогоне
+  let paused = false
+  await page.route('**/api/v1/pipeline-status', (route) => route.fulfill({
     contentType: 'application/json',
-    body: JSON.stringify({ ok: true, paused: true, stopRequested: 2 }),
+    body: JSON.stringify(status({ paused, activeRuns: 2, stopGraceSeconds: 180 })),
   }))
+  await page.route('**/api/v1/pipeline-pause', (route) => {
+    paused = true // сервер теперь в паузе — перечитанный GET отвечает тем же
+    return route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({ ok: true, paused: true, stopRequested: 2 }),
+    })
+  })
   let dialogText = ''
   page.on('dialog', (dialog) => { dialogText = dialog.message(); void dialog.accept() })
   await page.goto(`${BASE}/#board`)
@@ -175,11 +185,19 @@ test('подтверждение называет N и M; после ответ�
 })
 
 test('снятие паузы предупреждает, что паузы проектов останутся (мок)', async ({ page }) => {
-  await mockStatus(page, { paused: true, activeRuns: 0 })
-  await page.route('**/api/v1/pipeline-pause', (route) => route.fulfill({
+  // мок — согласованный мини-сервер: GET переключается после POST (QA-находка 1)
+  let paused = true
+  await page.route('**/api/v1/pipeline-status', (route) => route.fulfill({
     contentType: 'application/json',
-    body: JSON.stringify({ ok: true, paused: false, stopRequested: 0 }),
+    body: JSON.stringify(status({ paused, activeRuns: 0 })),
   }))
+  await page.route('**/api/v1/pipeline-pause', (route) => {
+    paused = false // пауза снята — перечитанный GET отвечает тем же
+    return route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({ ok: true, paused: false, stopRequested: 0 }),
+    })
+  })
   let dialogText = ''
   page.on('dialog', (dialog) => { dialogText = dialog.message(); void dialog.accept() })
   await page.goto(`${BASE}/#board`)
