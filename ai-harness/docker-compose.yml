@@ -125,7 +125,9 @@ services:
       LITELLM_URL: http://litellm:4000
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-harness-bridge}
       BRIDGE_CONFIG_PATH: /app/bridge-config/config.yaml
-      BRIDGE_CONTAINER: ai-harness-litellm
+      # мост LiteLLM для openai-подключений (Шаг 1 мультипротокола)
+      # имя параметризовано (FNR_18 4.3.1): песочный демон с дефолтом рестартовал бы ЖИВОЙ сайдкар (найдено QA AH-303 13.12)
+      BRIDGE_CONTAINER: ${AH_BRIDGE_CNAME:-ai-harness-litellm}
     # см. комментарий у backend: агенту нужен живой DNS до провайдера
     dns:
       - ${CONTAINER_DNS:-8.8.8.8}
