@@ -18,21 +18,21 @@ router = APIRouter()
 
 @router.get("/activity/stream")
 async def activity_stream(actor: User = Depends(actor_snapshot)):
-    """SSE: задачи «агент работает сейчас» — индикаторы на доске, в списке, в шапке.
-    Каждые 2 с — снапшот (изменился → событие); через ~30 мин поток закрывается,
-    EventSource переподключается сам."""
+    """SSE: задачи «агент работает сейчас» — индикаторы на доске, в списке, в шапке
+    + состояния проектов (AH-295, СТ FNR_17 §5.2.1): пауза, остановка, путь строки
+    проекта в боковой панели. Каждые 2 с — снапшот (изменился → событие); через
+    ~30 мин поток закрывается, EventSource переподключается сам."""
     import asyncio
 
     from database import get_sessionmaker
     from fastapi.responses import StreamingResponse
-    from usecase.journal.live import activity_snapshot
+    from usecase.journal.live import activity_payload
 
     async def gen():
         last = ""
         for _ in range(900):
             async with get_sessionmaker()() as s:
-                items = await activity_snapshot(s)
-            payload = json.dumps({"tasks": items}, ensure_ascii=False)
+                payload = json.dumps(await activity_payload(s), ensure_ascii=False)
             if payload != last:
                 last = payload
                 yield f"data: {payload}\n\n"

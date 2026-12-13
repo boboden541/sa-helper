@@ -20,7 +20,9 @@ from daemon.scheduler.helpers import _chronicle, _retry_at_from_run
 
 
 class LaunchMixin:
-    async def _launch_ready(self, session: AsyncSession, cfg: dict[str, str]) -> int:
+    async def _launch_ready(
+        self, session: AsyncSession, cfg: dict[str, str], standing: dict | None = None
+    ) -> int:
         # рубильник конвейера (решение владельца 26.10.2026): на паузе новых агентов не запускаем
         paused = (
             await session.execute(
@@ -29,6 +31,13 @@ class LaunchMixin:
         ).scalar_one_or_none()
         if paused == "true":
             return 0
+        if standing is None:
+            # прямые вызовы (тесты, прежние точки) читают снапшот сами;
+            # в tick() снапшот передаётся — одно состояние на весь тик
+            # (СТ FNR_17 §4.2.2.2.1)
+            from repository.project_queries import project_conveyor_states
+
+            standing = await project_conveyor_states(session)
         now = dt.datetime.now(dt.timezone.utc)
         # reserved_by НЕ фильтруем в SQL: параллельные задачи живут с пустым
         # reserved_by при активных прогонах; эксклюзивный резерв отсеивается
@@ -90,6 +99,7 @@ class LaunchMixin:
                         TaskRun.attempt_no,
                         TaskRun.outcome,
                         TaskRun.status_key,
+                        TaskRun.reason_code,
                     )
                     .where(
                         TaskRun.task_id.in_([row.Task.id for row in rows]),
@@ -139,8 +149,13 @@ class LaunchMixin:
                         sa.or_(
                             _TR.reason_code.is_(None),
                             # timeout_start не сжигает попытку (reports.py) —
-                            # и бюджет прогонов задачи его не считает
-                            _TR.reason_code.notin_(("soft_turns", "stale_status", "timeout_start")),
+                            # и бюджет прогонов задачи его не считает;
+                            # handoff/paused (передача работы, СТ §4.4.1) тоже
+                            # вне бюджета: 10 остановок паузой — не «цикл не
+                            # сходится», ни warning, ни RUN_LIMIT (AH-290)
+                            _TR.reason_code.notin_(
+                                ("soft_turns", "stale_status", "timeout_start", "handoff", "paused")
+                            ),
                         ),
                         sa.or_(_T.runs_reset_at.is_(None), _TR.started_at > _T.runs_reset_at),
                     )
@@ -167,6 +182,15 @@ class LaunchMixin:
         for row in rows:
             task = row.Task
             type_key = row.type_key
+            # Отбор кандидатов (СТ FNR_17 §4.2.2.2.2): запуск заблокирован
+            # «стоящим» проектом (пауза, архив, путь missing/readonly — единый
+            # расчёт 4.1.2) — задача не доходит до лимитов, автоблокировки
+            # цикла запусков и резерва: попытка не списывается, хроника не
+            # пишется, резерв не занимается. Пропуск ДО ready.append. Задача
+            # без проекта (project_id NULL) в снапшоте не значится — как раньше.
+            st = standing.get(task.project_id)
+            if st is not None and st.state.blocked:
+                continue
             if task.reserved_by is not None:
                 continue  # эксклюзивный резерв держит другая копия демона — не трогаем
             agent_rows = assignments.get((str(task.task_type_id), task.status_key))
@@ -205,6 +229,34 @@ class LaunchMixin:
                 ):
                     continue
                 ready.append((task, type_key, uid, "parallel" if parallel else "replacement", _p))
+
+        # СТ FNR_17 §4.4.1 (AH-290): повторное чтение пауз между отбором и
+        # циклом запусков — снапшот тика мог устареть, пока шёл отбор; пауза,
+        # поставленная после снапшота, запусков не даёт и резервов не
+        # занимается. Полный снапшот НЕ перечитывается (одно состояние на тик
+        # — СТ §4.2.2.2.1, задержка path-состояния ≤ 1 тик сохраняется):
+        # читаются только флаги пауз.
+        paused_again = (
+            await session.execute(
+                sa.text("SELECT value FROM app_setting WHERE key = 'daemon.paused'")
+            )
+        ).scalar_one_or_none()
+        if paused_again == "true":
+            return 0
+        cand_projects = {item[0].project_id for item in ready if item[0].project_id is not None}
+        paused_projects: set = set()
+        if cand_projects:
+            paused_projects = set(
+                (
+                    await session.execute(
+                        sa.select(Project.id).where(
+                            Project.id.in_(cand_projects), Project.paused.is_(True)
+                        )
+                    )
+                ).scalars()
+            )
+            if paused_projects:
+                ready = [item for item in ready if item[0].project_id not in paused_projects]
 
         # правило очереди по зависимостям (решение владельца 29.10.2026):
         # приоритет → сперва задачи, которые сами разблокируют других
@@ -386,7 +438,20 @@ class LaunchMixin:
             }
 
             async def _go(task=task, agent_id=agent_id, status_key=task.status_key, run_id=run_id):
-                await self._run_task(task.code, agent_id, status_key, cfg, run_id)
+                try:
+                    await self._run_task(task.code, agent_id, status_key, cfg, run_id)
+                finally:
+                    # AH-305 (инцидент 11.12.2026): слот освобождает уровень
+                    # посадки — ЛЮБОЙ исход прогона (успех, Exception,
+                    # CancelledError/BaseException) вычищает _active/_runs.
+                    # Раньше чистка жила только внутри _run_task (часть — внутри
+                    # except Exception): отмена в фазе подготовки оставляла
+                    # запись навсегда, len(_active) >= max_parallel глушал
+                    # очередь молча (break без лога ниже), лечилось только
+                    # рестартом контейнера. Внутренние finally _run_task не
+                    # удаляются — они несут release_reservation/_mark_stopped_at
+                    self._active.pop(run_id, None)
+                    self._runs.pop(run_id, None)
 
             self._active[run_id] = asyncio.create_task(_go())
             launched += 1

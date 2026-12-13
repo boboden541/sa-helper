@@ -33,32 +33,39 @@ async def reserve_task(
     now = dt.datetime.now(dt.timezone.utc)
     if mode == "parallel":
         # свой прогон на агента; двойное взятие того же агента ловит
-        # частичный индекс uq_task_run_active (task_id, agent_id)
+        # частичный индекс uq_task_run_active (task_id, agent_id).
+        # Savepoint (AH-303): сессия здесь ОБЩАЯ на весь тик — rollback целиком
+        # инвалидирует загруженные стоп-шагом/launch-циклом ORM-объекты, и
+        # следующий синхронный доступ к ним даёт MissingGreenlet (падал тик).
+        # Откатывается только savepoint; IntegrityError — гонка проиграна.
         try:
-            run = TaskRun(
-                task_id=task_id, agent_id=agent_id, status_key=status_key, attempt_no=attempt_no
-            )
-            session.add(run)
-            await session.execute(
-                sa.update(Task)
-                .where(Task.id == task_id, Task.status_key == status_key)
-                .values(heartbeat_at=now)
-            )
-            await session.commit()
+            async with session.begin_nested():
+                run = TaskRun(
+                    task_id=task_id, agent_id=agent_id, status_key=status_key, attempt_no=attempt_no
+                )
+                session.add(run)
+                await session.flush()
+                await session.execute(
+                    sa.update(Task)
+                    .where(Task.id == task_id, Task.status_key == status_key)
+                    .values(heartbeat_at=now)
+                )
         except IntegrityError:
-            await session.rollback()
             return None
+        await session.commit()
         return str(run.id)
 
     # exclusive: условный UPDATE — физически исключает двойное взятие двумя
-    # копиями демона; проигравший получает rowcount=0
+    # копиями демона; проигравший получает rowcount=0.
+    # Без rollback (AH-303): UPDATE, не совпавший со строкой, грязных данных
+    # не оставляет, а rollback общей сессии тика expir'ит её объекты —
+    # далее MissingGreenlet на первом же чтении атрибута (QA AH-286).
     result = await session.execute(
         sa.update(Task)
         .where(Task.id == task_id, Task.reserved_by.is_(None), Task.status_key == status_key)
         .values(reserved_by=agent_id, reserved_at=now, heartbeat_at=now)
     )
     if result.rowcount != 1:
-        await session.rollback()
         return None
     run = TaskRun(task_id=task_id, agent_id=agent_id, status_key=status_key, attempt_no=attempt_no)
     session.add(run)
@@ -109,7 +116,14 @@ async def release_reservation(
     await session.execute(
         sa.update(TaskRun)
         # run_id бывает и str, и asyncpg-UUID (тесты/вызовы демона) — приводим
-        .where(TaskRun.id == (run_id if isinstance(run_id, uuid.UUID) else uuid.UUID(str(run_id))))
+        .where(
+            TaskRun.id == (run_id if isinstance(run_id, uuid.UUID) else uuid.UUID(str(run_id))),
+            # гвард AH-290 (AC-4.4.1.3): прогон, уже закрытый без нас (ручной
+            # перехват ФТ-ah-32, свип), не перезаписывается — исход/время/код
+            # закрытого прогона остаются как были; повторное освобождение
+            # становится идемпотентным no-op вместо порчи истории
+            TaskRun.finished_at.is_(None),
+        )
         .values(finished_at=now, outcome=outcome, detail=detail, reason_code=reason_code)
     )
     # резерв задачи снимаем только когда активных прогонов не осталось

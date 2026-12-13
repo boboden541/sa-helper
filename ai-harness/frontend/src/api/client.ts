@@ -116,6 +116,34 @@ export interface PipelineStatus {
   projects: PipelineProjectState[]
 }
 
+// Проект: строка GET /api/v1/projects — состояние конвейера читается из базы
+// (СТ FNR_17 §4.5.2.5); поля паузы пишет POST /projects/{id}/pause (AH-284)
+export interface ProjectInfo {
+  id: string
+  name: string
+  mnemonic: string
+  isArchived: boolean
+  openCount?: number
+  isPaused?: boolean
+  pausedAt?: string | null
+  pausedBy?: string | null       // имя автора; учётная запись удалена → null (SET NULL)
+  pauseReason?: string | null
+  pathStatus?: string | null     // ok | missing | readonly | unknown
+  pathDetail?: string | null
+}
+
+// Живое состояние проекта: раздел projects потока /api/v1/activity/stream (AH-295)
+// и тот же состав в GET /api/v1/pipeline-status (§4.5.2) — слияние на клиенте
+export interface ProjectConveyorState {
+  mnemonic: string
+  name?: string
+  paused: boolean
+  stopping: boolean
+  pathStatus: string
+  pathDetail: string | null
+  pathCheckedAt: string | null
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     headers: { 'Content-Type': 'application/json' },
@@ -241,6 +269,8 @@ export const api = {
     request<{ ok: boolean; paused: boolean; stopRequested: number }>('/api/v1/pipeline-pause', {
       method: 'POST', body: JSON.stringify({ paused, reason: reason || null }),
     }),
+  // полный контракт GET /pipeline-status (AH-285): PipelineStatus — надмножество
+  // инлайн-типа каркаса, состав PipelineProjectState совместим с ProjectConveyorState
   pipelineStatus: () => request<PipelineStatus>('/api/v1/pipeline-status'),
   queue: () => request<{ working: { code: string; status: string; agent: string; minutes?: number }[]; waiting: { code: string; status: string; attempts: number }[]; blocked: { code: string; reason: string }[] }>('/api/v1/queue'),
   pipelineHealth: (hours = 24) =>
@@ -254,7 +284,13 @@ export const api = {
       top_waste_tasks: { code: string; runs: number; tokens: number }[];
       alerts: { code: string; message: string }[];
     }>(`/api/v1/pipeline-health?hours=${hours}`),
-  projects: () => request<{ id: string; name: string; mnemonic: string; isArchived: boolean; openCount?: number }[]>('/api/v1/projects'),
+  projects: () => request<ProjectInfo[]>('/api/v1/projects'),
+  projectPause: (id: string, paused: boolean) =>
+    // пауза строки проекта — одно нажатие, причина не запрашивается (СТ FNR_17 §5.2.1);
+    // stopRequested — число агентов к остановке для тоста (AH-284)
+    request<{ ok: boolean; paused: boolean; stopRequested: number }>(
+      `/api/v1/projects/${id}/pause`, { method: 'POST', body: JSON.stringify({ paused, reason: null }) },
+    ),
   flow: (typeKey: string) =>
     request<{ version: number; isPublished: boolean; statuses: { key: string; label: string; aliasColumnId: string; gate?: string; stageDesc?: string; entry: boolean; terminal: boolean; blocking: boolean }[]; transitions: { from: string; to: string; runner: string; display: string; rule?: string }[] }>(
       `/api/v1/flows/${typeKey}`),
