@@ -1,4 +1,88 @@
-# AH-294 — отчёт этапа «В работе» v3 (доработка после оборванного тестирования)
+# AH-294 — отчёт этапа «В работе» v4 (разрешение конфликта слияния с main, диагностика сборки песка)
+
+Дата: 13.12.2026 · Разработчик · Ветка task/AH-294 @ 2aa74b8 (merge main → ветка).
+Код фичи (frontend) не менялся относительно одобренного ревью v2 (f0ff10e) — изменилась
+ТОЛЬКО интеграция: main принёс чужие слияния AH-305/AH-295/AH-284, конфликт решён
+объединением сторон (см. ниже).
+
+## Контекст прогона
+
+Автовозврат из «Заблокировано» (AUTO_UNBLOCK): блокеры AH-279/AH-282/AH-285 сняты.
+Демон не смог слить main в ветку — конфликт. Прогон тестировщика (раунд 4) оборван
+стоп-запросом на сборке образов `:ah-294r2`, причина «exit 2 на backend» осталась
+недиагностированной (unknown U-6935af9b). Этот прогон: разрешить конфликт, погнать
+гейты на объединённом коде, закрыть диагноз сборки.
+
+## Что сделано в этом прогоне
+
+1. **Слияние main → task/AH-294 выполнено и закоммичено (2aa74b8)**. Реальные конфликты —
+   в двух кодовых файлах фичи (демоновский список `.harness/plans/AH-294/*` не совпал):
+   `ai-harness/frontend/src/api/client.ts`, `ai-harness/frontend/src/app/App.tsx`.
+   Решение — объединение ОБОИХ сторон (чужие секции не выброшены):
+   - client.ts: интерфейсы `PipelineWarning`/`PipelineProject` (AH-294) соседствуют
+     с `ProjectInfo`/`ProjectConveyorState` (AH-295); `pipelineStatus()` →
+     `{ paused?, warnings: PipelineWarning[], projects?: PipelineProject[] }` —
+     состав AH-294 (name обязателен) точен для REST-ответа: backend
+     `usecase/settings/pipeline.py:98` всегда кладёт `"name": s.name`.
+   - App.tsx: live-машина AH-295 (loadProjects, liveStates, pauseSig, loadPipeline
+     с фолбэк-опросом ≤60 с, ProjectRow в сайдбаре) + механизм плашек/уведомлений
+     AH-294 (типизация PipelineWarning, state pipelineProjects, projectsByName,
+     NotifRow, WarnBar). `projCounts` удалён main-версией — счётчики переехали в
+     ProjectInfo/ProjectRow (AH-295); ссылок на projCounts в файле не осталось.
+   - Каст `Boolean((r as { paused?: boolean }).paused)` заменён честным
+     `Boolean(r.paused)` — тип `paused?` пришёл из main.
+2. **Гейты на объединённом HEAD (2aa74b8)**: npm test 152/152 (21 файл — добавились
+   тесты AH-295 projectRow), точечно warnings.test.tsx 13/13, eslint 0 проблем,
+   vite build ok (tsc -b && vite build). Бэкенд main по-прежнему отдаёт
+   kind/level/goto/project/techDetail (pipeline.py:64-82) — контракт плашки цел.
+3. **U-6935af9b закрыт — «exit 2 на backend» оказался ошибкой атрибуции**: логи
+   сборки 13.12 09:03 (/tmp/ah294r2-backend-build.log, /tmp/ah294r2-frontend-build.log)
+   заканчиваются «Successfully built/Successfully tagged» для ОБОИХ образов
+   backend:ah-294r2 и frontend:ah-294r2. Exit 2 дал образ ДЕМОНА:
+   `/tmp/ah294r2-daemon-build.log` — `pip._vendor.urllib3.exceptions.ReadTimeoutError`
+   на files.pythonhosted.org в шаге `pip install --no-cache-dir .` (Dockerfile.daemon,
+   шаг 12/14) — сетевой таймаут PyPI, дефекта кода нет. Ретрай сборки daemon из
+   объединённого HEAD (2aa74b8) с тем же тегом `:ah-294r2` — успешен (см. Верификация).
+4. **AH-306 проверен по API** (GET /api/v1/tasks/AH-306, 13.12): statusKey `in_testing`
+   — фикс разрабатывается и тестируется, но в main его ещё нет; в дереве ветки resolve
+   демона прежний — только `missing|readonly → ok`
+   (ai-harness/daemon/scheduler/ticks.py:403, комментарий 352-353), переход unknown→ok
+   по-прежнему пропускается. → №12 остаётся failed «ожидает AH-306», №18б
+   неисполним (как и решено в qa_prep v2 / раунде 4).
+
+## Реализованные изменения
+
+- Merge-коммит 2aa74b8: разрешение конфликтов client.ts + App.tsx (объединение сторон,
+  см. п.1); остальное — авто-слияние чужих изменений AH-305/AH-295/AH-284 из main.
+- Изменённые файлы прогона: `.harness/plans/AH-294/dev_report.md` (v4), дубль в главном
+  чекауте. Код фичи по существу (заголовки по kind, техблок, кнопка, клики уведомлений)
+  не менялся — дифф с одобренного ревью в `app/warnings.tsx` и тестах пуст.
+- Ресурсы: образы `:ah-294r2` (backend/frontend — из оборванного раунда 4; daemon —
+  пересобран этим прогоном) зарегистрированы resource_register {kind: image}.
+
+## Верификация
+
+- npm test 152/152 (21 файл), warnings.test.tsx 13/13, eslint чисто, build ok — на HEAD
+  2aa74b8 (прогон 13.12 09:29).
+- Логи сборки: /tmp/ah294r2-backend-build.log (tail: Successfully tagged
+  ai-harness-backend:ah-294r2), /tmp/ah294r2-frontend-build.log (аналогично),
+  /tmp/ah294r2-daemon-build.log (tail: ReadTimeoutError files.pythonhosted.org →
+  «returned a non-zero code: 2»), /tmp/ah294r2-daemon-build2.log (ретрай: Successfully
+  tagged ai-harness-daemon:ah-294r2).
+- docker images: ai-harness-backend:ah-294r2, ai-harness-frontend:ah-294r2,
+  ai-harness-daemon:ah-294r2 — тройка песка готова из дерева ветки.
+
+## Переход
+
+Предлагаю review_ready: конфликт слияния разрешён, гейты на объединённом HEAD зелёные,
+изменения интеграции сосредоточены в 2 кодовых файлах (дельта-ревью по образцу v4:
+проверить объединение сторон и отсутствие чужих изменений в диффе задачи).
+Тестирование: №18а (регресс плашек на HEAD + собранная тройка образов :ah-294r2) —
+после ревью; №12/№18б — ожидает AH-306 (in_testing, фикса в main ещё нет).
+
+---
+
+## Архив: отчёт v3 (12.12.2026)
 
 Дата: 12.12.2026 · Разработчик · Ветка task/AH-294 @ 3e75e86 (auto-sync main→ветка). Код фичи не менялся с f0ff10e (dev_report v2, ревью APPROVED e1461c3).
 
