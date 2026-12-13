@@ -2,6 +2,9 @@
 // /api/v1/activity/stream на всё приложение — доска, список, шапка карточки
 // показывают «агент работает» и счётчик токенов (например «1300К»).
 // Fallback: поллинг /api/v1/queue, если поток недоступен.
+// AH-295: тот же поток приносит раздел projects — состояния проектов для строк
+// боковой панели (пауза/остановка/путь) ≤2 с, второй SSE-связи не заводится;
+// при мёртвом потоке состояния доносит опрос /pipeline-status в App (≤60 с).
 
 export interface LiveTask {
   code: string
@@ -15,14 +18,24 @@ export interface LiveTask {
   total: number
 }
 
+import type { ProjectConveyorState } from '../api/client'
+
+export type LiveProject = ProjectConveyorState
+
 type Listener = () => void
 const listeners = new Set<Listener>()
 let snapshot: Record<string, LiveTask> = {}
+let projectSnapshot: LiveProject[] = []
 
 function apply(tasks: LiveTask[]) {
   const next: Record<string, LiveTask> = {}
   for (const t of tasks) next[t.code] = t
   snapshot = next
+  listeners.forEach((fn) => fn())
+}
+
+function applyProjects(projects: LiveProject[]) {
+  projectSnapshot = projects
   listeners.forEach((fn) => fn())
 }
 
@@ -51,7 +64,11 @@ function start() {
     es.onopen = () => { listeners.forEach((fn) => fn()) }
     es.onmessage = (e) => {
       try {
-        apply((JSON.parse(e.data) as { tasks: LiveTask[] }).tasks)
+        // AH-295: раздел projects аддитивен — сообщение без него (старый бэкенд)
+        // не сбрасывает состояния проектов; потребители .tasks не затронуты
+        const d = JSON.parse(e.data) as { tasks?: LiveTask[]; projects?: LiveProject[] }
+        apply(d.tasks ?? [])
+        if (Array.isArray(d.projects)) applyProjects(d.projects)
       } catch { /* keep-alive */ }
     }
     es.onerror = () => {
@@ -80,6 +97,11 @@ export function subscribeLive(fn: Listener): () => void {
 
 export function currentLive(): Record<string, LiveTask> {
   return snapshot
+}
+
+/** Состояния проектов из последнего сообщения потока (строки боковой панели). */
+export function currentLiveProjects(): LiveProject[] {
+  return projectSnapshot
 }
 
 export function liveTask(code: string): LiveTask | null {

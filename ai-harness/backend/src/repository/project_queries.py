@@ -54,3 +54,30 @@ async def project_conveyor_states(
         )
         for row in rows
     }
+
+
+async def stopping_project_ids(session: AsyncSession) -> set[uuid.UUID]:
+    """Проекты с остановкой в ходе (СТ FNR_17 §5.2.1): есть незавершённый
+    не-чат прогон с запросом на остановку. Один запрос на все проекты —
+    источник истины один для ответа 4.5.2 (pipeline.status) и для снапшота
+    потока событий (AH-295): значок остановки в строке проекта и поле
+    stoppingRuns не должны расходиться.
+    """
+    from repository.models import Task, TaskRun, User
+
+    return set(
+        (
+            await session.execute(
+                sa.select(Task.project_id)
+                .select_from(TaskRun)
+                .join(Task, Task.id == TaskRun.task_id)
+                .join(User, User.id == TaskRun.agent_id)
+                .where(
+                    TaskRun.finished_at.is_(None),
+                    TaskRun.stop_requested_at.is_not(None),
+                    User.is_chat_bot.is_(False),
+                )
+                .group_by(Task.project_id)
+            )
+        ).scalars()
+    )

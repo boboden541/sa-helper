@@ -52,6 +52,43 @@ async def activity_snapshot(session: AsyncSession) -> list[dict]:
     return [_item(run, code, title, agent, now) for run, code, title, agent in rows]
 
 
+async def project_states_snapshot(session: AsyncSession) -> list[dict]:
+    """Состояния не-архивных проектов для строки проекта (СТ FNR_17 §5.2.1, AH-295):
+    пауза, значок остановки и индикаторы пути. Данные — те же хранимые признаки,
+    что и у ответа 4.5.2 (project_conveyor_states — 1 SELECT + stopping-множество),
+    фильтр архива в Python (как pipeline.py); payload потока диффится целиком,
+    поэтому изменение паузы другой вкладкой доносится ≤2 с (AC-5.2.1.9).
+    """
+    from repository.project_queries import project_conveyor_states, stopping_project_ids
+
+    snapshots = await project_conveyor_states(session)
+    stopping = await stopping_project_ids(session)
+    active = sorted(
+        (s for s in snapshots.values() if not s.state.archived), key=lambda s: s.mnemonic
+    )
+    return [
+        {
+            "mnemonic": s.mnemonic,
+            "paused": s.state.paused,
+            "stopping": s.id in stopping,
+            "pathStatus": s.state.path_status,
+            "pathDetail": s.path_detail,
+            "pathCheckedAt": s.path_checked_at.isoformat() if s.path_checked_at else None,
+        }
+        for s in active
+    ]
+
+
+async def activity_payload(session: AsyncSession) -> dict:
+    """Payload потока GET /api/v1/activity/stream: задачи «агент работает сейчас»
+    + состояния проектов (аддитивный раздел — потребители live.ts читают только
+    .tasks, строка проекта добавляет .projects)."""
+    return {
+        "tasks": await activity_snapshot(session),
+        "projects": await project_states_snapshot(session),
+    }
+
+
 async def task_activity(session: AsyncSession, task_id) -> dict | None:
     """Активный прогон одной задачи (карточка, живая шапка и хроника)."""
     now = dt.datetime.now(dt.timezone.utc)

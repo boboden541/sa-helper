@@ -12,8 +12,8 @@ import datetime as dt
 
 import sqlalchemy as sa
 from domain.pipeline_state import daemon_alive, stop_grace_seconds
-from repository.models import AppSetting, Connection, Task, TaskRun, User
-from repository.project_queries import project_conveyor_states
+from repository.models import AppSetting, Connection, TaskRun, User
+from repository.project_queries import project_conveyor_states, stopping_project_ids
 from sqlalchemy.ext.asyncio import AsyncSession
 
 # Ключи демона, читаемые одним SELECT (НФТ §4.5.2.6: ≤6 запросов на вызов)
@@ -53,23 +53,9 @@ async def status(session: AsyncSession) -> dict:
             .where(TaskRun.finished_at.is_(None), User.is_chat_bot.is_(False))
         )
     ).one()
-    # проекты, у которых есть незавершённые не-чат прогоны с запросом на остановку
-    stopping_projects = set(
-        (
-            await session.execute(
-                sa.select(Task.project_id)
-                .select_from(TaskRun)
-                .join(Task, Task.id == TaskRun.task_id)
-                .join(User, User.id == TaskRun.agent_id)
-                .where(
-                    TaskRun.finished_at.is_(None),
-                    TaskRun.stop_requested_at.is_not(None),
-                    User.is_chat_bot.is_(False),
-                )
-                .group_by(Task.project_id)
-            )
-        ).scalars()
-    )
+    # проекты, у которых есть незавершённые не-чат прогоны с запросом на остановку —
+    # общий хелпер с снапшотом потока событий (AH-295), значки не расходятся с 4.5.2
+    stopping_projects = await stopping_project_ids(session)
 
     warnings: list[dict] = []
     if not active_connections:
