@@ -191,7 +191,9 @@ async def test_protected_when_auth_required(client, session):
 # ---------- проекты ----------
 
 
-async def test_project_lifecycle(session, actor_id, tmp_path):
+async def test_project_lifecycle(session, actor_id, tmp_path, monkeypatch):
+    # каталог экспорта сценария удаления (§4.7.3.2 п.12) — тестовый
+    monkeypatch.setenv("HARNESS_EXPORTS_DIR", str(tmp_path / "exports"))
     from usecase.settings.projects import (
         ProjectInput,
         create_project,
@@ -224,7 +226,17 @@ async def test_project_lifecycle(session, actor_id, tmp_path):
             ),
         )
 
-    await delete_project(session, p.id)
+    # удаление требует подтверждения мнемоникой (СТ FNR_17 §4.7.3.4, AH-300)
+    with pytest.raises(Exception, match="Для удаления введите мнемонику"):
+        await delete_project(session, p.id, actor_id=actor_id, actor_name="Алексей", confirm="ИНАЯ")
+    await delete_project(
+        session,
+        p.id,
+        actor_id=actor_id,
+        actor_name="Алексей",
+        confirm="zz",
+        acknowledge_cross_project=False,
+    )
     with pytest.raises(Exception, match="не переиспользуется"):
         await create_project(session, ProjectInput(name="Дубль", mnemonic="zz", path=str(target)))
 

@@ -16,6 +16,7 @@
 // (см. риски плана AH-185 §7). Протокол мыши — из column-dnd.spec.ts:86-100
 // (dnd-kit PointerSensor требует промежуточные pointermove ≥ 4px).
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test'
+import { archiveProject, cancelTask, createSandboxProject, createTask, type Sandbox } from './sandbox'
 
 const BASE = process.env.PLAYWRIGHT_BASE_URL ?? 'http://localhost:8088'
 
@@ -26,6 +27,13 @@ interface Card { code: string; statusKey: string }
 
 // слепок исходного порядка — заполняется в beforeAll, используется в afterAll
 let snapshot: Col[] = []
+// колонки, сдвинутые ЭТИМ файлом (AH-304): параллельный column-dnd.spec двигает
+// свой хвост доски — восстановление/проверка только СВОИХ сдвинутых колонок,
+// иначе два файла PATCH-ами слепка конфликтуют друг с другом
+let movedIds: string[] = []
+// своя песочница с отменёнными задачами (шаг 5): свежий сид песка задач не
+// создаёт — список отменённых обязан набираться своими карточками
+let sandbox: Sandbox | undefined
 
 async function aliasColumns(request: APIRequestContext): Promise<Col[]> {
   const res = await request.get(`${BASE}/api/v1/alias-columns`)
@@ -90,20 +98,32 @@ async function toggleEdit(page: Page): Promise<void> {
 test.beforeAll(async ({ request }) => {
   snapshot = await aliasColumns(request)
   expect(snapshot.length).toBeGreaterThan(3)
+  // своя отмена для шага 5 (AH-304): seed_dev задач не создаёт, отмена —
+  // ребро pending→canceled (runner: human) с комментарием (ФТ-FNR15-07)
+  sandbox = await createSandboxProject(request, 'песочница T6')
+  const code = await createTask(request, sandbox.mnemonic, {
+    type: 'common_task', title: 'E2E отмена T6 смоук', priority: 'low',
+  })
+  await cancelTask(request, code, 'данные для side-page отменённых (шаг 5 AC-T6-1)')
 })
 
 test.afterAll(async ({ request }) => {
-  // вернуть исходный порядок PATCH-ами по id и свериться со слепком (AC-T6-4)
-  if (!snapshot.length) return
-  for (const c of snapshot) {
+  // вернуть исходные позиции СВОИХ сдвинутых колонок PATCH-ами по id и
+  // сверить со слепком (AC-T6-4, в скоупе своих мутаций — AH-304)
+  await archiveProject(request, sandbox)
+  if (!movedIds.length) return
+  const byId = new Map(snapshot.map((c) => [c.id, c]))
+  for (const id of movedIds) {
+    const c = byId.get(id)
+    if (!c) continue
     // label обязателен в теле PATCH (схема AliasColumnIn: label: str, flow.py)
-    const res = await request.patch(`${BASE}/api/v1/alias-columns/${c.id}`,
+    const res = await request.patch(`${BASE}/api/v1/alias-columns/${id}`,
       { data: { label: c.label, position: c.position } })
     if (!res.ok()) throw new Error(`не вернуть позицию колонки ${c.label}: ${res.status()}`)
   }
-  const restored = await positionsOf(request, snapshot.map((c) => c.id))
-  expect(restored, 'после прогона порядок колонок исходный (AC-T6-4)')
-    .toEqual(Object.fromEntries(snapshot.map((c) => [c.id, c.position])))
+  const restored = await positionsOf(request, movedIds)
+  expect(restored, 'после прогона порядок своих колонок исходный (AC-T6-4)')
+    .toEqual(Object.fromEntries(movedIds.map((id) => [id, byId.get(id)!.position])))
 })
 
 test('AC-T6-1: фильтр колонок в правке → DnD → сохранение (reload) → свёрнутая «Отменено» → side-page → закрыть', async ({ page, request }) => {
@@ -138,6 +158,9 @@ test('AC-T6-1: фильтр колонок в правке → DnD → сохр�
   // --- 2. DnD заголовка (T3): 1-ю колонку на место 3-ей ---
   const fromId = bugOrder[0]
   const toId = bugOrder[2]
+  // сдвинутая тройка известна до drag-а (перестановка 1→3 двигает позиции 1..3):
+  // послеALL вернёт только их — параллельный column-dnd двигает свой хвост
+  movedIds = [fromId, bugOrder[1], toId]
   const from = page.locator(`.col-head.edit[data-col="${fromId}"]`)
   const to = page.locator(`.col-head.edit[data-col="${toId}"]`)
   // беречься за .colh-key (номер позиции): центр заголовка — input.colh-name,

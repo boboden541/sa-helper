@@ -9,15 +9,16 @@
 // данные и рестартуют бэкенд), поэтому проверки счётчика сверяются с
 // ПОВТОРНЫМ чтением API (expect.poll), а не с зафиксированным числом.
 //
-// AC-T5-7 (пустое состояние) — проект без отменённых выбирается по API
-// на момент прогона; мутаций для этого не нужно.
+// AC-T5-7 (пустое состояние) — СВОЙ пустой проект, созданный в beforeAll
+// (AH-304): сканирование живой БД «неархивный проект без отменённых» гонко
+// с параллельными файлами и на свежем сиде песка может не найти кандидата.
 
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test'
+import { archiveProject, cancelTask, createSandboxProject, createTask, deleteProject, type Sandbox } from './sandbox'
 
 const BASE = process.env.PLAYWRIGHT_BASE_URL ?? 'http://localhost:8088'
 
 interface Card { code: string; statusKey: string }
-interface ProjectRef { mnemonic: string; isArchived: boolean }
 
 async function apiJson(request: APIRequestContext, path: string): Promise<Record<string, unknown>> {
   const res = await request.get(BASE + path)
@@ -65,6 +66,34 @@ function plural(n: number): string {
 const collapsed = (page: Page) => page.locator('.board-grid > .col-collapsed')
 const canceledDrawer = (page: Page) =>
   page.locator('aside.drawer.show[aria-label="Отменённые задачи"]')
+
+// свои песочницы (AH-304): свежий сид песка задач не создаёт — счётчик
+// «Отменено» на доске обязан набираться СВОИМИ отменёнными задачами, а пустое
+// состояние T5-7 — СВОИМ проектом без задач
+let sandbox: Sandbox
+let empty: Sandbox
+
+test.beforeAll(async ({ request }) => {
+  sandbox = await createSandboxProject(request, 'песочница T5')
+  // три отменённых разных типов: счётчик колонки не зависит от фильтра типов,
+  // набор покрывает «Задачи»/«Баги»/«QA» — как на живом стенде
+  for (const [type, title] of [
+    ['common_task', 'E2E отмена T5 задача'],
+    ['bug', 'E2E отмена T5 баг'],
+    ['qa_task', 'E2E отмена T5 квест'],
+  ] as const) {
+    const code = await createTask(request, sandbox.mnemonic, { type, title, priority: 'low' })
+    await cancelTask(request, code, 'данные для свёрнутой колонки «Отменено»')
+  }
+  empty = await createSandboxProject(request, 'песочница T5 пустой проект')
+})
+
+test.afterAll(async ({ request }) => {
+  // уборка (AH-304): пустой проект — насовсем (DELETE проходит только без
+  // задач), с данными — в архив (проект с задачами удалить нельзя)
+  await deleteProject(request, empty)
+  await archiveProject(request, sandbox)
+})
 
 // На общем стенде бэкенд могут рестартовать параллельные прогоны: если реестр
 // /all-statuses не догрузился в окно рестарта, колонка не рисуется до
@@ -188,17 +217,11 @@ test('AC-T5-6: в «Правке доски» .col-collapsed нет, «Отме�
   expect(lastTrack).not.toBe('44px')
 })
 
-test('AC-T5-7: проект без отменённых — счётчик «0» и пустое состояние side-page', async ({ page, request }) => {
-  // проект без отменённых ищем по живому API (пиры создают задачи — фиксированный
-  // проект мог обзавестись canceled с момента написания теста)
-  const projects = (await apiJson(request, '/api/v1/projects')) as unknown as ProjectRef[]
-  let target = ''
-  for (const p of projects) {
-    if (p.isArchived) continue
-    if ((await canceledCards(request, p.mnemonic)).length === 0) { target = p.mnemonic; break }
-  }
-  expect(target, 'на стенде есть неархивный проект без отменённых').not.toBe('')
-  await page.locator('.side .proj', { hasText: target }).click()
+test('AC-T5-7: проект без отменённых — счётчик «0» и пустое состояние side-page', async ({ page }) => {
+  // свой пустой проект (AH-304): раньше «проект без отменённых» искался
+  // сканированием живого API — на свежем сиде кандидата нет, а на общем стенде
+  // поиск гонок с параллельными файлами (пиры создают canceled в любой момент)
+  await page.locator('.side .proj', { hasText: empty.mnemonic }).click()
   await expect(collapsed(page)).toBeVisible()
   await expect.poll(async () => Number(await collapsed(page).locator('.n').innerText()),
     { timeout: 15000 }).toBe(0)

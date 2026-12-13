@@ -169,16 +169,45 @@ async def projects_pause(
     )
 
 
+class ProjectDeleteIn(BaseModel):
+    """Тело удаления (СТ FNR_17 §4.7.3.4): confirm — мнемоника проекта
+    (регистр не учитывается), acknowledgeCrossProject — отметка обработки
+    межпроектных связей (обязательна при их наличии, иначе игнорируется)."""
+
+    confirm: str | None = None
+    acknowledgeCrossProject: bool | None = None
+    model_config = ConfigDict(extra="forbid")
+
+
 @router.delete("/projects/{project_id}")
 async def projects_delete(
-    project_id: str, session: AsyncSession = Depends(get_session), actor: User = Depends(get_actor)
+    project_id: str,
+    payload: ProjectDeleteIn | None = None,
+    session: AsyncSession = Depends(get_session),
+    actor: User = Depends(get_actor),
 ):
-
+    """Удаление проекта (СТ FNR_17 §4.7.3): остановка агентов (демон 4.3.1) →
+    экспорт среза в файл → каскадное удаление. Тело опционально в схеме:
+    отсутствие confirm проверяет сценарий — «нет подтверждения» отвечает 400
+    канона, а не 422 pydantic; DELETE без тела с мусорным UUID остаётся 400
+    (test_uuid_garbage_is_400_not_500). Коды: 400 — не UUID/не найден/
+    мнемоника; 409 — межпроектные связи без отметки; 500 — экспорт не записан
+    или откат посреди каскада; 503 — агенты не остановились за 75 с."""
     try:
-        await projects_uc.delete_project(session, uuid_or_400(project_id))
+        return await projects_uc.delete_project(
+            session,
+            uuid_or_400(project_id),
+            actor_id=actor.id,
+            actor_name=actor.name,
+            confirm=payload.confirm if payload is not None else None,
+            acknowledge_cross_project=(
+                bool(payload.acknowledgeCrossProject) if payload is not None else False
+            ),
+        )
     except DomainError as err:
-        raise ApiError(400, err.message)
-    return {"ok": True}
+        raise ApiError(400, err.message, tech=err.tech)
+    except projects_uc.ProjectDeleteError as err:
+        raise ApiError(err.status_code, err.message, tech=err.tech)
 
 
 @router.get("/projects/{project_id}/delete-preview")
