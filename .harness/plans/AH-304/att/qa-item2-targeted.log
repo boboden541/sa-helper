@@ -1,0 +1,13 @@
+
+Running 8 tests using 2 workers
+
+  ✓  1 e2e/collapsed-canceled.spec.ts:116:1 › AC-T5-1: при любом фильтре типов последний заголовок строки — .col-collapsed «Отменено» с data-col из реестра (406ms)
+  ✓  3 e2e/collapsed-canceled.spec.ts:133:1 › AC-T5-2: счётчик = числу отменённых в скоупе доски и не зависит от выбранного типа (242ms)
+  ✓  4 e2e/collapsed-canceled.spec.ts:152:1 › AC-T5-3: клик — side-page «Отменённые задачи» поверх доски, в списке только canceled (204ms)
+  ✓  5 e2e/collapsed-canceled.spec.ts:171:1 › AC-T5-4: закрытие по scrim и по кнопке возвращает доску без перезагрузки (304ms)
+  ✓  6 e2e/collapsed-canceled.spec.ts:191:1 › AC-T5-5: клик по коду в side-page — hash #<code>, side-page закрыт до открытия карточки (290ms)
+  ✓  7 e2e/collapsed-canceled.spec.ts:205:1 › AC-T5-6: в «Правке доски» .col-collapsed нет, «Отменено» — обычная колонка (241ms)
+  ✓  2 e2e/story-dnd.spec.ts:23:1 › DnD: карточка истории ходит по flow — «В работе» → «Готово к тестированию» (2.3s)
+  ✓  8 e2e/collapsed-canceled.spec.ts:220:1 › AC-T5-7: проект без отменённых — счётчик «0» и пустое состояние side-page (397ms)
+
+  8 passed (3.0s)
