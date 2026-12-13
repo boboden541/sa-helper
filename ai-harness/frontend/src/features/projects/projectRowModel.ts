@@ -25,6 +25,10 @@ export interface ProjectRowData {
   pathDetail: string | null
   pathCheckedAt: string | null
   stopping: boolean
+  // форма правки во вкладке «Проекты» (AH-301) — проходят сквозь слияние
+  path?: string
+  baseBranch?: string
+  description?: string | null
 }
 
 export function mergeProjectStates(
@@ -48,6 +52,9 @@ export function mergeProjectStates(
       pathDetail: lv ? (lv.pathDetail ?? null) : (r.pathDetail ?? null),
       pathCheckedAt: lv ? (lv.pathCheckedAt ?? null) : null,
       stopping: lv ? Boolean(lv.stopping) : false,
+      path: r.path,
+      baseBranch: r.baseBranch,
+      description: r.description ?? null,
     }
   })
 }

@@ -1023,6 +1023,24 @@ summary.icon-btn::-webkit-details-marker{display:none}
 .cm-name{flex:1; border:1px solid var(--border); border-radius:var(--r-m); padding:6px 10px; background:var(--surface); font-size:13px}
 .cm-name:focus{border-color:var(--accent); outline:none}
 .proj-arch{opacity:.62}
+/* AH-301: проект на паузе во вкладке — янтарное тонирование (риск R-08:
+   янтарный — по проекту, как .proj.paused боковой панели styles.css:109) */
+.prov-row.proj-hold{background:var(--warn-weak); border-color:color-mix(in srgb, var(--warn) 35%, transparent)}
+.prov-row .path-warn{color:var(--warn); cursor:help; font-weight:600}
+
+/* AH-301: диалог удаления проекта (ProjectDeleteDialog, СТ FNR_17 §5.4.1) */
+.del-card{width:min(560px, 100%)}
+.del-proj{margin:4px 0 8px}
+.del-scale ul, .del-cross ul{margin:4px 0; padding-left:18px}
+.del-scale li, .del-cross li{margin:2px 0; font-size:13px}
+.del-cross{border:1px solid color-mix(in srgb, var(--warn) 35%, transparent);
+  background:var(--warn-weak); border-radius:var(--r-m); padding:10px 12px; margin:8px 0}
+.del-items{color:var(--text2); font-size:12px; padding-left:10px}
+.del-ack{display:flex; align-items:center; gap:8px; margin-top:8px; font-weight:600; cursor:pointer}
+.del-wait{font-size:12px; margin:6px 0}
+.del-stages{margin:10px 0; display:flex; flex-direction:column; gap:4px}
+.del-stage{font-size:13px; color:var(--text3)}
+.del-stage.active{color:var(--text); font-weight:600}
 
 /* ============ Режим правки доски ============ */
 /* touch-action:none — иначе тач-жест перетаскивания перехватывает скролл
