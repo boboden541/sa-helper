@@ -29,9 +29,7 @@ async def _mk_project(_test_db, mnemonic: str, tmp_path, **fields) -> None:
         )
         await s.commit()
         if fields:
-            await s.execute(
-                sa.update(Project).where(Project.id == created.id).values(**fields)
-            )
+            await s.execute(sa.update(Project).where(Project.id == created.id).values(**fields))
             await s.commit()
 
 
@@ -219,7 +217,12 @@ async def test_activity_snapshot_includes_project_states(client, _test_db, tmp_p
     assert row["stopping"] is False
     # обязательные поля строки проекта — набор фиксирует контракт для фронта
     assert set(row) == {
-        "mnemonic", "paused", "stopping", "pathStatus", "pathDetail", "pathCheckedAt",
+        "mnemonic",
+        "paused",
+        "stopping",
+        "pathStatus",
+        "pathDetail",
+        "pathCheckedAt",
     }
 
 

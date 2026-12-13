@@ -590,7 +590,10 @@ class VerificationMixin:
             hosts |= stand_trusted_hosts(stand_path(project.path, task.repo_path))
         hosts |= settings_trusted_hosts(cfg.get("daemon.command_trusted_hosts"))
         return policy_from_settings(
-            cfg, await self._allowed_commands(session, task.project_id), trusted_hosts=hosts
+            cfg,
+            await self._allowed_commands(session, task.project_id),
+            trusted_hosts=hosts,
+            task_code=task.code,
         )
 
 
