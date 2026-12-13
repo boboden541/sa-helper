@@ -17,6 +17,15 @@ LI=harness-ah293-litellm
 HOST_HOME=/Users/rustam   # путь на стороне docker-демона (как у живого стека, docker inspect)
 AIH=/Users/rustam/Desktop/my_projects/sa-helper-github/sa-helper/ai-harness
 
+# Ключ шифрования токенов подключений (qa_report v5, раунд 4): пустой ключ =
+# POST /connections отвечает 400 и e2e full-sweep:16 падает. Читаем из живого .env
+# (значение не печатаем); если файла нет — пусто + предупреждение.
+TOKEN_KEY=""
+if [ -f "$AIH/.env" ]; then
+  TOKEN_KEY=$(grep '^AI_HARNESS_TOKEN_KEY=' "$AIH/.env" | head -1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//')
+fi
+[ -n "$TOKEN_KEY" ] || echo "WARN: AI_HARNESS_TOKEN_KEY пуст — сохранение подключений на песке даст 400"
+
 docker network create "$NET" 2>/dev/null || echo "net $NET exists"
 
 run_if_absent() { # $1 name, rest: args
@@ -48,7 +57,7 @@ run_if_absent "$BE" \
   --restart unless-stopped --network "$NET" --network-alias backend \
   -p 127.0.0.1:24000:8000 \
   -e DATABASE_URL=postgresql+asyncpg://harness:harness@postgres:5432/ai_harness_ah293 \
-  -e AI_HARNESS_TOKEN_KEY= -e SESSION_TTL_HOURS=12 \
+  -e AI_HARNESS_TOKEN_KEY="$TOKEN_KEY" -e SESSION_TTL_HOURS=12 \
   -e HARNESS_HOST_HOME="$HOST_HOME" -e HARNESS_CONTAINER_HOME=/app/host-home \
   --dns 8.8.8.8 --add-host host.docker.internal:host-gateway \
   -v "$HOST_HOME":/app/host-home \
@@ -71,7 +80,7 @@ run_if_absent "$DA" \
   --restart unless-stopped --network "$NET" --network-alias daemon \
   -e DATABASE_URL=postgresql+asyncpg://harness:harness@postgres:5432/ai_harness_ah293 \
   -e DAEMON_TICK_SECONDS=30 -e DAEMON_FAKE_RUNNER=1 \
-  -e AI_HARNESS_TOKEN_KEY= \
+  -e AI_HARNESS_TOKEN_KEY="$TOKEN_KEY" \
   -e HARNESS_HOST_HOME="$HOST_HOME" -e HARNESS_CONTAINER_HOME=/app/host-home \
   -e LITELLM_URL=http://litellm:4000 -e LITELLM_MASTER_KEY=sk-harness-bridge \
   -e BRIDGE_CONFIG_PATH=/app/bridge-config/config.yaml -e BRIDGE_CONTAINER="$LI" \
