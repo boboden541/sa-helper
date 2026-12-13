@@ -225,23 +225,70 @@ test('13 Status-flow: поповер добавления перехода с «
   await page.locator('.tr-cell .flex button', { hasText: '✕' }).click()
 })
 
-test('14 Настройки Проекты: создание, архив, удаление — полный цикл', async ({ page }) => {
+test('14 Настройки Проекты: создание — архив — удаление через диалог с мнемоникой (AH-301)', async ({ page }) => {
   await page.goto('/#settings/projects')
   await page.waitForSelector('.set-tabs')
 
+  // --- создание: своя песочница (правило stand.json e2e.rule), /tmp свежий подпуть
+  const sfx = String(Date.now()).slice(-6)
+  const mnemonic = 'E2' + sfx
   await page.locator('button', { hasText: '＋ Проект' }).click()
   await page.locator('.agent-editor input').nth(0).fill('E2E Проект')
-  await page.locator('.agent-editor input').nth(1).fill('E2' + String(Date.now()).slice(-4))
-  // /tmp на macOS — «dubious ownership» у git; свежий подпуть создаёт приложение
-  await page.locator('.agent-editor input').nth(2).fill('/tmp/e2e-proj-' + String(Date.now()).slice(-6))
+  await page.locator('.agent-editor input').nth(1).fill(mnemonic)
+  await page.locator('.agent-editor input').nth(2).fill('/tmp/e2e-proj-' + sfx)
   await page.locator('.agent-editor button', { hasText: 'Сохранить' }).click()
   await expect(page.locator('.prov-row', { hasText: 'E2E Проект' })).toBeVisible()
   const row = page.locator('.prov-row', { hasText: 'E2E Проект' })
+
+  // --- архив
   await row.locator('button', { hasText: 'В архив' }).click()
   await expect(page.locator('.prov-row', { hasText: 'E2E Проект' })).toContainText('в архиве')
-  await row.locator('button', { hasText: 'Удалить' }).click()
-  await page.waitForTimeout(400)
-  expect(await page.locator('.prov-row', { hasText: 'E2E Проект' }).count()).toBe(0)
+
+  // --- «Удалить» открывает диалог (AC-5.4.1.1); НФТ-1: ≤300 мс от клика до
+  // видимости. Замер в page.evaluate: синхронный dispatch без накладных
+  // расходов playwright на actionability-проверки клика.
+  const openMs = await page.evaluate((title) => new Promise<number>((resolve) => {
+    const rows = Array.from(document.querySelectorAll('.prov-row'))
+    const rowEl = rows.find((r) => r.textContent?.includes(title))
+    const btn = rowEl && Array.from(rowEl.querySelectorAll('button'))
+      .find((b) => b.textContent?.trim() === 'Удалить')
+    if (!btn) { resolve(-1); return }
+    const t0 = performance.now()
+    btn.click()
+    const check = () => {
+      if (document.querySelector('.modal .modal-card')) resolve(Math.round(performance.now() - t0))
+      else if (performance.now() - t0 > 3000) resolve(-2)
+      else requestAnimationFrame(check)
+    }
+    requestAnimationFrame(check)
+  }), 'E2E Проект')
+  expect(openMs, 'диалог открылся по клику «Удалить»').toBeGreaterThanOrEqual(0)
+  expect(openMs, `НФТ-1: диалог ≤300 мс от клика до видимости (замер ${openMs} мс)`).toBeLessThanOrEqual(300)
+
+  const dialog = page.locator('.modal-card')
+  // запроса DELETE до подтверждения нет: подтверждение недоступно до предпросмотра
+  await expect(dialog.getByText('Загрузка предпросмотра…')).toBeVisible()
+  const delBtn = dialog.locator('button', { hasText: 'Удалить' })
+  await expect(delBtn).toBeDisabled()
+  await expect(dialog.getByText(/Масштаб удаления/)).toBeVisible({ timeout: 10000 })
+
+  // --- мнемоника-гейт: неверная — disabled, верная — enabled (AC-5.4.1.3)
+  await dialog.locator('input').fill('XXX')
+  await expect(delBtn).toBeDisabled()
+  await dialog.locator('input').fill(mnemonic.toLowerCase())
+  await expect(delBtn).toBeEnabled()
+
+  // --- подтверждение: тост с именем файла копии, строка исчезла (AC-5.4.1.6/9)
+  const t1 = Date.now()
+  await delBtn.click()
+  await expect(page.locator('.toast', { hasText: `Проект ${mnemonic} удалён` })).toBeVisible({ timeout: 90000 })
+  const deleteMs = Date.now() - t1
+  // НФТ-2 (≤40 с при живом демоне): полный замер с идущим прогоном — live-проба
+  // тестировщика; здесь — удаление пустого проекта (число для dev_report)
+  console.log(`[NFT-2] удаление пустого проекта через диалог: ${deleteMs} мс`)
+  expect(deleteMs, 'НФТ-2: удаление ≤40 с').toBeLessThanOrEqual(40000)
+  await expect(page.locator('.toast', { hasText: 'Копия:' })).toBeVisible()
+  await expect(page.locator('.prov-row', { hasText: mnemonic })).toHaveCount(0)
 })
 
 test('15 Провайдеры: пресеты подставляют URL; check невалидного токена — двухслойная ошибка', async ({ page }) => {
