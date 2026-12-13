@@ -7,8 +7,11 @@ from domain.verification.command_policy import (  # noqa: F401
     MODE_ENFORCE,
     MODE_OFF,
     REFUSE,
+    command_signature,
     decide_command,
     decide_with_policy,
     normalize_command,
+    parse_protected_dbs,
+    parse_protected_ports,
     policy_from_settings,
 )
