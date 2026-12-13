@@ -47,6 +47,9 @@ SETTINGS_AUDIT_KEYS = (
     "daemon.command_policy",
     "daemon.command_refuse",
     "daemon.command_ask",
+    "daemon.command_trusted_hosts",
+    "daemon.protected_ports",
+    "daemon.protected_dbs",
     "daemon.stop_grace_seconds",
 )
 

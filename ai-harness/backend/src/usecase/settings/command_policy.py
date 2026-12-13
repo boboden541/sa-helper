@@ -33,27 +33,37 @@ async def allowed_commands(session, project_id) -> list[str]:
 
 
 async def remember_command(session, project_id, command: str) -> bool:
-    from daemon.command_policy import normalize_command
+    """Хранит и точную нормализованную команду, и сигнатуру (концепт Б п.6):
+    для curl/wget сигнатура «программа МЕТОД host:port» делает «-m 10» и
+    «-m 15» одного запроса одним согласием."""
+    from daemon.command_policy import command_signature, normalize_command
 
     normalized = normalize_command(command)
-    if not normalized:
+    signature = command_signature(command)
+    if not normalized and not signature:
         return False
     items = await allowed_commands(session, project_id)
-    if normalized in items:
+    fresh = False
+    for entry in (normalized, signature):
+        if entry and entry not in items:
+            items.append(entry)
+            fresh = True
+    if not fresh:
         return False
-    items.append(normalized)
     await _write(session, project_id, items)
     return True
 
 
 async def forget_command(session, project_id, command: str) -> bool:
-    from daemon.command_policy import normalize_command
+    from daemon.command_policy import command_signature, normalize_command
 
     normalized = normalize_command(command)
+    signature = command_signature(command)
     items = await allowed_commands(session, project_id)
-    if normalized not in items:
+    doomed = {e for e in (normalized, signature) if e and e in items}
+    if not doomed:
         return False
-    items.remove(normalized)
+    items[:] = [x for x in items if x not in doomed]
     await _write(session, project_id, items)
     return True
 
