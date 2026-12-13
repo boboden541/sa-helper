@@ -438,7 +438,20 @@ class LaunchMixin:
             }
 
             async def _go(task=task, agent_id=agent_id, status_key=task.status_key, run_id=run_id):
-                await self._run_task(task.code, agent_id, status_key, cfg, run_id)
+                try:
+                    await self._run_task(task.code, agent_id, status_key, cfg, run_id)
+                finally:
+                    # AH-305 (инцидент 11.12.2026): слот освобождает уровень
+                    # посадки — ЛЮБОЙ исход прогона (успех, Exception,
+                    # CancelledError/BaseException) вычищает _active/_runs.
+                    # Раньше чистка жила только внутри _run_task (часть — внутри
+                    # except Exception): отмена в фазе подготовки оставляла
+                    # запись навсегда, len(_active) >= max_parallel глушал
+                    # очередь молча (break без лога ниже), лечилось только
+                    # рестартом контейнера. Внутренние finally _run_task не
+                    # удаляются — они несут release_reservation/_mark_stopped_at
+                    self._active.pop(run_id, None)
+                    self._runs.pop(run_id, None)
 
             self._active[run_id] = asyncio.create_task(_go())
             launched += 1

@@ -89,7 +89,7 @@ ASK_DEFAULT: tuple[str, ...] = (
     r"^pip3?\s+uninstall\b",
     r"^(npm|pnpm|yarn)\s+(unpublish|deprecate|owner)\b",
     r"^(psql|mysql|mongo|mongosh|redis-cli)\b",
-    r"^(eval|exec|source)\b",
+    r"^(eval|exec)\b",
     r"^git\s+gc\b",
     r"^git\s+filter-(branch|repo)\b",
     r"^git\s+reflog\s+expire\b",
@@ -97,6 +97,14 @@ ASK_DEFAULT: tuple[str, ...] = (
 
 # «скачать и выполнить» — отказ без вариантов
 _CURL_PIPE_SHELL = re.compile(r"^(curl|wget)\b.*\|\s*(ba|z|da)?sh\b", re.S)
+
+# запись/админ в БД через клиентские утилиты — вопрос человеку; SELECT,
+# инроспекция information_schema и чтение — свободны (принцип согласий)
+_DB_WRITE_RE = re.compile(
+    r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|GRANT|REVOKE|COPY|"
+    r"VACUUM|REINDEX|pg_terminate_backend|pg_reload_conf|pg_drop|pg_resetwal)\b",
+    re.IGNORECASE,
+)
 
 _WRAPPERS = {"nohup", "time", "nice", "env", "command"}
 _ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=\S*\s+")
@@ -294,6 +302,28 @@ def _curl_host(tokens: list[str]) -> tuple[str, int] | None:
     return None
 
 
+def _host_trusted(host: str, port: int, trusted: frozenset[str] | set[str]) -> bool:
+    """Доверие хосту: точное «host:port» ИЛИ диапазон «host:lo-hi» (FNR_18:
+    песочницы берут случайный порт из 21000–29999 — каждая новая песочница
+    не должна спрашивать человека). Диапазон — только на том же хосте."""
+    target = f"{(host or '').lower()}:{port}"
+    if target in trusted:
+        return True
+    prefix = f"{(host or '').lower()}:"
+    for entry in trusted or ():
+        if not entry.startswith(prefix):
+            continue
+        rest = entry[len(prefix) :]
+        if "-" in rest:
+            try:
+                lo, hi = (int(x) for x in rest.split("-", 1))
+            except ValueError:
+                continue
+            if lo <= port <= hi:
+                return True
+    return False
+
+
 def classify_simple(
     part: str,
     refuse: tuple[str, ...],
@@ -365,7 +395,7 @@ def classify_simple(
         if method == "DELETE":
             return ASK, "curl/wget DELETE — нужно согласие человека"
         host_port = _curl_host(tokens)
-        if host_port is not None and f"{host_port[0]}:{host_port[1]}" in trusted_hosts:
+        if host_port is not None and _host_trusted(host_port[0], host_port[1], trusted_hosts):
             return ALLOW, f"доверенный хост стенда {host_port[0]}:{host_port[1]}"
         if method in ("POST", "PUT", "PATCH"):
             return ASK, f"{method}-запрос на недоверенный хост"
@@ -375,6 +405,15 @@ def classify_simple(
         if _rm_operands_recyclable(operands):
             return ALLOW, "рекурсивное удаление восстановимых артефактов"
         return ASK, "rm -r: не восстановимые операнды"
+    if program in ("chmod", "chown"):
+        # права на свои скрипты проб — техническая операция QA (принцип
+        # согласий 13.12.2026: «chmod +x /tmp/probe.sh» не должен ждать
+        # человека); системные/абсолютные вне temp — по-прежнему вопрос
+        operands = [t for t in tokens[1:] if not t.startswith("-")]
+        if operands and all(
+            o.startswith(("/tmp/", "./", "../")) or not o.startswith("/") for o in operands
+        ):
+            return ALLOW, "chmod/chown во temp/относительных путях песка"
     if program == "git" and len(tokens) > 1 and tokens[1] == "push":
         # пуш агенту не нужен вовсе (решение владельца 11.12.2026): ветки
         # задач живут локально, публикацию и слияние в origin выполняет
@@ -391,6 +430,14 @@ def classify_simple(
         if any(t in ("main", "master", "refs/heads/main", "refs/heads/master") for t in targets):
             return REFUSE, "публикация основной ветки — не агентское решение"
         return REFUSE, "пуш выполняет владелец — агенты держат ветки задач локально"
+    # DB-клиенты (принцип согласий 13.12.2026: чтение — свободно, запись —
+    # вопрос человеку): инроспекция схем и SELECT — рутина QA-проб; запись,
+    # DDL и админ-функции — сознательное действие. Живая БД не выделяется
+    # портом: запись в ЛЮБУЮ базу агент делает осознанно.
+    if program in ("psql", "mysql", "mongosh", "redis-cli"):
+        if _DB_WRITE_RE.search(body):
+            return ASK, f"{program}: запись/админ в БД — нужно согласие человека"
+        return ALLOW, ""
     for pattern in ask:
         if re.search(pattern, body):
             return ASK, f"{program}: рискованная команда — нужно согласие человека"

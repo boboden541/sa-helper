@@ -7,10 +7,12 @@
 from __future__ import annotations
 
 import datetime as dt
+import math
 import re
 
 import sqlalchemy as sa
 from domain.model.validators import DomainError
+from domain.pipeline_state import stop_grace_seconds
 from repository.models import AppSetting, ChatMessage, Task, User
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -224,15 +226,34 @@ async def free_chat_reply(
 async def _system_context(session: AsyncSession) -> str:
     from repository.models import Project
 
+    from usecase.settings.pipeline import status as pipeline_status
+
     lines: list[str] = []
+    # Снимок — один источник 4.5.2 (СТ §4.6.1), только база (своих SQL к daemon.* нет)
+    snap = await pipeline_status(session)
+    lines.append(
+        f"Конвейер {'на паузе (новые агенты не запускаются)' if snap['paused'] else 'активен'}; "
+        f"демон {'жив' if snap['daemonAlive'] else 'не отвечает'}; "
+        f"активные прогоны: {snap['activeRuns']}, останавливаются: {snap['stoppingRuns']}, "
+        f"ожидание до {math.ceil(snap['stopGraceSeconds'] / 60)} мин."
+    )
     warnings = (
         await session.execute(sa.text("SELECT count(*) FROM connection WHERE is_active"))
     ).scalar_one()
     lines.append(f"Активных ИИ-подключений: {warnings}.")
+    states = {p["mnemonic"]: p for p in snap["projects"]}
     for mnemonic, name, arch in (
         await session.execute(sa.select(Project.mnemonic, Project.name, Project.is_archived))
     ).all():
-        lines.append(f"Проект {mnemonic} «{name}»{' (архив)' if arch else ''}")
+        st = states.get(mnemonic) or {}  # архивных в снимке 4.5.2 нет — их пометка и так есть
+        mark = " — на паузе" if st.get("paused") else ""
+        if st.get("pathStatus") in ("missing", "readonly"):
+            mark += (
+                f" — путь недоступен ({st['pathStatus']}: {st.get('pathDetail') or 'деталей нет'})"
+            )
+        if st.get("stopping"):
+            mark += " — останавливается"
+        lines.append(f"Проект {mnemonic} «{name}»{' (архив)' if arch else ''}{mark}")
     counts = (
         await session.execute(
             sa.text(
@@ -613,18 +634,47 @@ async def _confirm_intent(session: AsyncSession, user: User, intent: dict) -> di
             # (анализ 11.11.2026). Больше release_reservation здесь не нужен.
             reply = {"reply": f"Агент над {t.code} прерван, задача освобождена.", "task": t.code}
     elif intent["kind"] == "pipeline_pause":
-        from repository.models import AppSetting
+        # СТ FNR_17 §4.6.1: подтверждённое намерение зовёт ТЕ ЖЕ сценарии, что
+        # рубильники интерфейса (4.5.1); прямой записи флага больше нет,
+        # прогоны не закрывает (демон 4.3.x), автор журнала — подтвердивший
+        # «да»; ответ называет прогоны и срок в минутах (AC-4.6.1.5).
+        from repository.models import Project
 
-        row = (
-            await session.execute(sa.select(AppSetting).where(AppSetting.key == "daemon.paused"))
-        ).scalar_one_or_none()
-        val = "true" if intent.get("paused", True) else "false"
-        if row:
-            row.value = val
-        else:
-            session.add(AppSetting(key="daemon.paused", value=val))
-        state = "остановлен (новые агенты не запускаются)" if val == "true" else "возобновлён"
-        reply = {"reply": f"Конвейер {state}."}
+        from usecase.settings import pipeline as pipeline_uc
+        from usecase.settings import projects as projects_uc
+
+        paused = bool(intent.get("paused", True))
+        state = "приостановлен" if paused else "возобновлён"
+        res: dict | None = None
+        target = ""
+        try:
+            if intent.get("project"):
+                mnemonic = intent["project"].upper()  # образец create_task.py:57
+                project = (
+                    await session.execute(sa.select(Project).where(Project.mnemonic == mnemonic))
+                ).scalar_one_or_none()
+                if project is None:  # исчез между регистрацией и «да» (досье §5.2)
+                    reply = {"reply": f"Проект {mnemonic} не найден"}
+                else:
+                    res = await projects_uc.set_paused(
+                        session, project.id, user.id, paused=paused, reason=intent.get("reason")
+                    )
+                    target = f"Проект {mnemonic}"
+            else:
+                res = await pipeline_uc.pause(
+                    session, user, paused=paused, reason=intent.get("reason")
+                )
+                target = "Конвейер"
+        except DomainError as d:
+            reply = {"reply": f"Не получилось: {d.message}"}
+        if res is not None:
+            note = ""
+            if paused:
+                grace_row = await session.get(AppSetting, "daemon.stop_grace_seconds")
+                raw = grace_row.value if grace_row else None
+                wait = math.ceil(stop_grace_seconds(raw) / 60)
+                note = f" Прогонов к остановке: {res['stopRequested']}, ожидание до {wait} мин."
+            reply = {"reply": f"{target} {state}.{note}"}
     else:  # force
         try:
             await apply_force(session, user, intent["task"], intent["to"], intent["reason"])

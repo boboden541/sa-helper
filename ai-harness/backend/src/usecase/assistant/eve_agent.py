@@ -60,6 +60,101 @@ async def _all(sql: str, params: dict | None = None):
         return (await s.execute(sa.text(sql), params or {})).mappings().all()
 
 
+async def unknown_project_reply(session, mnemonic: str | None) -> str | None:
+    """Мнемоника не существует → текст отказа «Проект <МНЕМОНИКА> не найден».
+
+    Модуль-уровень — тестируется без SDK (замыкание _build_tools требует
+    claude_agent_sdk; досье AH-292 §5.2). Используется propose_action ДО
+    register_intent («намерение не записывается», СТ FNR_17 §4.6.1 AC-4.6.1.3)
+    и веткой подтверждения в eve.py (проект мог исчезнуть между регистрацией
+    и «да»). Проверяется только существование проекта — не логика сценариев:
+    исчезнувший между проверкой и подтверждением проект отклонит сценарий сам.
+    """
+    normalized = (mnemonic or "").strip().upper()
+    if not normalized:
+        return None
+    row = (
+        await session.execute(
+            sa.text("SELECT id FROM project WHERE mnemonic = :m"), {"m": normalized}
+        )
+    ).scalar_one_or_none()
+    return None if row is not None else f"Проект {normalized} не найден"
+
+
+async def projects_snapshot(session=None) -> dict:
+    """Состояние конвейера для снимка Eve (СТ FNR_17 §4.6.1): один источник —
+    usecase.settings.pipeline.status (4.5.2), только база. Сессия не передана —
+    открывается своя (SDK-инструмент projects_status живёт вне сессии запроса)."""
+    from database import get_sessionmaker
+
+    from usecase.settings.pipeline import status as pipeline_status
+
+    if session is not None:
+        return await pipeline_status(session)
+    async with get_sessionmaker()() as own:
+        return await pipeline_status(own)
+
+
+async def propose_intent(args: dict, register_intent) -> dict:
+    """Ядро propose_action на модуль-уровне: тестируется без SDK-замыкания.
+
+    Изменяющее действие записывается намерением (register_intent) только после
+    проверок вида и полей; несуществующая мнемоника проекта у pipeline_pause —
+    отказ ДО записи («намерение не записывается», СТ FNR_17 §4.6.1 AC-4.6.1.3).
+    """
+    kind = str(args.get("kind", ""))
+    supported = {"transition", "force", "create_task", "interrupt", "pipeline_pause"}
+    if kind not in supported:
+        return {"content": [{"type": "text", "text": f"Неизвестный вид действия: {kind}"}]}
+    intent: dict = {"kind": kind}
+    for key in ("task", "to", "reason", "title", "project", "type"):
+        if args.get(key):
+            intent[key] = str(args[key])
+    if kind == "create_task":
+        # нормализация типов: «задача»/task → common_task; неизвестное — тоже
+        alias = {
+            "task": "common_task",
+            "задача": "common_task",
+            "story": "story",
+            "common_task": "common_task",
+            "qa_task": "qa_task",
+            "bug": "bug",
+            "analyse_task": "analyse_task",
+        }
+        t = (intent.get("type") or "common_task").lower()
+        intent["type"] = alias.get(t, "common_task")
+    if kind == "pipeline_pause":
+        intent["paused"] = bool(args.get("paused", True))
+        if intent.get("project"):
+            # нормализация мнемоники — образец create_task.py:57
+            intent["project"] = intent["project"].upper()
+    if kind in ("transition", "force") and (not intent.get("task") or not intent.get("to")):
+        return {"content": [{"type": "text", "text": "Нужны task и to (код задачи и статус)"}]}
+    if kind == "interrupt" and not intent.get("task"):
+        return {"content": [{"type": "text", "text": "Нужен task (код задачи)"}]}
+    if kind == "create_task" and (not intent.get("title") or not intent.get("project")):
+        return {"content": [{"type": "text", "text": "Нужны title и project (мнемоника проекта)"}]}
+    if kind == "pipeline_pause" and intent.get("project"):
+        # несуществующий проект — отказ до записи намерения (AC-4.6.1.3);
+        # своя сессия — callback SDK-инструмента живёт вне сессии запроса
+        from database import get_sessionmaker
+
+        async with get_sessionmaker()() as own:
+            denial = await unknown_project_reply(own, intent["project"])
+        if denial:
+            return {"content": [{"type": "text", "text": denial}]}
+    register_intent(intent)
+    return {
+        "content": [
+            {
+                "type": "text",
+                "text": "Намерение записано. Скажите пользователю, "
+                "что подтвердить нужно словом «да»: " + json.dumps(intent, ensure_ascii=False),
+            }
+        ]
+    }
+
+
 def _build_tools(register_intent):
     """In-process MCP-инструменты «harness»: чтение трекера и управление."""
     from claude_agent_sdk import tool
@@ -191,9 +286,17 @@ def _build_tools(register_intent):
             ]
         }
 
-    @tool("projects_status", "Проекты: открытые задачи, пауза конвейера, активные прогоны", {})
+    @tool(
+        "projects_status",
+        "Проекты: открытые задачи, пауза конвейера и проектов, состояния путей, "
+        "активные и останавливающиеся прогоны, живость демона",
+        {},
+    )
     async def projects_status(args, ctx=None):
-        paused = await _one("SELECT value FROM app_setting WHERE key = 'daemon.paused'")
+        # снимок конвейера — один источник 4.5.2 (СТ §4.6.1): пауза конвейера
+        # и проектов, состояния пути, останавливающиеся прогоны, живость
+        # демона, срок ожидания; своего SQL к daemon.paused/пульсу нет
+        snap = await projects_snapshot()
         runs = await _all(
             "SELECT t.code, u.name AS agent FROM task_run r "
             'JOIN task t ON t.id = r.task_id JOIN "user" u ON u.id = r.agent_id '
@@ -214,9 +317,23 @@ def _build_tools(register_intent):
                     "text": _cap(
                         json.dumps(
                             {
-                                "pipeline_paused": (paused or {}).get("value") == "true",
+                                "pipeline_paused": snap["paused"],
+                                "daemon_alive": snap["daemonAlive"],
                                 "active_runs": [f"{r['code']} ({r['agent']})" for r in runs],
+                                "stopping_runs": snap["stoppingRuns"],
+                                "paused_projects": snap["pausedProjects"],
+                                "stop_grace_seconds": snap["stopGraceSeconds"],
                                 "projects": {r["mnemonic"]: r["open_n"] for r in projs},
+                                "project_states": [
+                                    {
+                                        "mnemonic": p["mnemonic"],
+                                        "paused": p["paused"],
+                                        "pathStatus": p["pathStatus"],
+                                        "pathDetail": p["pathDetail"],
+                                        "stopping": p["stopping"],
+                                    }
+                                    for p in snap["projects"]
+                                ],
                             },
                             ensure_ascii=False,
                             indent=1,
@@ -234,7 +351,10 @@ def _build_tools(register_intent):
         "Для create_task: type — один из story/common_task/qa_task/bug/analyse_task "
         "(«задача» = common_task), project — мнемоника проекта из списка «Проекты». "
         "Для transition/force: to — ключ статуса из status-flow типа задачи "
-        "(например new_status_9 = «Завершено», done = «Готово»).",
+        "(например new_status_9 = «Завершено», done = «Готово»). "
+        "Для pipeline_pause: paused — true пауза / false возобновление конвейера; "
+        "project — НЕобязательная мнемоника одного проекта («поставь проект TEST "
+        "на паузу»), без него пауза глобальная; reason — необязательная причина.",
         {
             "kind": str,
             "task": str,
@@ -247,47 +367,7 @@ def _build_tools(register_intent):
         },
     )
     async def propose_action(args, ctx=None):
-        kind = str(args.get("kind", ""))
-        supported = {"transition", "force", "create_task", "interrupt", "pipeline_pause"}
-        if kind not in supported:
-            return {"content": [{"type": "text", "text": f"Неизвестный вид действия: {kind}"}]}
-        intent: dict = {"kind": kind}
-        for key in ("task", "to", "reason", "title", "project", "type"):
-            if args.get(key):
-                intent[key] = str(args[key])
-        if kind == "create_task":
-            # нормализация типов: «задача»/task → common_task; неизвестное — тоже
-            alias = {
-                "task": "common_task",
-                "задача": "common_task",
-                "story": "story",
-                "common_task": "common_task",
-                "qa_task": "qa_task",
-                "bug": "bug",
-                "analyse_task": "analyse_task",
-            }
-            t = (intent.get("type") or "common_task").lower()
-            intent["type"] = alias.get(t, "common_task")
-        if kind == "pipeline_pause":
-            intent["paused"] = bool(args.get("paused", True))
-        if kind in ("transition", "force") and (not intent.get("task") or not intent.get("to")):
-            return {"content": [{"type": "text", "text": "Нужны task и to (код задачи и статус)"}]}
-        if kind == "interrupt" and not intent.get("task"):
-            return {"content": [{"type": "text", "text": "Нужен task (код задачи)"}]}
-        if kind == "create_task" and (not intent.get("title") or not intent.get("project")):
-            return {
-                "content": [{"type": "text", "text": "Нужны title и project (мнемоника проекта)"}]
-            }
-        register_intent(intent)
-        return {
-            "content": [
-                {
-                    "type": "text",
-                    "text": "Намерение записано. Скажите пользователю, "
-                    "что подтвердить нужно словом «да»: " + json.dumps(intent, ensure_ascii=False),
-                }
-            ]
-        }
+        return await propose_intent(args, register_intent)
 
     @tool(
         "sql",
