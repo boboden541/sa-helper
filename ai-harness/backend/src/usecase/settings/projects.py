@@ -12,11 +12,13 @@ import sqlalchemy as sa
 from domain.model.validators import DomainError
 from repository.flow_queries import current_flow_version_sq
 from repository.models import (
+    AppSetting,
     Checklist,
     ChecklistItem,
     Chronicle,
     DeadMnemonic,
     FlowStatus,
+    Notification,
     Project,
     PsiDocument,
     Task,
@@ -231,23 +233,252 @@ async def set_paused(
     return {"ok": True, "paused": paused, "stopRequested": stop_requested}
 
 
-async def delete_project(session: AsyncSession, project_id: uuid.UUID) -> None:
-    """Жёсткое удаление — только без задач; мнемоника не переиспользуется (ФТ-ah-47)."""
+# Предел ожидания остановки агентов (СТ §4.7.3.2 п.5): константа сценария,
+# НЕ настраивается — с запасом меньше таймаута прокси (nginx 300 с,
+# frontend/nginx.conf:24) и лимита запроса
+STOP_WAIT_SECONDS = 75
+_POLL_INTERVAL_SECONDS = 1.0
+
+# Причина паузы проекта при удалении (СТ §4.7.3.2 п.4)
+DELETE_PAUSE_REASON = "удаление проекта"
+
+
+class ProjectDeleteError(Exception):
+    """Ошибка сценария удаления с готовым HTTP-образом: контроллер отдаёт
+    ApiError(status_code, message, tech) (GR-4: 409/500/503 поднимаются
+    вручную; DomainError остаётся для 400)."""
+
+    def __init__(self, status_code: int, message: str, tech: str = "") -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
+        self.tech = tech
+
+
+async def _pause_for_delete(session: AsyncSession, project: Project, actor_id: uuid.UUID) -> None:
+    """Шаг 1 (СТ §4.7.3.2 п.4) — ОДНА транзакция (commit делает сценарий ДО
+    ожидания): пауза проекта с причиной «удаление проекта» по образцу
+    set_paused — 4 поля согласованно (CHECK ck_project_pause_state), автор —
+    актор запроса; + признак project_deleting ВСЕМ незавершённым прогонам
+    задач проекта (без фильтра чат/не-чат — п.4 канона; chat-прогон демон не
+    останавливает — риск 10 досье). Запрос на остановку, хронику и закрытие
+    прогонов делает демон 4.3.1 (читает project_deleting — stops.py:77,147),
+    сценарий остановку не дублирует. Журнал не пишется: журнал получает одну
+    запись об удалении в шаге 4f."""
+    import datetime as dt
+
+    project.paused = True
+    project.paused_at = dt.datetime.now(dt.timezone.utc)
+    project.paused_by = actor_id
+    project.pause_reason = DELETE_PAUSE_REASON
+    await session.execute(
+        sa.update(TaskRun)
+        .where(
+            TaskRun.finished_at.is_(None),
+            TaskRun.task_id.in_(sa.select(Task.id).where(Task.project_id == project.id)),
+        )
+        .values(project_deleting=True)
+    )
+
+
+def _unfinished_runs_count(project_id: uuid.UUID):
+    return (
+        sa.select(sa.func.count())
+        .select_from(TaskRun)
+        .join(Task, Task.id == TaskRun.task_id)
+        .where(Task.project_id == project_id, TaskRun.finished_at.is_(None))
+    )
+
+
+async def _wait_runs_stopped(project_id: uuid.UUID) -> int:
+    """Шаг 2 (СТ §4.7.3.2 п.5) — ожидание факта остановки, не дольше
+    STOP_WAIT_SECONDS. Поллинг АСИНХРОННЫЙ (await asyncio.sleep, не time.sleep):
+    бэкенд работает одним воркером (Dockerfile.backend:29-33), time.sleep
+    заморозил бы ВСЕ запросы (риск 1). Каждая итерация — короткая сессия из
+    get_sessionmaker() (образец actor_snapshot, GR-7): request-сессия не держит
+    транзакцию на время ожидания (урок idle-in-transaction — stops.py:52-54).
+    Условие — у задач проекта не осталось незавершённых прогонов
+    (finished_at IS NULL): демон коммитит stopped_at вместе с закрытием
+    прогона (stops.py:167-193), а прогон, дошедший до отчёта сам, остановлен
+    им самим — ждать его stopped_at не нужно (иначе ложный 503 навсегда:
+    stop_requested_at такому прогону не пишется)."""
+    import asyncio
+
+    from database import get_sessionmaker
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + STOP_WAIT_SECONDS
+    query = _unfinished_runs_count(project_id)
+    while True:
+        async with get_sessionmaker()() as poll_session:
+            left = (await poll_session.execute(query)).scalar_one()
+        if left == 0:
+            return 0
+        if loop.time() >= deadline:
+            return left
+        await asyncio.sleep(_POLL_INTERVAL_SECONDS)
+
+
+async def _unlink_foreign_tasks(session: AsyncSession, project_id: uuid.UUID, mnemonic: str) -> int:
+    """Шаг 4a (решение В-1 от 10.12.2026): отвязать от историй удаляемого
+    проекта задачи ДРУГИХ проектов — story_id → NULL (защитная сетка
+    fk_task_story_id_task остаётся: «сырое» удаление по-прежнему блокируется) —
+    с записью в хронике каждой отвязанной задачи."""
+    story = aliased(Task)
+    rows = (
+        await session.execute(
+            sa.select(Task.id, Task.code, story.code.label("story_code"))
+            .join(story, story.id == Task.story_id)
+            .where(story.project_id == project_id, Task.project_id != project_id)
+            .order_by(Task.code)
+        )
+    ).all()
+    if not rows:
+        return 0
+    await session.execute(
+        sa.update(Task).where(Task.id.in_([row.id for row in rows])).values(story_id=None)
+    )
+    for row in rows:
+        session.add(
+            Chronicle(
+                task_id=row.id,
+                event_type="agent",
+                author_kind="auto",
+                rule_code="project_deleted",
+                message=f"Задача отвязана от истории {row.story_code}: проект {mnemonic} удалён",
+            )
+        )
+    return len(rows)
+
+
+async def _delete_project_notifications(
+    session: AsyncSession, project_id: uuid.UUID, mnemonic: str
+) -> int:
+    """Шаг 4b: уведомления по кодам задач проекта И по мнемонике проекта
+    (GR-9: code — код задачи notifications.py:110 или мнемоника
+    daemon/scheduler/ticks.py:396-398, provider_or_path_down)."""
+    result = await session.execute(
+        sa.delete(Notification).where(
+            sa.or_(
+                Notification.code.in_(sa.select(Task.code).where(Task.project_id == project_id)),
+                Notification.code == mnemonic,
+            )
+        )
+    )
+    return result.rowcount or 0
+
+
+async def _delete_project_command_key(session: AsyncSession, project_id: uuid.UUID) -> int:
+    """Шаг 4c: ключ разрешённых команд проекта (GR-10, command_policy._key)."""
+    from usecase.settings.command_policy import _key
+
+    result = await session.execute(sa.delete(AppSetting).where(AppSetting.key == _key(project_id)))
+    return result.rowcount or 0
+
+
+async def delete_project(
+    session: AsyncSession,
+    project_id: uuid.UUID,
+    *,
+    actor_id: uuid.UUID,
+    actor_name: str,
+    confirm: str | None,
+    acknowledge_cross_project: bool = False,
+) -> dict:
+    """Удаление проекта (СТ FNR_17 §4.7.3): остановка агентов → экспорт среза
+    → каскадное удаление. Мнемоника не переиспользуется (ФТ-ah-47).
+
+    Шаг 1 — пауза проекта с причиной «удаление проекта» + пометки
+    project_deleting, одна транзакция с commit ДО ожидания (риск 2): при 503
+    пауза и пометки остаются — повторный запрос идемпотентен (§4.7.3.2 п.6–7).
+    Шаг 2 — ожидание факта остановки короткими сессиями; не остановились —
+    503 «runs_without_stop=N». Шаг 3 — экспорт среза в файл; файл не записан —
+    500 без удаления. Шаг 4 — каскад одной транзакцией (отвязка чужих задач
+    В-1, чистка уведомлений/ключа команд, dead_mnemonic, журнал); ошибка
+    посреди — откат и 500."""
     project = await session.get(Project, project_id)
     if project is None:
         raise DomainError("Проект не найден")
-    tasks = (
-        await session.execute(
-            sa.select(sa.func.count()).select_from(Task).where(Task.project_id == project_id)
+    # подтверждение — мнемоника проекта, регистр не учитывается (§4.7.3.2 п.1)
+    if not confirm or confirm.strip().upper() != project.mnemonic:
+        raise DomainError("Для удаления введите мнемонику проекта", tech=f"confirm={confirm!r}")
+    # межпроектные связи ДО любых записей (§4.7.3.2 п.2–3, риск 6): reиспользую
+    # _cross_project предпросмотра 4.7.2 (GR-3), SQL не дублируется
+    cross = await _cross_project(session, project_id)
+    if any(bool(group) for group in cross.values()) and not acknowledge_cross_project:
+        raise ProjectDeleteError(
+            409,
+            "У проекта есть связи с задачами других проектов — подтвердите их обработку",
+            tech="cross_project_unconfirmed",
         )
-    ).scalar_one()
-    if tasks:
-        raise DomainError(
-            f"Удаление невозможно: у проекта {tasks} задач — используйте архивирование"
-        )
-    session.add(DeadMnemonic(mnemonic=project.mnemonic))
-    await session.delete(project)
+    # шаг 1: пауза + пометки — commit до ожидания (риск 2)
+    await _pause_for_delete(session, project, actor_id)
     await session.commit()
+    # шаг 2: ожидание факта остановки (async-поллинг, короткие сессии)
+    runs_without_stop = await _wait_runs_stopped(project_id)
+    if runs_without_stop:
+        raise ProjectDeleteError(
+            503,
+            "Агенты проекта не остановились за 75 секунд — удаление не выполнено, "
+            "проект оставлен на паузе. Повторите позже",
+            tech=f"runs_without_stop={runs_without_stop}",
+        )
+    # шаг 3: экспорт среза — файл целиком до начала удаления (§4.7.3.5)
+    counts = await _delete_counts(session, project_id)
+    from usecase.settings import project_export
+
+    document = await project_export.build_document(
+        session, project, deleted_by=actor_name, counts=counts
+    )
+    await session.commit()  # закрыть читающую транзакцию до записи файла
+    try:
+        export_file = project_export.write_document(document, project.mnemonic)
+    except OSError as err:
+        raise ProjectDeleteError(
+            500, "Не удалось сохранить экспорт — удаление отменено", tech=str(err)
+        ) from err
+    # шаг 4: каскад одной транзакцией (§4.7.3.2 п.9); ошибка посреди — откат
+    try:
+        unlinked = await _unlink_foreign_tasks(session, project_id, project.mnemonic)
+        await _delete_project_notifications(session, project_id, project.mnemonic)
+        await _delete_project_command_key(session, project_id)
+        stopped_runs = (
+            await session.execute(
+                sa.select(sa.func.count())
+                .select_from(TaskRun)
+                .join(Task, Task.id == TaskRun.task_id)
+                .where(Task.project_id == project_id, TaskRun.project_deleting.is_(True))
+            )
+        ).scalar_one()
+        await session.delete(project)  # связанные записи — каскадом (миграция 0026)
+        session.add(DeadMnemonic(mnemonic=project.mnemonic))
+        from usecase.journal.settings_journal import record
+
+        await record(
+            session,
+            actor_id,
+            "project",
+            f"Проект {project.mnemonic} удалён: задач {counts['tasks']}, "
+            f"прогонов {counts['runs']}, остановлено {stopped_runs}, "
+            f"отвязано чужих задач {unlinked}; экспорт: {export_file}",
+            [{"field": "project", "old": project.mnemonic, "new": None}],
+        )
+        await session.commit()
+    except Exception as err:  # noqa: BLE001 — любой сбой посреди откатывает всё
+        await session.rollback()
+        raise ProjectDeleteError(
+            500, "Не удалось удалить проект — изменения отменены", tech=str(err)
+        ) from err
+    return {
+        "ok": True,
+        "deleted": {
+            "mnemonic": project.mnemonic,
+            "tasks": counts["tasks"],
+            "runs": counts["runs"],
+            "stoppedRuns": stopped_runs,
+            "exportFile": export_file,
+        },
+    }
 
 
 async def delete_preview(session: AsyncSession, project_id: uuid.UUID) -> dict:
