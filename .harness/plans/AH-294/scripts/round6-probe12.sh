@@ -9,7 +9,9 @@
 #   шаг 4: тик → НОВОЕ (ticks.py:416): unknown+ok → resolve → уведомление СНЯТО,
 #          pathStatus=ok, pipeline-status без warning по TQC
 set -uo pipefail
-API=http://127.0.0.1:21100/api/v1
+# сессия агента живёт в контейнере: хост-порт песка доступен только через
+# host.docker.internal (127.0.0.1 — собственный lo сессии, как в раундах 4-5)
+API=http://host.docker.internal:21100/api/v1
 DAEMON=harness-ah294-daemon
 MN=TQC
 
