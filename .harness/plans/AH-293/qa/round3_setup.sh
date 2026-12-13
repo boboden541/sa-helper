@@ -21,8 +21,15 @@ AIH=/Users/rustam/Desktop/my_projects/sa-helper-github/sa-helper/ai-harness
 # POST /connections отвечает 400 и e2e full-sweep:16 падает. Читаем из живого .env
 # (значение не печатаем); если файла нет — пусто + предупреждение.
 TOKEN_KEY=""
-if [ -f "$AIH/.env" ]; then
-  TOKEN_KEY=$(grep '^AI_HARNESS_TOKEN_KEY=' "$AIH/.env" | head -1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//')
+ENV_SRC=""
+# Путь docker-демона доступен только на хосте; в среде агента живой чекаут виден
+# через /app/host-home (worktree AH-293, раунд 6: WARN-страж сработал на пустом пути).
+if [ -f "$AIH/.env" ]; then ENV_SRC="$AIH/.env"; fi
+if [ -z "$ENV_SRC" ] && [ -f /app/host-home/Desktop/my_projects/sa-helper-github/sa-helper/ai-harness/.env ]; then
+  ENV_SRC=/app/host-home/Desktop/my_projects/sa-helper-github/sa-helper/ai-harness/.env
+fi
+if [ -n "$ENV_SRC" ]; then
+  TOKEN_KEY=$(grep '^AI_HARNESS_TOKEN_KEY=' "$ENV_SRC" | head -1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//')
 fi
 [ -n "$TOKEN_KEY" ] || echo "WARN: AI_HARNESS_TOKEN_KEY пуст — сохранение подключений на песке даст 400"
 
