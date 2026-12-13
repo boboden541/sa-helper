@@ -2,12 +2,46 @@
 // Каждая ошибка сети (4xx/5xx) и каждый упавший чек фиксируются отчётом.
 
 import { expect, test } from '@playwright/test'
+import { archiveProject, createSandboxProject, createTask, type Sandbox } from './sandbox'
 
 // Адрес стека — как в playwright.config.ts (baseURL): по умолчанию DOCKER :8088,
 // USE_PREVIEW=1 переключает на preview :4173.
 const BASE = process.env.PLAYWRIGHT_BASE_URL ?? 'http://localhost:8088'
 
 const badResponses: { url: string; status: number }[] = []
+
+// Свои данные для сценариев карточки (AH-304): спек больше не ищет
+// «Личный кабинет»/«Экспорт отчёта»/«Профиль пользователя» из seed_demo —
+// свежий сид песка задач не создаёт, и на песке он не появляется. beforeAll
+// собирает свою песочницу с наполнением под ассерты (теги, markdown-описание,
+// отдельная задача под смену приоритета и под чек-лист).
+const SFX = String(Date.now()).slice(-6)
+let sandbox: Sandbox | undefined
+let storyTitle: string
+let prioCardTitle: string
+let checkCardTitle: string
+
+test.beforeAll(async ({ request }) => {
+  sandbox = await createSandboxProject(request, 'песочница full-sweep')
+  const m = sandbox.mnemonic
+  storyTitle = `E2E смоук-история ${SFX}`
+  prioCardTitle = `E2E приоритет-меню ${SFX}`
+  checkCardTitle = `E2E чек-лист сценария ${SFX}`
+  // история — полоса-лейн с тегами, описанием (markdown) для сценария 04
+  await createTask(request, m, {
+    type: 'story', title: storyTitle, priority: 'high',
+    tags: ['e2e', 'смок'],
+    descriptionMd: '## E2E смоук\n- свой проект песочницы\n- свои карточки с наполнением',
+  })
+  // отдельные задачи сценариев 05 (смена приоритета) и 07 (чек-лист)
+  await createTask(request, m, { type: 'common_task', title: prioCardTitle, priority: 'low' })
+  await createTask(request, m, { type: 'common_task', title: checkCardTitle, priority: 'medium' })
+})
+
+test.afterAll(async ({ request }) => {
+  // уборка (AH-304): проект с задачами нельзя удалить — уводим в архив
+  await archiveProject(request, sandbox)
+})
 
 test.beforeEach(async ({ page }) => {
   badResponses.length = 0
@@ -40,18 +74,24 @@ test('01 Доска: каркас, колонки, карточки, полос�
 })
 
 test('02 Доска: клик по карточке — site-page поверх доски', async ({ page }) => {
-  await page.locator('.card').first().click()
+  // своя карточка (AH-304): «первая карточка доски» — не факт, что своя:
+  // в глобальном скоупе остаются карточки архивных песочниц прошлых прогонов
+  // (GET /tasks архив не фильтрует), а их клик молча не открывает drawer,
+  // если hash-маршрутизатор не распознал мнемонику
+  await page.locator('.card', { hasText: prioCardTitle }).first().click()
   await expect(page.locator('.drawer.show')).toBeVisible()
   await expect(page.locator('.board-scroll')).toBeVisible()
 })
 
 test('03 Доска: клик по коду — полный экран', async ({ page }) => {
-  await page.locator('.card .code').first().click()
+  // своя карточка (AH-304) — как в тесте 02
+  await page.locator('.card', { hasText: prioCardTitle }).locator('.code').first().click()
   await expect(page.locator('.taskpage')).toBeVisible()
 })
 
 test('04 Карточка: 14 групп блоков, мета, теги, хроники', async ({ page }) => {
-  await page.locator('.lane-band', { hasText: 'Личный кабинет' }).first().click()
+  // своя история из beforeAll (AH-304): полоса-лейн с тегами и описанием
+  await page.locator('.lane-band', { hasText: storyTitle }).first().click()
   await expect(page.locator('.drawer.show .task-head .tcode')).toBeVisible()
   await expect(page.locator('.drawer.show .meta-row')).toBeVisible()
   await expect(page.locator('.drawer.show .card-tags .tag').first()).toBeVisible()
@@ -62,7 +102,8 @@ test('04 Карточка: 14 групп блоков, мета, теги, хр�
 })
 
 test('05 Карточка: смена приоритета через prio-menu → PATCH → хроника «поле»', async ({ page }) => {
-  await page.locator('.card', { hasText: 'Экспорт отчёта' }).first().click()
+  // своя задача (AH-304): мутация приоритета — только в своей песочнице
+  await page.locator('.card', { hasText: prioCardTitle }).first().click()
   const code = await page.locator('.drawer.show .tcode').textContent()
   await page.locator('.drawer.show .meta-row .pop > button').click()
   await page.locator('.prio-menu button', { hasText: 'Критический' }).click()
@@ -74,8 +115,10 @@ test('05 Карточка: смена приоритета через prio-menu 
 
 test('06 Карточка: правка описания через markdown → сохранение → рендер', async ({ page }) => {
   // своя задача, не «первая карточка доски»: тест однажды переписал описание
-  // боевой истории VITRINA-1 (инцидент 03.11.2026) — чужие карточки не трогаем
-  const r = await api('/api/v1/tasks', { method: 'POST', body: JSON.stringify({
+  // боевой истории VITRINA-1 (инцидент 03.11.2026) — чужие карточки не трогаем.
+  // Content-Type обязателен: fetch строку без него шлёт как text/plain и
+  // FastAPI отвечает 422 (AH-304 — репро: drawer не открывался по /#undefined)
+  const r = await api('/api/v1/tasks', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
     projectId: 'AH', type: 'common_task', title: 'E2E правка описания',
     priority: 'low', authorTag: 'by_human' }) })
   const code = String(r.code)
@@ -89,7 +132,9 @@ test('06 Карточка: правка описания через markdown →
 })
 
 test('07 Карточка: чек-лист разработчика — создать, текстовый режим, статусы', async ({ page }) => {
-  await page.locator('.card', { hasText: 'Профиль пользователя' }).first().click()
+  // своя задача (AH-304): «Профиль пользователя» — данные seed_demo, на песке
+  // их нет; чек-лист разработчика рендерится у common_task на любом статусе
+  await page.locator('.card', { hasText: checkCardTitle }).first().click()
   // hasText по всему .blk цепляет и блок переходов (в причинах отказов есть
   // «чек-лист разработчика») — фильтруем по заголовку h3 внутри блока
   const blk = page.locator('.blk').filter({
