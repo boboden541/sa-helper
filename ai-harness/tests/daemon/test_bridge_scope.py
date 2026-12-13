@@ -47,9 +47,7 @@ async def test_live_daemon_syncs_bridge(_test_db, monkeypatch, tmp_path):
     monkeypatch.setattr(bridge_mod, "LIVE_DB", _test_db.url.database)
     monkeypatch.setattr(bridge_mod, "CONFIG_PATH", str(tmp_path / "config.yaml"))
     restarted = []
-    monkeypatch.setattr(
-        bridge_mod.subprocess, "run", lambda *a, **k: restarted.append(a) or None
-    )
+    monkeypatch.setattr(bridge_mod.subprocess, "run", lambda *a, **k: restarted.append(a) or None)
     async with _maker(_test_db)() as s:
         result = await sync_bridge(s)
     assert result == "rendered"
