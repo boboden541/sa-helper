@@ -164,13 +164,30 @@ def test_code_from_stdin_still_asks():
 
 def test_trusted_hosts_rules():
     trusted = frozenset({"host.docker.internal:8000", "localhost:5433"})
-    # DELETE спрашивает даже на доверенном хосте
+    # DELETE на точном адресе продуктивного стенда — вопрос человеку
     assert (
         decide_command(
             'curl -X DELETE "http://host.docker.internal:8000/api/v1/alias-columns/x"',
             trusted_hosts=trusted,
         )[0]
         == ASK
+    )
+    # loopback-алиасы — одна локальная машина: POST «127.0.0.1:8000» доверен
+    # так же, как «host.docker.internal:8000» из манифеста (AH-293)
+    assert (
+        decide_command(
+            "curl -s -m 8 -X POST http://127.0.0.1:8000/api/v1/tasks/AH-24/transitions "
+            "-H 'Content-Type: application/json' -d '{\"to\": \"todo\"}'",
+            trusted_hosts=trusted,
+        )[0]
+        == ALLOW
+    )
+    assert (
+        decide_command(
+            "curl -s -X POST http://localhost:8000/api/v1/tasks -d '{}'",
+            trusted_hosts=trusted,
+        )[0]
+        == ALLOW
     )
     # публичный хост из манифеста доверенным не становится
     assert (
@@ -333,15 +350,28 @@ def test_live_contour_survives_arbitrary_settings():
 
 def test_trusted_port_range_for_sandboxes():
     """Диапазон доверенных портов (FNR_18): песочницы берут случайный порт
-    из 21000–29999 — пробы API песка не спрашивают человека; живой стек
-    (8000 из манифеста) и прочие порты — прежние правила."""
+    из 21000–29999 — пробы API песка не спрашивают человека, включая DELETE
+    (удалять в одноразовом песке нечего, AH-300); живой стек (точный адрес
+    из манифеста) и прочие порты — прежние правила."""
     trusted = frozenset({"host.docker.internal:21000-29999"})
     for cmd in (
         "curl -s -m 10 -X POST http://host.docker.internal:24000/api/v1/tasks -d '{}'",
         "curl -s -m 10 -X POST http://host.docker.internal:21333/test",
         "curl -s http://host.docker.internal:29999/health",
+        "curl -s -m 15 -w '\\nhttp=%{http_code}\\n' -X DELETE "
+        "http://host.docker.internal:22000/api/v1/projects/98f4c544-e26f-4e03-8e6e-d599cc1130d8",
     ):
         assert decide_command(cmd, trusted_hosts=trusted)[0] == ALLOW, cmd
+    # DELETE на точном адресе продуктивного стека — вопрос даже при наличии
+    # диапазона (точный адрес из манифеста = живой стенд конвейера)
+    assert (
+        decide_command(
+            'curl -X DELETE "http://host.docker.internal:8000/api/v1/alias-columns/x"',
+            trusted_hosts=frozenset({"host.docker.internal:8000"})
+            | frozenset({"host.docker.internal:21000-29999"}),
+        )[0]
+        == ASK
+    )
     # вне диапазона — прежние правила (недоверенный хост)
     assert (
         decide_command(
@@ -357,6 +387,32 @@ def test_trusted_port_range_for_sandboxes():
         )[0]
         == ASK
     )
+
+
+def test_substitution_inner_gets_stage_env():
+    """Подстановка $(…) оценивается с присваиваниями предыдущих стадий:
+    «BASE=http://…; CODE=$(curl -s -X POST "$BASE/api/v1/tasks" …)» — запрос
+    на доверенный порт диапазона, а не «неизвестный хост» (AH-304)."""
+    trusted = frozenset({"host.docker.internal:21000-29999"})
+    cmd = (
+        "BASE=http://host.docker.internal:23000; "
+        'CODE=$(curl -s -X POST "$BASE/api/v1/tasks" '
+        '-H "Content-Type: application/json" '
+        '-d \'{"projectId":"AH","type":"story","title":"gate probe"}\' '
+        '| sed -n \'s/.*"code":"\\([^"]*\\)".*/\\1/p\'); echo "code=$CODE"; '
+        'curl -s -X POST "$BASE/api/v1/tasks/$CODE/transitions" '
+        '-H "Content-Type: application/json" -d \'{"to":"todo"}\''
+    )
+    assert decide_command(cmd, trusted_hosts=trusted)[0] == ALLOW
+    # недоверенный хост под переменной остаётся вопросом
+    external = (
+        "BASE=http://example.com:8080; "
+        'CODE=$(curl -s -X POST "$BASE/api/v1/tasks" -d \'{}\'); echo "$CODE"'
+    )
+    assert decide_command(external, trusted_hosts=trusted)[0] == ASK
+    # подстановка внутри heredoc-тела не выпадает из оценки
+    heredoc = "cat << EOF\n$(curl -s -X POST http://example.com/api -d '{}')\nEOF"
+    assert decide_command(heredoc)[0] == ASK
 
 
 def test_db_clients_read_free_write_asks():

@@ -27,7 +27,7 @@ import sqlalchemy as sa
 from repository.models import Project, Task, TaskRun
 
 from daemon.runner.reservation import release_reservation
-from daemon.scheduler.helpers import _chronicle, handoff_lines
+from daemon.scheduler.helpers import HANDOFF_CONTEXT_CODES, _chronicle, handoff_lines
 
 # лимит записи вида handoff (CHECK ck_task_artifact_handoff_len, миграция 0025)
 HANDOFF_BODY_LIMIT = 20000
@@ -161,11 +161,8 @@ async def _fallback_document(session, task: Task, run: TaskRun, cwd: str | None,
     return "\n".join(lines) + "\n"
 
 
-# коды причин, при которых следующий прогон получает ДОКУМЕНТ вместо блока
-# действий (СТ FNR_17 §4.3.4): handoff — документ агента, paused — запасной
-# документ демона; прочие обрывы (turns_limit/timeout_*/soft_turns/no_report) —
-# прежний блок последних действий
-HANDOFF_CONTEXT_CODES = frozenset({"handoff", "paused"})
+# коды причин определены в helpers.py (HANDOFF_CONTEXT_CODES) — реэкспорт
+# здесь сохраняет прежний путь импорта для читателей handoff-модуля
 
 # заголовок секции контекста — формулировка СТ §4.3.4
 CONTEXT_SECTION_TITLE = "## Handoff — документ предыдущего агента"
@@ -237,16 +234,44 @@ async def handoff_document_block(session, task_id, run_id) -> str | None:
 class HandoffMixin:
     """Приём остановленного прогона (СТ FNR_17 §4.3.3); подключается в Daemon."""
 
+    async def _pause_zone_reason(self, session, task) -> str | None:
+        """Активная пауза для гейта приёма (AH-290, AC-4.4.1.2): конкретная
+        зона раньше общей (как в stops.py) — «пауза проекта X» при
+        project.paused, иначе «пауза конвейера» при daemon.paused=true.
+        Пауз нет — None. Провайдерные паузы (paused_connections) — не зона
+        приёма: обрыв провайдера не передача работы, отчёт применяется по
+        обычным правилам (dossier §5.2)."""
+        project = await session.get(Project, task.project_id)
+        if project is not None and project.paused:
+            return f"пауза проекта {project.mnemonic}"
+        paused = (
+            await session.execute(
+                sa.text("SELECT value FROM app_setting WHERE key = 'daemon.paused'")
+            )
+        ).scalar_one_or_none()
+        if paused == "true":
+            return "пауза конвейера"
+        return None
+
     async def _accept_stopped_run(
         self, task, agent, report, cfg, run_id: str | None, run_cwd: str | None
     ) -> bool:
         """Точка приёма из run.py (после _after_run, до circuit-breaker и
-        _apply_report): fresh-чтение stop_requested_at строки прогона.
+        _apply_report): fresh-чтение строки прогона. Отчёт применяется
+        полностью только по ОТКРЫТОМУ прогону без запроса на остановку и вне
+        паузы (СТ FNR_17 §4.4.1, AH-290) — три гейта до обычного применения:
 
-        True — прогон остановлен по запросу и закрыт здесь (документ сохранён,
-        чеклист применён, переход/связи/подзадачи нет, статус и попытки прежние).
-        False — стоп-запроса нет (обычное применение отчёта) ИЛИ задача сошла
-        со статуса прогона: работает прежняя ветка [незавершённый отчёт]
+        1. прогон ЗАКРЫТ до применения (ручной перехват ФТ-ah-32, свип) —
+           отчёт не применяется вовсе: статус/чеклист/связи/подзадачи не
+           меняются, остаётся запись хроники о неприменённом отчёте
+           (AC-4.4.1.1); проверяется первым — у перехвата стоп-запроса нет;
+        2. стоп-запрос установлен (AH-288) — передача работы, как прежде;
+        3. пауза активна (конвейера/проекта) — та же передача работы, зонная
+           причина в хронике и детали прогона (AC-4.4.1.2).
+
+        True — отчёт применён не будет (передача работы или закрытый прогон).
+        False — обычное применение отчёта ИЛИ задача сошла со статуса
+        прогона: работает прежняя ветка [незавершённый отчёт]
         (_apply_report_txn) — документ не составляется (решение dossier §5.5).
         Сбой приёма не роняет прогон: возврат False отдаёт отчёт обычному пути.
         """
@@ -257,7 +282,7 @@ class HandoffMixin:
                 run = (
                     await session.execute(sa.select(TaskRun).where(TaskRun.id == str(run_id)))
                 ).scalar_one_or_none()
-                if run is None or run.stop_requested_at is None:
+                if run is None:
                     return False
                 fresh = (
                     await session.execute(sa.select(Task).where(Task.code == task.code))
@@ -265,6 +290,34 @@ class HandoffMixin:
                 if fresh.status_key != run.status_key:
                     # гвард stale: задача ушла со статуса прогона — прежняя ветка
                     return False
+
+                # гейт 1: прогон закрыт ДО применения — отчёт не применяется
+                if run.finished_at is not None:
+                    from repository.models import Chronicle
+
+                    summary = (report.summary_md or "").strip() if report is not None else ""
+                    session.add(
+                        Chronicle(
+                            task_id=fresh.id,
+                            event_type="agent",
+                            author_id=agent.id,
+                            author_kind="agent",
+                            message=(
+                                "Отчёт не применён: прогон закрыт до применения "
+                                "(перехват человека или освобождение резерва) — "
+                                + (summary[:300] or "текст отчёта пуст")
+                            ),
+                        )
+                    )
+                    await session.commit()
+                    return True
+
+                # гейты 2/3: стоп-запрос (AH-288) либо активная пауза (AH-290)
+                zone: str | None = None
+                if run.stop_requested_at is None:
+                    zone = await self._pause_zone_reason(session, fresh)
+                    if zone is None:
+                        return False
 
                 handoff_md = report.handoff_md if report is not None else None
                 fallback = not (handoff_md or "").strip()
@@ -337,13 +390,14 @@ class HandoffMixin:
                     )
                 )
                 where = f", файл {file_path}" if file_path else ""
+                zone_note = f"; {zone}" if zone else ""
                 if fallback:
                     session.add(
                         _chronicle(
                             fresh.id,
                             "agent",
                             f"Документ передачи составлен демоном (агент не оставил документ) — "
-                            f"запись handoff v{ver}{where}, причина paused",
+                            f"запись handoff v{ver}{where}, причина paused{zone_note}",
                         )
                     )
                 else:
@@ -351,7 +405,8 @@ class HandoffMixin:
                         _chronicle(
                             fresh.id,
                             "agent",
-                            f"Документ передачи принят от агента — запись handoff v{ver}{where}",
+                            f"Документ передачи принят от агента — запись handoff v{ver}{where}"
+                            f"{zone_note}",
                         )
                     )
                 if file_note:
@@ -364,12 +419,14 @@ class HandoffMixin:
                     await self._apply_checklist_updates(session, fresh, report)
 
                 # закрытие: «прерван» + код handoff|paused, stopped_at (CHECK
-                # требует stop_requested_at — он установлен); статус задачи и
+                # требует stop_requested_at — при паузе без запроса условный
+                # UPDATE ниже остаётся честным no-op); статус задачи и
                 # retry_count НЕ меняются
+                head = f"работа остановлена ({zone})" if zone else "остановлен по запросу"
                 detail = (
-                    "остановлен по запросу — агент не оставил документ, составлен демоном"
+                    f"{head} — агент не оставил документ, составлен демоном"
                     if fallback
-                    else "остановлен по запросу — документ передачи принят"
+                    else f"{head} — документ передачи принят"
                 )
                 await release_reservation(
                     session,

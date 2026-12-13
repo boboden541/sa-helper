@@ -116,7 +116,14 @@ async def release_reservation(
     await session.execute(
         sa.update(TaskRun)
         # run_id бывает и str, и asyncpg-UUID (тесты/вызовы демона) — приводим
-        .where(TaskRun.id == (run_id if isinstance(run_id, uuid.UUID) else uuid.UUID(str(run_id))))
+        .where(
+            TaskRun.id == (run_id if isinstance(run_id, uuid.UUID) else uuid.UUID(str(run_id))),
+            # гвард AH-290 (AC-4.4.1.3): прогон, уже закрытый без нас (ручной
+            # перехват ФТ-ah-32, свип), не перезаписывается — исход/время/код
+            # закрытого прогона остаются как были; повторное освобождение
+            # становится идемпотентным no-op вместо порчи истории
+            TaskRun.finished_at.is_(None),
+        )
         .values(finished_at=now, outcome=outcome, detail=detail, reason_code=reason_code)
     )
     # резерв задачи снимаем только когда активных прогонов не осталось

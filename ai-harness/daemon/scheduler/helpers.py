@@ -84,6 +84,14 @@ from repository.models import Task
 log = logging.getLogger("daemon")
 
 
+# коды причин, при которых следующий прогон получает ДОКУМЕНТ вместо блока
+# действий (СТ FNR_17 §4.3.4): handoff — документ агента, paused — запасной
+# документ демона; прочие обрывы (turns_limit/timeout_*/soft_turns/no_report) —
+# прежний блок последних действий. Определён здесь (helpers), а не в handoff.py:
+# handoff.py уже импортирует хелперы отсюда — обратный импорт дал бы цикл.
+HANDOFF_CONTEXT_CODES = frozenset({"handoff", "paused"})
+
+
 async def _next_retry_at(
     session: AsyncSession, task_id, status_key: str, cfg: dict[str, str]
 ) -> dt.datetime | None:
@@ -93,12 +101,20 @@ async def _next_retry_at(
     - перехват человеком (interrupted) — максимальная пауза: у человека тихое окно,
       чтобы забрать задачу себе, а демон не перезапускал агента у него из рук;
     - успех без перехода (тот же статус) — максимальная пауза: агент отчитался,
-      но ничего не изменил; повтор сразу же означал бы вечный цикл."""
+      но ничего не изменил; повтор сразу же означал бы вечный цикл;
+    - прогон, закрытый передачей работы (handoff/paused — СТ §4.4.1, AH-290),
+      паузы не создаёт вовсе: задача стартует на первом тике после снятия паузы."""
     from repository.models import TaskRun
 
     row = (
         await session.execute(
-            sa.select(TaskRun.finished_at, TaskRun.attempt_no, TaskRun.outcome, TaskRun.status_key)
+            sa.select(
+                TaskRun.finished_at,
+                TaskRun.attempt_no,
+                TaskRun.outcome,
+                TaskRun.status_key,
+                TaskRun.reason_code,
+            )
             .where(
                 TaskRun.task_id == task_id,
                 TaskRun.outcome.in_(("failed", "interrupted", "success")),
@@ -112,11 +128,21 @@ async def _next_retry_at(
     return _retry_at_from_run(row, status_key, cfg)
 
 
-def _retry_at_from_run(run, status_key: str, cfg: dict[str, str]) -> dt.datetime:
+def _retry_at_from_run(run, status_key: str, cfg: dict[str, str]) -> dt.datetime | None:
     """Чистая часть расчёта паузы: run = (finished_at, attempt_no, outcome,
-    status_key) — общий для одиночного и пакетного чтения (анализ 30.10.2026)."""
+    status_key[, reason_code]) — общий для одиночного и пакетного чтения
+    (анализ 30.10.2026). Пятый элемент (reason_code) опционален: старые
+    4-элементные кортежи читаются как прежде.
+
+    None — паузы нет (СТ §4.4.1.5, AH-290): последний прогон закрыт передачей
+    работы (interrupted + handoff/paused). Прочие interrupted (ручной перехват
+    без кода, soft_turns, stale_status) — прежняя максимальная пауза
+    (ФТ-ah-32, AC-4.4.1.7/8)."""
     pauses = retry_pauses_minutes(cfg)
     finished_at, attempt_no, outcome, run_sk = run[0], run[1], run[2], run[3]
+    reason = run[4] if len(run) > 4 else None
+    if outcome == "interrupted" and reason in HANDOFF_CONTEXT_CODES:
+        return None
     # «success на той же стадии»: сравнение ключей остаётся (хелпер синхронный,
     # kind-запрос требует async) — перенесено в baseline grep-барьера (ФНР-16)
     if outcome in ("interrupted", "success") and (outcome == "interrupted" or run_sk == status_key):

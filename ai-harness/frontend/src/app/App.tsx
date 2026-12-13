@@ -4,7 +4,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 declare const __APP_BUILD__: string
-import { api, type PipelineProject, type PipelineWarning, type TaskCard } from '../api/client'
+import { api, type PipelineProject, type PipelineWarning, type ProjectConveyorState, type ProjectInfo, type TaskCard } from '../api/client'
 import { Board } from '../features/board/Board'
 import { CreateDialog } from '../features/task-create/CreateDialog'
 import { ListView } from '../features/task-list/ListView'
@@ -18,6 +18,9 @@ import { currentToasts, subscribeToasts, toast } from '../shared/toast'
 import { installUndoHotkey, lastUndoLabel, subscribeUndo, undoLast } from '../shared/undo'
 import { approvalsMuted, refreshApprovals, subscribeApprovals, toggleApprovalsMute } from '../shared/approvals'
 import { canceledOnly } from '../features/board/canceledFeed'
+import { currentLiveProjects, subscribeLive } from '../shared/live'
+import { mergeProjectStates, sameProjectStates } from '../features/projects/projectRowModel'
+import { ProjectRow } from '../features/projects/ProjectRow'
 
 const TYPE_FILTERS = [
   ['', 'Все'], ['story', 'Истории'], ['common_task', 'Задачи'],
@@ -91,7 +94,9 @@ export function App() {
     }).catch((err: Error) => toast(err.message, 'bad'))
   }
   const [undoLabel, setUndoLabel] = useState<string | null>(null)
-  const [projects, setProjects] = useState<{ mnemonic: string; name: string; isArchived: boolean; openCount?: number }[]>([])
+  const [projects, setProjects] = useState<ProjectInfo[]>([])
+  // живые состояния проектов (AH-295): поток ≤2 с, фолбэк-опрос ≤60 с ниже
+  const [liveStates, setLiveStates] = useState<ProjectConveyorState[]>([])
   const [needLogin, setNeedLogin] = useState(false)
   const [boardEdit, setBoardEdit] = useState(false)
   const narrowFilters = useNarrowFilters()
@@ -161,29 +166,50 @@ export function App() {
   useEffect(() => {
     try { localStorage.setItem(TYPES_KEY, JSON.stringify(typeFilters)) } catch { /* приватный режим */ }
   }, [typeFilters])
-  const [projCounts, setProjCounts] = useState<Record<string, number>>({})
+  const loadProjects = () => {
+    void api.projects().then((list) => setProjects(list)).catch(() => {})
+  }
+  useEffect(loadProjects, [view])
+  // Живые состояния проектов (AH-295, AC-5.2.1.9 ≤2 с): тот же live-слой, второй
+  // EventSource на вкладку не заводится; сравнение по содержимому — тик потока
+  // без изменений не перерисовывает строки
+  useEffect(() => subscribeLive(() => {
+    const next = currentLiveProjects()
+    setLiveStates((cur) => (sameProjectStates(cur, next) ? cur : next))
+  }), [])
+  // Пауза поменялась не из этой вкладки — перечитать /projects (мета подсказки:
+  // время, автор, причина живут только там)
+  const pauseSig = useRef('')
   useEffect(() => {
-    void api.projects().then((list) => {
-      setProjects(list)
-      setProjCounts(Object.fromEntries(list.map((x) => [x.mnemonic, x.openCount ?? 0])))
-    }).catch(() => {})
-  }, [view])
+    const sig = liveStates.map((x) => `${x.mnemonic}:${x.paused ? 1 : 0}`).sort().join(',')
+    if (pauseSig.current !== '' && sig !== pauseSig.current) loadProjects()
+    pauseSig.current = sig
+  }, [liveStates])
   const [warnings, setWarnings] = useState<PipelineWarning[]>([])
   const [pipelineProjects, setPipelineProjects] = useState<PipelineProject[]>([])
   const [pipelinePaused, setPipelinePaused] = useState(false)
-  const [connInfo, setConnInfo] = useState<{ name: string; model: string } | null | undefined>(undefined)
-  useEffect(() => {
+  const loadPipeline = () => {
     void api.pipelineStatus().then((r) => {
       setWarnings(r.warnings)
       // имя и время проверки пути плашка берёт из projects[] того же ответа —
       // один снимок на плашку и кнопку (СТ FNR_17 §5.1.2.2 п.7)
       setPipelineProjects(r.projects ?? [])
-      setPipelinePaused(Boolean((r as { paused?: boolean }).paused))
+      setPipelinePaused(Boolean(r.paused))
+      const projectsLive = r.projects ?? []
+      setLiveStates((cur) => (sameProjectStates(cur, projectsLive) ? cur : projectsLive))
     }).catch(() => {})
+  }
+  const [connInfo, setConnInfo] = useState<{ name: string; model: string } | null | undefined>(undefined)
+  useEffect(() => {
+    loadPipeline()
+    // фолбэк ≤60 с (AC-5.2.1.9): опрос состояния конвейера страхует поток —
+    // при мёртвом SSE остаётся единственным каналом обновления строк
+    const timer = setInterval(loadPipeline, 60000)
     void api.requestProviders().then((list) => {
       const a = list.find((c) => c.isActive)
       setConnInfo(a ? { name: a.name, model: a.model } : null)
     }).catch(() => setConnInfo(null))
+    return () => clearInterval(timer)
   }, [view])
 
   const togglePipeline = () => {
@@ -293,14 +319,10 @@ export function App() {
         <button className={`nav-btn ${view === 'board' ? 'active' : ''}`} onClick={() => navigate('#board')}>Доска</button>
         <button className={`nav-btn ${view === 'list' ? 'active' : ''}`} onClick={() => navigate('#list')}>Список</button>
         <div className="side-h">Проекты</div>
-        {projects.filter((p) => !p.isArchived).map((p) => (
-          <button key={p.mnemonic}
-            className={`proj ${project === p.mnemonic ? 'active' : ''}`}
-            title={project === p.mnemonic ? 'Показаны все проекты' : `Доска проекта ${p.name}`}
-            onClick={() => setProject(project === p.mnemonic ? null : p.mnemonic)}>
-            <span className="mn">{p.mnemonic}</span><span className="nm">{p.name}</span>
-            <span className="badge num">{projCounts[p.mnemonic] ?? 0}</span>
-          </button>
+        {mergeProjectStates(projects, liveStates).filter((p) => !p.isArchived).map((p) => (
+          <ProjectRow key={p.mnemonic} row={p} active={project === p.mnemonic}
+            onSelect={() => setProject(project === p.mnemonic ? null : p.mnemonic)}
+            onSync={() => { loadProjects(); loadPipeline() }} />
         ))}
         <div className="side-foot">
           <div className="daemon">
