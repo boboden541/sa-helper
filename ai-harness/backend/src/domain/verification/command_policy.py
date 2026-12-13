@@ -42,13 +42,55 @@
 7. Рекурсивное удаление восстановимых артефактов (node_modules, dist,
    temp) — свободно; прочее rm -r — вопрос.
 
-Режим: daemon.command_policy = enforce (по умолчанию) | off.
+Слои: парсинг — command_parse, зоны ресурсов — command_zones; здесь —
+вердикты. Режим: daemon.command_policy = enforce (по умолчанию) | off.
 """
 
 from __future__ import annotations
 
 import re
-import shlex
+
+from domain.verification.command_parse import CURL_PIPE_SHELL as _CURL_PIPE_SHELL
+from domain.verification.command_parse import WRAPPERS as _WRAPPERS
+from domain.verification.command_parse import collect_env as _collect_env
+from domain.verification.command_parse import curl_host as _curl_host
+from domain.verification.command_parse import curl_method as _curl_method
+from domain.verification.command_parse import expand_vars as _expand_vars
+from domain.verification.command_parse import (
+    normalize_command,
+    split_compound,
+    split_stages,
+)
+from domain.verification.command_parse import split_substitutions as _split_substitutions
+from domain.verification.command_parse import tokens as _tokens
+from domain.verification.command_zones import (
+    _LOCAL_HOST_ALIASES,
+    command_signature,
+    parse_protected_dbs,
+    parse_protected_ports,
+)
+from domain.verification.command_zones import db_protected as _db_protected
+from domain.verification.command_zones import docker_cross_guard as _docker_cross_guard
+from domain.verification.command_zones import host_trusted as _host_trusted
+
+__all__ = [
+    "ALLOW",
+    "ASK",
+    "MODE_ENFORCE",
+    "MODE_OFF",
+    "REFUSE",
+    "command_signature",
+    "consent_verdict",
+    "decide_command",
+    "decide_with_policy",
+    "describe",
+    "normalize_command",
+    "parse_protected_dbs",
+    "parse_protected_ports",
+    "policy_from_settings",
+    "split_compound",
+    "split_stages",
+]
 
 ALLOW = "allow"
 ASK = "ask"
@@ -111,24 +153,13 @@ ASK_DEFAULT: tuple[str, ...] = (
     r"^(eval|exec)\b",
 )
 
-# «скачать и выполнить» — отказ без вариантов
-_CURL_PIPE_SHELL = re.compile(r"^(curl|wget)\b.*\|\s*(ba|z|da)?sh\b", re.S)
-
-# запись/админ в БД через клиентские утилиты — вопрос человеку; SELECT,
-# инроспекция information_schema и чтение — свободны (принцип согласий)
+# запись/админ в БД через клиентские утилиты — по зонам (концепт Б); SELECT,
+# инроспекция information_schema и чтение — свободны
 _DB_WRITE_RE = re.compile(
     r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|GRANT|REVOKE|COPY|"
     r"VACUUM|REINDEX|pg_terminate_backend|pg_reload_conf|pg_drop|pg_resetwal)\b",
     re.IGNORECASE,
 )
-
-_WRAPPERS = {"nohup", "time", "nice", "env", "command"}
-# значение присваивания — без пробелов или в кавычках целиком; иначе
-# «PG="docker exec x psql …"» рвалось на «exec …» и давало ложный вопрос.
-# [^\s"']* не съедает кавычку: бэктрекинг альтернативы ломал парсинг
-_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|[^\s\"']*)\s+")
-_VAR_RE = re.compile(r"\$\{(\w+)\}|\$(\w+)")
-_HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 
 # интерпретаторы/оболочки: граница «код или данные»
 _SHELLS = {"sh", "bash", "zsh", "dash", "fish", "ksh"}
@@ -165,140 +196,6 @@ _RECYCLABLE_SUFFIX = (".egg-info",)
 _TEMP_DIRS = ("/tmp/", "/tmp", "/var/folders/", "$TMPDIR", "${TMPDIR}", "~/tmp/")
 
 
-def normalize_command(command: str) -> str:
-    """Каноническая форма для сравнения и «всегда разрешать»: без лишних
-    пробелов, без ведущих присваиваний переменных."""
-    text = (command or "").strip()
-    while True:
-        m = _ASSIGN_RE.match(text)
-        if not m:
-            break
-        text = text[m.end() :]
-    return re.sub(r"\s+", " ", text)
-
-
-def split_compound(command: str) -> list[str]:
-    """Разбивает «a && b; c | d» на простые команды с учётом кавычек.
-    Тела heredoc вырезаются ДО разбора — иначе payload разрезался на «команды»
-    и ложные REFUSE/ASK приходили из текста данных."""
-    return [stage for stage, _after_pipe in split_stages(command)]
-
-
-def split_stages(command: str) -> list[tuple[str, bool]]:
-    """Стадии команды с флагом «стадия после пайпа» (код из конвейера).
-    Тела heredoc вырезаются до разбора. Текст стадии сохраняет КАВЫЧКИ:
-    склейка токенов через пробел теряла границы квотённого значения —
-    «PG="docker exec …"» разваливалась на присваивание+команду и давала
-    ложный вердикт по обрывку «exec …»."""
-    text = _blank_heredocs(command.replace("\r", ""))
-    text = text.replace("\n", " ; ")
-    parts: list[str] = []
-    pipe_flags: list[bool] = []
-    buf: list[str] = []
-    last_pipe = False
-
-    def flush():
-        nonlocal last_pipe
-        if "".join(buf).strip():
-            parts.append("".join(buf))
-            pipe_flags.append(last_pipe)
-        buf.clear()
-        last_pipe = False
-
-    i, n = 0, len(text)
-    while i < n:
-        ch = text[i]
-        if ch in ('"', "'"):
-            quote = ch
-            buf.append(ch)
-            i += 1
-            while i < n:
-                if text[i] == "\\" and quote == '"':
-                    buf.append(text[i : i + 2])
-                    i += 2
-                    continue
-                buf.append(text[i])
-                if text[i] == quote:
-                    i += 1
-                    break
-                i += 1
-            continue
-        two = text[i : i + 2]
-        if two in ("&&", "||"):
-            flush()
-            last_pipe = False
-            i += 2
-            continue
-        if ch in ";|&":
-            flush()
-            last_pipe = ch == "|"
-            i += 1
-            continue
-        buf.append(ch)
-        i += 1
-    flush()
-    return list(zip(parts, pipe_flags, strict=False))
-
-
-def _blank_heredocs(text: str) -> str:
-    """Тело heredoc → пустые строки; на строке-головке остаётся маркер
-    __HEREDOC__ (явный скрипт). Закрывающее слово тоже пустится."""
-    if "<<" not in text:
-        return text
-    out: list[str] = []
-    word: str | None = None
-    for line in text.split("\n"):
-        if word is None:
-            m = _HEREDOC_RE.search(line)
-            if m:
-                word = m.group(2)
-                out.append(line[: m.end()] + " __HEREDOC__")
-            else:
-                out.append(line)
-            continue
-        if line.strip().lstrip("-") == word:
-            word = None
-            out.append("")
-        else:
-            out.append("")
-    return "\n".join(out)
-
-
-def _tokens(part: str) -> list[str]:
-    try:
-        return shlex.split(part, posix=True)
-    except ValueError:
-        return part.split()
-
-
-def _collect_env(part: str) -> dict[str, str]:
-    """Присваивания стадии («B=http://…», PG="docker exec …") — для разворота
-    $VAR в следующих стадиях. Значение может быть в кавычках с пробелами:
-    shlex снимает кавычки, токен «PG=docker exec …» остаётся одним."""
-    try:
-        tokens = shlex.split((part or "").strip(), posix=True)
-    except ValueError:
-        tokens = (part or "").split()
-    env: dict[str, str] = {}
-    for tok in tokens:
-        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", tok)
-        if not m:
-            break
-        env[m.group(1)] = m.group(2)
-    return env
-
-
-def _expand_vars(part: str, env: dict[str, str]) -> str:
-    """$VAR и ${VAR} → значения присваиваний из предыдущих стадий той же
-    команды. Неизвестная переменная остаётся как есть (доверия не будет)."""
-
-    def repl(m: re.Match) -> str:
-        name = m.group(1) or m.group(2)
-        return env.get(name, m.group(0))
-
-    return _VAR_RE.sub(repl, part)
-
-
 def _rm_operands_recyclable(operands: list[str]) -> bool:
     """Все операнды rm -r — восстановимые каталоги/суффиксы или temp."""
     if not operands:
@@ -313,260 +210,6 @@ def _rm_operands_recyclable(operands: list[str]) -> bool:
             continue
         return False
     return True
-
-
-def _curl_method(tokens: list[str]) -> str:
-    """HTTP-метод curl/wget: -X METHOD или неявные флаги данных/загрузки."""
-    for i, t in enumerate(tokens):
-        if t in ("-X", "--request") and i + 1 < len(tokens):
-            return tokens[i + 1].upper()
-    data_flags = (
-        "-d",
-        "--data",
-        "--data-raw",
-        "--data-binary",
-        "--data-urlencode",
-        "--json",
-        "-F",
-        "--form",
-        "-T",
-        "--upload-file",
-    )
-    if any(t in data_flags for t in tokens):
-        return "POST"
-    return "GET"
-
-
-def _curl_host(tokens: list[str]) -> tuple[str, int] | None:
-    """(host, port) первого http(s)/схемного адреса в curl/wget."""
-    from urllib.parse import urlparse
-
-    for t in tokens:
-        if "://" not in t:
-            continue
-        parsed = urlparse(t)
-        host = (parsed.hostname or "").lower()
-        port = parsed.port
-        if not host:
-            continue
-        if port is None:
-            port = 443 if parsed.scheme == "https" else 80
-        return host, port
-    return None
-
-
-# «локальная машина» с точки зрения агента: один и тот же стенд под разными
-# именами (манифест пишет host.docker.internal, агент в команде — 127.0.0.1)
-_LOCAL_HOST_ALIASES = frozenset({"localhost", "127.0.0.1", "::1", "host.docker.internal"})
-
-
-def _host_trusted(host: str, port: int, trusted: frozenset[str] | set[str]) -> str | None:
-    """Вид сопоставления «host:port» с доверием: «exact» (точный адрес из
-    манифеста/настройки) или «range» (диапазон «host:lo-hi» — FNR_18:
-    песочницы берут случайный порт из 21000–29999 — каждая новая песочница
-    не должна спрашивать человека). Диапазон — только на том же хосте;
-    loopback-алиасы эквивалентны друг другу."""
-    h = (host or "").lower().strip(".")
-    names = _LOCAL_HOST_ALIASES if h in _LOCAL_HOST_ALIASES else {h}
-    for name in names:
-        if f"{name}:{port}" in trusted:
-            return "exact"
-    for name in names:
-        prefix = f"{name}:"
-        for entry in trusted or ():
-            if not entry.startswith(prefix):
-                continue
-            rest = entry[len(prefix) :]
-            if "-" in rest:
-                try:
-                    lo, hi = (int(x) for x in rest.split("-", 1))
-                except ValueError:
-                    continue
-                if lo <= port <= hi:
-                    return "range"
-    return None
-
-
-# дефолты защищённых зон живого контура живут в домене: защита действует
-# даже без настроенных ключей; «off» в настройке выключает зону сознательно
-PROTECTED_PORTS_DEFAULT = "8000,8088,5433"
-PROTECTED_DBS_DEFAULT = "5433/ai_harness"
-
-
-def parse_protected_ports(value: str | None) -> frozenset[int]:
-    """daemon.protected_ports: «8000,8088,5433» — HTTP-записи на локальные
-    алиасы с этими портами отказываются: живой контур обслуживают демон и
-    человек (FNR_18). Чтение — свободно. Пусто/нет ключа — дефолт, «off» —
-    зона снята владельцем сознательно."""
-    text = (value or "").strip()
-    if text.lower() in ("off", "0"):
-        return frozenset()
-    if not text:
-        text = PROTECTED_PORTS_DEFAULT
-    out: set[int] = set()
-    for chunk in re.split(r"[,\s]+", text):
-        chunk = chunk.strip()
-        if chunk.isdigit():
-            out.add(int(chunk))
-    return frozenset(out)
-
-
-def parse_protected_dbs(value: str | None) -> tuple:
-    """daemon.protected_dbs: записи вида «host:port/db» или «port/db»
-    (host нет — совпадение по любому хосту). По умолчанию «5433/ai_harness» —
-    живая БД конвейера; запись в неё клиентскими утилитами отказывается.
-    «off» — зона снята владельцем сознательно."""
-    text = (value or "").strip()
-    if text.lower() in ("off", "0"):
-        return ()
-    if not text:
-        text = PROTECTED_DBS_DEFAULT
-    out = []
-    for chunk in re.split(r"[,\n]+", text):
-        chunk = chunk.strip().lower()
-        if not chunk or "/" not in chunk:
-            continue
-        head, _, db = chunk.rpartition("/")
-        host: str | None = None
-        if ":" in head:
-            host, _, port = head.rpartition(":")
-            host = host.strip(".") or None
-        else:
-            port = head
-        if port.isdigit() and db:
-            out.append((host, int(port), db))
-    return tuple(out)
-
-
-def _docker_cross_guard(tokens: list[str], task_prefix: str | None) -> tuple[str, str] | None:
-    """Чужой песок задачи — защищённая зона: docker-операции над контейнерами
-    harness-<иной код> и compose -p harness-<иной код> отказываются. Свои
-    контейнеры (harness-<свой код>-*) и нейтральные имена — без мнения
-    (None: дальше решают встроенные списки)."""
-    if not task_prefix:
-        return None
-    text = " ".join(tokens)
-    if re.search(r"\bharness-[A-Za-z0-9_.-]+", text) is None and not re.search(
-        r"(^|\s)-p\s+(--project-name\s+)?harness-", text
-    ):
-        return None
-    # compose -p harness-<код>: чужой проект задачи — отказ
-    if len(tokens) > 1 and tokens[1] == "compose":
-        for i, t in enumerate(tokens[2:], start=2):
-            if t in ("-p", "--project-name") and i + 1 < len(tokens):
-                project = tokens[i + 1].lower()
-                if project.startswith("harness-") and not _is_own_sandbox(project, task_prefix):
-                    return REFUSE, "чужой песок задачи (compose -p harness-…)"
-                return None
-        return None
-    # контейнеры/образы: имена = не-флаговые токены после подкоманды (best effort)
-    names = [
-        t.split(":", 1)[0].lstrip("/")
-        for t in tokens[2:]
-        if not t.startswith("-")
-        and t
-        not in (
-            "exec",
-            "rm",
-            "rmi",
-            "kill",
-            "stop",
-            "start",
-            "restart",
-            "pause",
-            "unpause",
-            "create",
-            "run",
-            "update",
-            "rename",
-            "commit",
-            "cp",
-            "attach",
-            "wait",
-        )
-    ]
-    for name in names:
-        if name.startswith("harness-") and not _is_own_sandbox(name, task_prefix):
-            return REFUSE, f"чужой песок задачи ({name})"
-    return None
-
-
-def _is_own_sandbox(name: str, task_prefix: str | None) -> bool:
-    """Имя контейнера/проекта — свой песок? Граница префикса обязательна:
-    «harness-ah293-…» не свой для AH-29 («harness-ah29» — не префикс с чертой)."""
-    if not task_prefix:
-        return True  # защита чужого песка не активна (нет кода задачи)
-    return name == task_prefix or name.startswith(task_prefix + "-")
-
-
-def _db_protected(tokens: list[str], protected_dbs: tuple) -> bool:
-    """Цель DB-клиента — защищённая БД конвейера? Разбираются -h/-p/-d,
-    позиционное имя базы и URI-строка подключения; нет базы — не защищено."""
-    host: str | None = None
-    port: int | None = None
-    db: str | None = None
-    skip_next = False
-    for i, t in enumerate(tokens[1:], start=1):
-        if skip_next:
-            skip_next = False
-            continue
-        if t.startswith("--"):
-            continue
-        if t in ("-h", "--host") and i + 1 < len(tokens):
-            host = tokens[i + 1]
-            skip_next = True
-        elif t in ("-p", "-P", "--port") and i + 1 < len(tokens):
-            port = int(tokens[i + 1]) if tokens[i + 1].isdigit() else None
-            skip_next = True
-        elif t in ("-d", "--db", "--database") and i + 1 < len(tokens):
-            db = tokens[i + 1]
-            skip_next = True
-        elif (
-            t.split("://", 1)[0]
-            in (
-                "postgresql",
-                "postgres",
-                "mysql",
-                "mongodb",
-                "redis",
-            )
-            and "://" in t
-        ):
-            from urllib.parse import urlparse
-
-            parsed = urlparse(t)
-            host = parsed.hostname
-            port = parsed.port
-            db = (parsed.path or "").lstrip("/") or None
-    if db is None:
-        return False
-    if port is None:
-        port = 5432
-    host = (host or "localhost").lower().strip(".")
-    for p_host, p_port, p_db in protected_dbs or ():
-        if p_port != port or p_db != db.lower():
-            continue
-        if p_host is None:  # запись без хоста — совпадение по любому хосту
-            return True
-        if host == p_host:
-            return True
-        if host in _LOCAL_HOST_ALIASES and p_host in _LOCAL_HOST_ALIASES:
-            return True
-    return False
-
-
-def command_signature(command: str) -> str | None:
-    """Сигнатура «разрешить всегда» (концепт Б п.6): для curl/wget —
-    «программа МЕТОД host:port», чтобы «-m 10» и «-m 15» одного запроса
-    были одним согласием. Для прочих команд — None (точная строка)."""
-    tokens = _tokens(normalize_command(command))
-    if not tokens or tokens[0].rsplit("/", 1)[-1].lower() not in ("curl", "wget"):
-        return None
-    method = _curl_method(tokens)
-    host_port = _curl_host(tokens)
-    if host_port is None:
-        return None
-    return f"{tokens[0].lower()} {method} {host_port[0]}:{host_port[1]}"
 
 
 def classify_simple(
@@ -803,43 +446,6 @@ def decide_command(
         if verdict == REFUSE:
             break
     return verdict, reason
-
-
-def _split_substitutions(text: str) -> tuple[str, list[str]]:
-    """`…` и $(…) → плейсхолдер _SUB_ в тексте + список внутренностей
-    (первый уровень вложенности). Детект по сырому тексту: normalize съедает
-    «RESP=$(…» как присваивание."""
-    if "`" not in text and "$(" not in text:
-        return text, []
-    out: list[str] = []
-    inners: list[str] = []
-    i = 0
-    while i < len(text):
-        ch = text[i]
-        if ch == "`":
-            j = text.find("`", i + 1)
-            if j == -1:
-                out.append(text[i:])
-                break
-            inners.append(text[i + 1 : j])
-            out.append(" _SUB_ ")
-            i = j + 1
-            continue
-        if text.startswith("$(", i):
-            depth, j = 1, i + 2
-            while j < len(text) and depth:
-                if text[j] == "(":
-                    depth += 1
-                elif text[j] == ")":
-                    depth -= 1
-                j += 1
-            inners.append(text[i + 2 : j - 1])
-            out.append(" _SUB_ ")
-            i = j
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out), inners
 
 
 def _classify_stage(
