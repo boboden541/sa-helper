@@ -18,7 +18,6 @@ set -euo pipefail
 CMD="${1:-ps}"
 DIR="$(cd "$(dirname "$0")/../ai-harness" && pwd)"
 ENV_FILE="$DIR/.env.sandbox"
-PROJECT="${HARNESS_SANDBOX_PROJECT:-harness-sandbox}"
 
 if [ ! -f "$ENV_FILE" ]; then
     echo "Нет $ENV_FILE — скопируйте .env.sandbox.example и поправьте при нужде" >&2
@@ -32,28 +31,42 @@ load_env() {
     set +a
 }
 
+# проект compose — ПОСЛЕ load_env: COMPOSE_PROJECT_NAME из env песка главнее
+# дефолта (иначе -p с дефолтом уводит контейнеры чужого проекта песка —
+# найдено 12.12.2026, AH-295: сеть/лейблы пересекались с активным стеком).
+# Приоритет: HARNESS_SANDBOX_PROJECT (внешнее окружение) > COMPOSE_PROJECT_NAME
+# (env песка) > harness-sandbox.
+load_env
+PROJECT="${HARNESS_SANDBOX_PROJECT:-${COMPOSE_PROJECT_NAME:-harness-sandbox}}"
+
+# необязательный override (AH_SANDBOX_OVERRIDE в env песка): локальные
+# правки биндов (например хостовые пути вместо относительных)
+compose_files() {
+    F="-f $DIR/docker-compose.yml"
+    if [ -n "${AH_SANDBOX_OVERRIDE:-}" ] && [ -f "$AH_SANDBOX_OVERRIDE" ]; then
+        F="$F -f $AH_SANDBOX_OVERRIDE"
+    fi
+    echo "$F"
+}
+
 case "$CMD" in
     build)
         cd "$DIR"
-        load_env
-        docker compose -p "$PROJECT" build backend frontend daemon
+        docker compose $(compose_files) -p "$PROJECT" build backend frontend daemon
         ;;
     up)
         cd "$DIR"
-        load_env
-        docker compose -p "$PROJECT" --profile daemon up -d
+        docker compose $(compose_files) -p "$PROJECT" --profile daemon up -d
         echo "Песок ${PROJECT} поднят (порты и имена — из ${ENV_FILE})"
         ;;
     down)
         cd "$DIR"
-        load_env
-        docker compose -p "$PROJECT" --profile daemon down -v --remove-orphans
+        docker compose $(compose_files) -p "$PROJECT" --profile daemon down -v --remove-orphans
         echo "Песок ${PROJECT} снесён с томами"
         ;;
     ps)
         cd "$DIR"
-        load_env
-        docker compose -p "$PROJECT" ps
+        docker compose $(compose_files) -p "$PROJECT" ps
         ;;
     *)
         echo "использование: sandbox.sh up|down|ps" >&2
