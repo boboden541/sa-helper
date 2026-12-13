@@ -41,9 +41,14 @@ async def test_branch_daemon_never_touches_bridge(_test_db, monkeypatch):
 
 
 async def test_live_daemon_syncs_bridge(_test_db, monkeypatch, tmp_path):
-    """Живая база: sync_bridge работает штатно (рендерит конфиг)."""
+    """Живая база: sync_bridge работает штатно (рендерит конфиг).
+    Рестарт сайдкара подменён: суть теста — рендер и вызов рестарта, а не
+    живой docker (его нет в CI — инцидент первого CI-пула концепта Б)."""
     monkeypatch.setattr(bridge_mod, "LIVE_DB", _test_db.url.database)
     monkeypatch.setattr(bridge_mod, "CONFIG_PATH", str(tmp_path / "config.yaml"))
+    restarted = []
+    monkeypatch.setattr(bridge_mod.subprocess, "run", lambda *a, **k: restarted.append(a) or None)
     async with _maker(_test_db)() as s:
         result = await sync_bridge(s)
     assert result == "rendered"
+    assert len(restarted) == 1, "рестарт сайдкара вызван после рендера"
