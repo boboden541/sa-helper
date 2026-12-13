@@ -24,12 +24,19 @@ HOSTHOME=/Users/rustam               # хост-маунт живого стек
 WT_HOST=/Users/rustam/Desktop/my_projects/sa-helper-github/sa-helper/.harness/worktrees/AH-294
 
 running() { docker ps --format '{{.Names}}' | grep -qx "$1"; }
+exists()  { docker ps -a --format '{{.Names}}' | grep -qx "$1"; }
 
 ensure_run() { # name, args...
   local name="$1"; shift
   if running "$name"; then echo "уже работает: $name — пропуск"; return 0; fi
-  if docker ps -a --format '{{.Names}}' | grep -qx "$name"; then
-    echo "ОШИБКА: контейнер $name существует в нерабочем состоянии" >&2; return 1; fi
+  if exists "$name"; then
+    # свой остановленный контейнер песка (раунд 5, stop×5): пересоздаём —
+    # образы сменились на :ah-294r4; обычный docker rm (без -f) своих
+    # контейнеров — не в REFUSE-списке политики (command_policy.py:116 —
+    # отказ только на принудительный rm/rmi)
+    docker rm "$name" >/dev/null
+    echo "убран остановленный: $name"
+  fi
   docker run -d --name "$name" "$@" >/dev/null
   echo "запущен: $name"
 }
