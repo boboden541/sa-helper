@@ -349,8 +349,9 @@ class TicksMixin:
         запросом: проект, удалённый между чтением и записью, даёт 0 строк,
         не ошибку (AC-4.2.1.8); ORM-экземпляры не используются — stale-объект
         удалённого проекта уронил бы flush. Уведомления — по переходам
-        (ok|unknown → missing|readonly поднимает, missing|readonly → ok
-        снимает; переход в unknown уведомление не трогает — п. 6-7).
+        (ok|unknown → missing|readonly поднимает, missing|readonly|unknown
+        → ok снимает — в том числе правка пути на существующий каталог,
+        AH-306; переход В unknown уведомление не трогает — п. 6-7).
         Установившийся режим: чтение + запись = 2 обращения к БД (НФТ §4.2.1.5.3).
         """
         import asyncio
@@ -408,7 +409,11 @@ class TicksMixin:
                     f"Путь проекта {row['mnemonic']} недоступен: {detail}",
                     tech_detail=detail,
                 )
-            elif row["path_status"] in ("missing", "readonly") and status == "ok":
+            elif row["path_status"] in ("missing", "readonly", "unknown") and status == "ok":
+                # unknown → ok тоже восстановление (AH-306): путь только что
+                # проверен и доступен — правка пути на существующий каталог
+                # сбрасывает path_status в unknown (projects.py), прежнее
+                # уведомление по мнемонике устарело
                 await resolve(session, row["mnemonic"], ["provider_or_path_down"])
 
         # запись через Core-таблицу (не ORM-entity): executemany одним запросом,
