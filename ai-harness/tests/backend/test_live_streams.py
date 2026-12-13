@@ -11,6 +11,30 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from usecase.journal.live import activity_snapshot, chronicle_after, task_activity
 
 
+async def _mk_project(_test_db, mnemonic: str, tmp_path, **fields) -> None:
+    """Песочный проект + правка полей UPDATE-ом (образец test_pause_scenarios.py:82).
+    paused=True требует и paused_at (CHECK ck_project_pause_state) — ставим вместе."""
+    from repository.models import Project
+    from usecase.settings.projects import ProjectInput, create_project
+
+    if fields.get("paused"):
+        fields.setdefault("paused_at", dt.datetime.now(dt.timezone.utc))
+    maker = async_sessionmaker(_test_db, expire_on_commit=False)
+    async with maker() as s:
+        created = await create_project(
+            s,
+            ProjectInput(
+                name=f"Проект {mnemonic}", mnemonic=mnemonic, path=str(tmp_path / mnemonic)
+            ),
+        )
+        await s.commit()
+        if fields:
+            await s.execute(
+                sa.update(Project).where(Project.id == created.id).values(**fields)
+            )
+            await s.commit()
+
+
 async def _mk_run(
     _test_db, code: str, tokens: tuple[int, int, int], finished: bool = False
 ) -> None:
@@ -160,3 +184,86 @@ async def test_runs_log_pruned_flag(client, _test_db):
     stale, fresh = sorted(runs, key=lambda x: x["startedAt"])  # по возрастанию: старый первый
     assert stale["logPruned"] is True, "прогон старше окна хранения лог не сохраняет"
     assert fresh["logPruned"] is False, "свежий прогон мог оставить лог"
+
+
+# ---------- AH-295: состояния проектов в payload потока (СТ FNR_17 §5.2.1) ----------
+
+
+async def test_activity_snapshot_includes_project_states(client, _test_db, tmp_path):
+    """Payload потока /activity/stream — задачи + раздел projects (аддитивно):
+    пауза и состояние пути проекта доносятся вкладке ≤2 с (AC-5.2.1.9)."""
+    from usecase.journal.live import activity_payload
+
+    await _clean(_test_db)
+    code = await _mk_task(client)
+    await _mk_run(_test_db, code, (10, 20, 30))
+    now = dt.datetime.now(dt.timezone.utc)
+    await _mk_project(
+        _test_db,
+        "SB",
+        tmp_path,
+        paused=True,
+        path_status="missing",
+        path_detail="Каталог не найден",
+        path_checked_at=now,
+    )
+    maker = async_sessionmaker(_test_db, expire_on_commit=False)
+    async with maker() as s:
+        payload = await activity_payload(s)
+    assert set(payload) == {"tasks", "projects"}, "payload аддитивен: tasks + projects"
+    assert [x["code"] for x in payload["tasks"]] == [code]
+    row = next(x for x in payload["projects"] if x["mnemonic"] == "SB")
+    assert row["paused"] is True
+    assert row["pathStatus"] == "missing" and row["pathDetail"] == "Каталог не найден"
+    assert row["pathCheckedAt"] is not None
+    assert row["stopping"] is False
+    # обязательные поля строки проекта — набор фиксирует контракт для фронта
+    assert set(row) == {
+        "mnemonic", "paused", "stopping", "pathStatus", "pathDetail", "pathCheckedAt",
+    }
+
+
+async def test_project_states_snapshot_hides_archived(client, _test_db, tmp_path):
+    """Снапшот потоков отдаёт только не-архивные проекты (граница §5.2.1)."""
+    from usecase.journal.live import project_states_snapshot
+
+    await _clean(_test_db)
+    await _mk_project(_test_db, "S1", tmp_path)
+    await _mk_project(_test_db, "S2", tmp_path, is_archived=True)
+    maker = async_sessionmaker(_test_db, expire_on_commit=False)
+    async with maker() as s:
+        rows = await project_states_snapshot(s)
+    mnemonics = {x["mnemonic"] for x in rows}
+    assert "S1" in mnemonics
+    assert "S2" not in mnemonics, "архивный проект в снапшоте потока скрыт"
+
+
+async def test_project_states_snapshot_marks_stopping(client, _test_db, tmp_path):
+    """stopping=true — у проекта есть незавершённый не-чат прогон с запросом
+    на остановку; без него stopping=false (AC-5.2.1.5)."""
+    from usecase.journal.live import project_states_snapshot
+
+    await _clean(_test_db)
+    code = await _mk_task(client)  # задача проекта AH
+    await _mk_project(_test_db, "S3", tmp_path)
+    maker = async_sessionmaker(_test_db, expire_on_commit=False)
+    async with maker() as s:
+        task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        agent = (
+            (await s.execute(sa.select(User).where(User.user_type == "agent"))).scalars().first()
+        )
+        s.add(TaskRun(task_id=task.id, agent_id=agent.id, status_key=task.status_key))
+        await s.commit()
+        rows = await project_states_snapshot(s)
+        by_mn = {x["mnemonic"]: x for x in rows}
+        assert by_mn["AH"]["stopping"] is False, "прогон без запроса остановки — не stopping"
+        assert by_mn["S3"]["stopping"] is False
+        await s.execute(
+            sa.update(TaskRun)
+            .where(TaskRun.task_id == task.id)
+            .values(stop_requested_at=dt.datetime.now(dt.timezone.utc))
+        )
+        await s.commit()
+        rows = await project_states_snapshot(s)
+        by_mn = {x["mnemonic"]: x for x in rows}
+        assert by_mn["AH"]["stopping"] is True, "stop_requested_at на прогоне — stopping"
