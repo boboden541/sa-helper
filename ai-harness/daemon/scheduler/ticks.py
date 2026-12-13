@@ -12,6 +12,7 @@ import time
 import uuid
 
 import sqlalchemy as sa
+from domain.mirroring.predicates import CHILD_BLOCKED
 from repository.models import Task, TaskRelation, TaskType
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -466,7 +467,7 @@ class TicksMixin:
                 sa.select(Task, TaskType.key.label("type_key"))
                 .join(TaskType, TaskType.id == Task.task_type_id)
                 .where(
-                    Task.status_key == "blocked",
+                    Task.status_key.in_(CHILD_BLOCKED),
                     TaskType.key != "story",
                     Task.reserved_by.is_(None),
                 )
