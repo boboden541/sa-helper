@@ -9,7 +9,7 @@
 // а GET /tasks не фильтрует задачи архивных проектов — поэтому пустой
 // песочный проект удаляем насовсем, проект с данными уводим в архив
 // (минимум: он исчезает из панели проектов и из обзора демона).
-import { expect, type APIRequestContext, type Locator, type Page } from '@playwright/test'
+import { expect, type APIRequestContext, type Page } from '@playwright/test'
 
 const BASE = process.env.PLAYWRIGHT_BASE_URL ?? 'http://localhost:8088'
 
