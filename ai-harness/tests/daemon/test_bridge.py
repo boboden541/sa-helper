@@ -47,6 +47,9 @@ async def test_sync_bridge_renders_and_restarts_on_change(_test_db, tmp_path, mo
 
     from daemon.bridge import sync_bridge
 
+    # гейт «только живая БД» (FNR_18) обходится: тест валидирует рендер/рестарт
+    monkeypatch.setattr("daemon.bridge.LIVE_DB", os.environ["TEST_DATABASE_URL"].rsplit("/", 1)[-1])
+
     eng = create_async_engine(os.environ["TEST_DATABASE_URL"])
     try:
         async with async_sessionmaker(eng)() as s:

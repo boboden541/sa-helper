@@ -8,13 +8,21 @@ from __future__ import annotations
 
 import concurrent.futures
 import datetime as dt
+import time
+import uuid
 
 import sqlalchemy as sa
 from repository.models import Task, TaskRelation, TaskType
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from daemon.runner.reservation import release_reservation
-from daemon.scheduler.helpers import _chronicle
+from daemon.scheduler.helpers import _chronicle, log
+
+# AH-305 (инцидент 11.12.2026): алерт «слоты запусков зависли» — порог подряд
+# идущих тиков с занятым лимитом параллелизма при отсутствии живых прогонов
+# в БД и окно троттлинга повтора (по образцу flap-watch: только сигнал)
+_STUCK_SLOTS_TICKS = 3
+_STUCK_SLOTS_NOTIFY_WINDOW = 300.0
 
 # Аудит настроек демона (FNR_18 4.1.1-доп, инцидент 12.12.2026: max_parallel=0
 # через exec-SQL мимо API): критические ключи сравниваются со снапшотом каждый
@@ -234,10 +242,20 @@ class TicksMixin:
             {"k": key, "v": value},
         )
 
-    async def _tick_mirroring(self, session: AsyncSession) -> int:
-        """Пересчёт зеркалирования всех живых историй (постановка: каждый тик)."""
+    async def _tick_mirroring(self, session: AsyncSession, standing: dict | None = None) -> int:
+        """Пересчёт зеркалирования всех живых историй (постановка: каждый тик).
+
+        Заморозка (СТ FNR_17 §4.2.2.2.5-6): статус истории «стоящего» проекта
+        (пауза ∪ архив) в тике не пересчитывается — решает проект САМОЙ
+        истории, даже если статусы её задач в других проектах изменились;
+        история активного проекта пересчитывается по своим задачам как раньше,
+        даже если часть их стоит. Ручные пересчёты (привязка к истории, отчёт
+        агента) не через этот метод — не заморожены (СТ п.9)."""
+        from repository.project_queries import project_conveyor_states
         from usecase.story.mirror import recompute_story_mirroring
 
+        if standing is None:
+            standing = await project_conveyor_states(session)
         stories = (
             (
                 await session.execute(
@@ -251,6 +269,9 @@ class TicksMixin:
         )
         changed = 0
         for story in stories:
+            st = standing.get(story.project_id)
+            if st is not None and (st.state.paused or st.state.archived):
+                continue
             if await recompute_story_mirroring(session, story):
                 changed += 1
         return changed
@@ -411,19 +432,26 @@ class TicksMixin:
             counts[param["status"]] += 1
         return {"checked": len(params), "timed_out": bool(pending), **counts}
 
-    async def _tick_unblock(self, session: AsyncSession) -> int:
+    async def _tick_unblock(self, session: AsyncSession, standing: dict | None = None) -> int:
         """Правило AUTO_UNBLOCK: задача в blocked из-за жёстких связей возвращается
         в работу автоматически, когда последний блокер закрыт (решение владельца
         29.10.2026 — «перевод должен работать по правилам flow», подпись ребра
         «Автоматом или ручное вмешательство»). Природа блокера определяется
         наличием связей blocked_by; задачи без связей (провалы агентов, конфликт
         слияния) остаются человеку — по СТ. Истории не трогаем: их ведут зеркала
-        M1/M5. Один переход за вызов, событие с rule_code в хронику."""
+        M1/M5. Один переход за вызов, событие с rule_code в хронику.
+
+        Заморозка (СТ FNR_17 §4.2.2.2.7): задачи «стоящих» проектов (пауза ∪
+        архив) не возвращаются в работу, даже если блокираторы закрылись."""
         from domain.transition.engine import STAGE_ORDER, Subject, check_edge
         from domain.transition.graph import load_graph
         from repository.models import FlowTransition, FlowVersion
+        from repository.project_queries import project_conveyor_states
         from usecase.task.gates import load_gate_data
         from usecase.task.transition import TransitionDenied, apply_transition, task_flow_version_id
+
+        if standing is None:
+            standing = await project_conveyor_states(session)
 
         rows = (
             await session.execute(
@@ -438,6 +466,17 @@ class TicksMixin:
         ).all()
         returned = 0
         for task, _type_key in rows:
+            # заморозка правила (СТ FNR_17 §4.2.2.2.7): «стоящий» проект —
+            # пауза ∪ архив; задача без проекта (NULL) — как раньше
+            st = standing.get(task.project_id)
+            if st is not None and (st.state.paused or st.state.archived):
+                continue
+            # природа блокера — наличие связей blocked_by ЛЮБЫХ (решение
+            # 29.10.2026: «есть связи blocked_by и все блокеры закрыты»);
+            # фильтр открытых — только в still_open ниже. До 12.12.2026 здесь
+            # стоял фильтр открытых, и правило не срабатывало никогда: пустой
+            # список закрытых блокеров уходил в «не зависимости» раньше
+            # проверки still_open (найдено тестом AC-4.2.2.3 AH-283).
             blockers = (
                 (
                     await session.execute(
@@ -446,7 +485,6 @@ class TicksMixin:
                         .where(
                             TaskRelation.from_task == task.id,
                             TaskRelation.kind == "blocked_by",
-                            Task.status_key.notin_(("done", "canceled")),
                         )
                     )
                 )
@@ -522,7 +560,10 @@ class TicksMixin:
         if not self._active:
             return
         now = dt.datetime.now(dt.timezone.utc)
-        run_ids = list(self._active.keys())
+        # AH-305: пульсируют только ЖИВЫЕ слоты — записи с завершившейся
+        # asyncio-таской (зависшие при отмене/остановке прогона) консервировать
+        # пульсом нельзя: с живым пульсом heartbeat-свип их не забирает никогда
+        run_ids = [rid for rid, t in self._active.items() if not t.done()]
         await session.execute(
             sa.text(
                 "UPDATE task_run SET heartbeat_at = :n WHERE finished_at IS NULL "
@@ -530,7 +571,8 @@ class TicksMixin:
             ),
             {"n": now, "rids": run_ids},
         )
-        codes = sorted({m["task_code"] for m in self._runs.values()})
+        live_keys = set(run_ids)
+        codes = sorted({m["task_code"] for rid, m in self._runs.items() if rid in live_keys})
         await session.execute(
             sa.text(
                 "UPDATE task SET heartbeat_at = :n WHERE reserved_by IS NOT NULL "
@@ -539,6 +581,116 @@ class TicksMixin:
             {"n": now, "codes": codes},
         )
         await session.commit()
+
+    async def _sweep_stale_slots(self, session: AsyncSession) -> int:
+        """Свип-страховка зависших слотов запусков (AH-305, инцидент 11.12.2026).
+
+        Записи _active/_runs, чья asyncio-таска уже done() или чей task_run в
+        БД закрыт (finished_at) либо не существует, вычищаются автоматически:
+        иначе молчаливый break по len(_active) >= daemon.max_parallel в
+        _launch_ready глушит очередь без единой записи в логе. Страховка, а не
+        основной механизм: основной гарант — внешний finally посадки (_go в
+        launch.py). Возвращает число вычищенных слотов."""
+        if not self._active:
+            return 0
+        reaped: list[str] = []
+        # 1) таска завершилась — слот мёртв независимо от БД (консервация
+        #    done-записей в _force_stops и утечка подготовки _run_task больше
+        #    не держат зомби, но будущая регрессия не должна молчать)
+        for rid, t in list(self._active.items()):
+            if t.done():
+                reaped.append(rid)
+        # 2) прогон в БД закрыт или строки нет — слот не отражает живой прогон
+        #    (один запрос по ключам, образец — _check_interrupts)
+        rest = [rid for rid in self._active if rid not in reaped]
+        checked: list[uuid.UUID] = []
+        for rid in rest:
+            try:
+                checked.append(uuid.UUID(str(rid)))
+            except (ValueError, AttributeError, TypeError):
+                reaped.append(rid)  # мусорный ключ учёта живым прогоном быть не может
+        if checked:
+            rows = (
+                (
+                    await session.execute(
+                        sa.text(
+                            "SELECT id::text FROM task_run "
+                            "WHERE id = ANY(:rids) AND finished_at IS NULL"
+                        ),
+                        {"rids": checked},
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            live = set(rows)
+            reaped.extend(str(rid) for rid in rest if str(rid) not in live)
+        for rid in reaped:
+            self._active.pop(rid, None)
+            self._runs.pop(rid, None)
+        if reaped:
+            log.warning(
+                "свип слотов: вычищено %d зависших записей _active/_runs (%s)",
+                len(reaped),
+                ", ".join(str(rid)[:8] for rid in reaped),
+            )
+        return len(reaped)
+
+    async def _tick_stuck_slots(self, session: AsyncSession, cfg: dict[str, str]) -> bool:
+        """Наблюдаемость молчаливого стопа очереди запусков (AH-305, инцидент
+        11.12.2026): лимит параллелизма занят N тиков подряд при отсутствии
+        живых task_run в БД — уведомление «слоты запусков зависли», чтобы
+        остановка очереди больше не была невидимой. Занятый лимит при ЖИВЫХ
+        прогонах — штатная работа и не алертит (проверка живости в БД
+        обязательна). Только сигнал, повтор не чаще окна троттлинга (по образцу
+        flap-watch). True — уведомление поднято."""
+        from usecase.journal.notifications import raise_event
+
+        max_parallel = int(cfg.get("daemon.max_parallel", "4"))
+        stuck = False
+        if len(self._active) >= max_parallel:
+            rids = []
+            for rid in self._active:
+                try:
+                    rids.append(uuid.UUID(str(rid)))
+                except (ValueError, AttributeError, TypeError):
+                    continue  # мусорный ключ учёта — живым прогоном быть не может
+            live = (
+                await session.execute(
+                    sa.text(
+                        "SELECT count(*) FROM task_run "
+                        "WHERE id = ANY(:rids) AND finished_at IS NULL"
+                    ),
+                    {"rids": rids},
+                )
+            ).scalar_one()
+            stuck = live == 0
+        counter = getattr(self, "_stuck_slots_ticks", 0)
+        counter = counter + 1 if stuck else 0
+        self._stuck_slots_ticks = counter
+        if counter < _STUCK_SLOTS_TICKS:
+            return False
+        now = time.monotonic()
+        if now - getattr(self, "_stuck_slots_at", 0.0) < _STUCK_SLOTS_NOTIFY_WINDOW:
+            return False
+        self._stuck_slots_at = now
+        await raise_event(
+            session,
+            "DAEMON",
+            "stuck_slots",
+            f"Демон: слоты запусков зависли — занято {len(self._active)} из "
+            f"max_parallel={max_parallel}, живых прогонов в БД нет ({counter} тиков "
+            "подряд). Очередь запусков не движется — требуется разбор",
+        )
+        await session.commit()
+        log.warning(
+            "слоты запусков зависли: %d записей _active при max_parallel=%s без живых "
+            "прогонов в БД (%d тиков подряд) — уведомление поднято",
+            len(self._active),
+            max_parallel,
+            counter,
+        )
+        return True
 
     async def _sweep_dead_runs(self, session: AsyncSession, cfg: dict[str, str]) -> int:
         """Потеря heartbeat ≥ 3 тиков → резерв снят, попытка неудачна (AC-4.3.1.2)."""

@@ -84,7 +84,7 @@ def test_risky_commands_ask_human():
         "docker rm x",
         "sudo apt install curl",
         "pip uninstall requests",
-        "psql -c 'select 1'",
+        "psql -c 'UPDATE app_setting SET value='0''",
         "curl -X POST https://api.example.com",
         "echo 'a;b' | bash",
         "cat script.sh | sh",
@@ -164,7 +164,7 @@ def test_code_from_stdin_still_asks():
 
 def test_trusted_hosts_rules():
     trusted = frozenset({"host.docker.internal:8000", "localhost:5433"})
-    # DELETE спрашивает даже на доверенном хосте
+    # DELETE на точном адресе продуктивного стенда — вопрос человеку
     assert (
         decide_command(
             'curl -X DELETE "http://host.docker.internal:8000/api/v1/alias-columns/x"',
@@ -172,18 +172,30 @@ def test_trusted_hosts_rules():
         )[0]
         == ASK
     )
+    # loopback-алиасы — одна локальная машина: POST «127.0.0.1:8000» доверен
+    # так же, как «host.docker.internal:8000» из манифеста (AH-293)
+    assert (
+        decide_command(
+            "curl -s -m 8 -X POST http://127.0.0.1:8000/api/v1/tasks/AH-24/transitions "
+            "-H 'Content-Type: application/json' -d '{\"to\": \"todo\"}'",
+            trusted_hosts=trusted,
+        )[0]
+        == ALLOW
+    )
+    assert (
+        decide_command(
+            "curl -s -X POST http://localhost:8000/api/v1/tasks -d '{}'",
+            trusted_hosts=trusted,
+        )[0]
+        == ALLOW
+    )
     # публичный хост из манифеста доверенным не становится
     assert (
         decide_command("curl -X POST https://example.com/api -d '{}'", trusted_hosts=trusted)[0]
         == ASK
     )
-    # psql на доверенный порт — по-прежнему вопрос (клиент БД не curl)
-    assert (
-        decide_command("psql -h host.docker.internal -p 5433 -c 'select 1'", trusted_hosts=trusted)[
-            0
-        ]
-        == ASK
-    )
+    # psql SELECT — чтение свободно (принцип согласий 13.12) на любом порту
+    assert decide_command("psql -h host.docker.internal -p 5433 -c 'select 1'")[0] == ALLOW
 
 
 def test_heredoc_body_is_not_commands():
@@ -334,3 +346,109 @@ def test_live_contour_survives_arbitrary_settings():
     ):
         verdict, _ = decide_with_policy(cmd, weird)
         assert verdict == REFUSE, cmd
+
+
+def test_trusted_port_range_for_sandboxes():
+    """Диапазон доверенных портов (FNR_18): песочницы берут случайный порт
+    из 21000–29999 — пробы API песка не спрашивают человека, включая DELETE
+    (удалять в одноразовом песке нечего, AH-300); живой стек (точный адрес
+    из манифеста) и прочие порты — прежние правила."""
+    trusted = frozenset({"host.docker.internal:21000-29999"})
+    for cmd in (
+        "curl -s -m 10 -X POST http://host.docker.internal:24000/api/v1/tasks -d '{}'",
+        "curl -s -m 10 -X POST http://host.docker.internal:21333/test",
+        "curl -s http://host.docker.internal:29999/health",
+        "curl -s -m 15 -w '\\nhttp=%{http_code}\\n' -X DELETE "
+        "http://host.docker.internal:22000/api/v1/projects/98f4c544-e26f-4e03-8e6e-d599cc1130d8",
+    ):
+        assert decide_command(cmd, trusted_hosts=trusted)[0] == ALLOW, cmd
+    # DELETE на точном адресе продуктивного стека — вопрос даже при наличии
+    # диапазона (точный адрес из манифеста = живой стенд конвейера)
+    assert (
+        decide_command(
+            'curl -X DELETE "http://host.docker.internal:8000/api/v1/alias-columns/x"',
+            trusted_hosts=frozenset({"host.docker.internal:8000"})
+            | frozenset({"host.docker.internal:21000-29999"}),
+        )[0]
+        == ASK
+    )
+    # вне диапазона — прежние правила (недоверенный хост)
+    assert (
+        decide_command(
+            "curl -s -m 10 -X POST http://host.docker.internal:8000/api -d '{}'",
+            trusted_hosts=trusted,
+        )[0]
+        == ASK
+    )
+    assert (
+        decide_command(
+            "curl -s -m 10 -X POST http://host.docker.internal:20999/api -d '{}'",
+            trusted_hosts=trusted,
+        )[0]
+        == ASK
+    )
+
+
+def test_substitution_inner_gets_stage_env():
+    """Подстановка $(…) оценивается с присваиваниями предыдущих стадий:
+    «BASE=http://…; CODE=$(curl -s -X POST "$BASE/api/v1/tasks" …)» — запрос
+    на доверенный порт диапазона, а не «неизвестный хост» (AH-304)."""
+    trusted = frozenset({"host.docker.internal:21000-29999"})
+    cmd = (
+        "BASE=http://host.docker.internal:23000; "
+        'CODE=$(curl -s -X POST "$BASE/api/v1/tasks" '
+        '-H "Content-Type: application/json" '
+        '-d \'{"projectId":"AH","type":"story","title":"gate probe"}\' '
+        '| sed -n \'s/.*"code":"\\([^"]*\\)".*/\\1/p\'); echo "code=$CODE"; '
+        'curl -s -X POST "$BASE/api/v1/tasks/$CODE/transitions" '
+        '-H "Content-Type: application/json" -d \'{"to":"todo"}\''
+    )
+    assert decide_command(cmd, trusted_hosts=trusted)[0] == ALLOW
+    # недоверенный хост под переменной остаётся вопросом
+    external = (
+        "BASE=http://example.com:8080; "
+        'CODE=$(curl -s -X POST "$BASE/api/v1/tasks" -d \'{}\'); echo "$CODE"'
+    )
+    assert decide_command(external, trusted_hosts=trusted)[0] == ASK
+    # подстановка внутри heredoc-тела не выпадает из оценки
+    heredoc = "cat << EOF\n$(curl -s -X POST http://example.com/api -d '{}')\nEOF"
+    assert decide_command(heredoc)[0] == ASK
+
+
+def test_db_clients_read_free_write_asks():
+    """Принцип согласий 13.12.2026: чтение из БД (SELECT/инроспекция) —
+    свободно на любом порту (живой и песок); запись, DDL и админ-функции —
+    вопрос человеку. DROP DATABASE/SCHEMA остаётся в REFUSE."""
+    for cmd in (
+        "psql -U harness -d ai_harness -tAc 'SELECT column_name FROM information_schema.columns'",
+        "psql -h host.docker.internal -p 5433 -c 'SELECT * FROM task LIMIT 5'",
+        'source /tmp/ah292_qa/helpers.sh && psql -c "SELECT count(*) FROM task"',
+        "mongosh --eval 'db.tasks.find()'",
+        "redis-cli GET key",
+    ):
+        assert decide_command(cmd)[0] == ALLOW, cmd
+    for cmd in (
+        "psql -c \"UPDATE app_setting SET value='0' WHERE key='daemon.max_parallel'\"",
+        "psql -c 'INSERT INTO task (title) VALUES (1)'",
+        "psql -c 'TRUNCATE task'",
+        "psql -c 'SELECT pg_terminate_backend(pid) FROM pg_stat_activity'",
+        "mysql -e 'DROP TABLE users'",
+    ):
+        assert decide_command(cmd)[0] == ASK, cmd
+    # source файла — свободен (то же, что bash script.sh), eval — вопрос
+    assert decide_command("source /tmp/x/helpers.sh")[0] == ALLOW
+    assert decide_command('eval "$CMD"')[0] == ASK
+
+
+def test_chmod_in_temp_and_relative_paths_is_free():
+    """chmod/chown своих пробных скриптов (temp/относительные пути) —
+    техническая операция QA, не вопрос человеку; системные пути — вопрос."""
+    for cmd in (
+        "chmod +x /tmp/ah294-ui/wait_ok.sh",
+        "chmod +x ./probe.sh",
+        "chmod 755 ../scripts/run.sh",
+        "chown harness harness-sandbox-data",
+    ):
+        assert decide_command(cmd)[0] == ALLOW, cmd
+    for cmd in ("chmod 777 /etc/passwd", "chown root /usr/bin/docker"):
+        assert decide_command(cmd)[0] == ASK, cmd

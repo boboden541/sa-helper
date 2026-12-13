@@ -12,8 +12,13 @@ heredoc; вердикт — строгий из стадий. Принципы (
    «| xargs sh»). Риск определяет граница «код или данные», не наличие пайпа.
 2. Доверенные хосты: адреса, которые конвейер сам вручил агенту (манифест
    стенда .harness/stand.json — только внутренние адреса, обязательно с
-   портом, + настройка daemon.command_trusted_hosts). curl/wget GET/POST/
-   PATCH/PUT на доверенный хост не спрашивают; DELETE спрашивает всегда.
+   портом, + настройка daemon.command_trusted_hosts); loopback-алиасы
+   (127.0.0.1/localhost/host.docker.internal) — одна локальная машина.
+   curl/wget GET/POST/PATCH/PUT на доверенный хост не спрашивают; DELETE
+   свободен только на портах доверенного ДИАПАЗОНА «host:lo-hi» (песок задач
+   21000–29999 — там нечего разрушать), а на точных адресах продуктивного
+   стенда и на недоверенных хостах — вопрос человеку (принцип согласий
+   13.12: вопрос только на разрушительное для продуктивного стенда).
 3. Рекурсивное удаление разрешено только для восстановимых артефактов
    (node_modules, dist, …) и системного temp — остальное как прежде вопрос.
 4. «Разрешить всегда» действует сразу в текущем прогоне (хук пополняет
@@ -89,7 +94,7 @@ ASK_DEFAULT: tuple[str, ...] = (
     r"^pip3?\s+uninstall\b",
     r"^(npm|pnpm|yarn)\s+(unpublish|deprecate|owner)\b",
     r"^(psql|mysql|mongo|mongosh|redis-cli)\b",
-    r"^(eval|exec|source)\b",
+    r"^(eval|exec)\b",
     r"^git\s+gc\b",
     r"^git\s+filter-(branch|repo)\b",
     r"^git\s+reflog\s+expire\b",
@@ -97,6 +102,14 @@ ASK_DEFAULT: tuple[str, ...] = (
 
 # «скачать и выполнить» — отказ без вариантов
 _CURL_PIPE_SHELL = re.compile(r"^(curl|wget)\b.*\|\s*(ba|z|da)?sh\b", re.S)
+
+# запись/админ в БД через клиентские утилиты — вопрос человеку; SELECT,
+# инроспекция information_schema и чтение — свободны (принцип согласий)
+_DB_WRITE_RE = re.compile(
+    r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|GRANT|REVOKE|COPY|"
+    r"VACUUM|REINDEX|pg_terminate_backend|pg_reload_conf|pg_drop|pg_resetwal)\b",
+    re.IGNORECASE,
+)
 
 _WRAPPERS = {"nohup", "time", "nice", "env", "command"}
 _ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=\S*\s+")
@@ -294,6 +307,38 @@ def _curl_host(tokens: list[str]) -> tuple[str, int] | None:
     return None
 
 
+# «локальная машина» с точки зрения агента: один и тот же стенд под разными
+# именами (манифест пишет host.docker.internal, агент в команде — 127.0.0.1)
+_LOCAL_HOST_ALIASES = frozenset({"localhost", "127.0.0.1", "::1", "host.docker.internal"})
+
+
+def _host_trusted(host: str, port: int, trusted: frozenset[str] | set[str]) -> str | None:
+    """Вид сопоставления «host:port» с доверием: «exact» (точный адрес из
+    манифеста/настройки) или «range» (диапазон «host:lo-hi» — FNR_18:
+    песочницы берут случайный порт из 21000–29999 — каждая новая песочница
+    не должна спрашивать человека). Диапазон — только на том же хосте;
+    loopback-алиасы эквивалентны друг другу."""
+    h = (host or "").lower().strip(".")
+    names = _LOCAL_HOST_ALIASES if h in _LOCAL_HOST_ALIASES else {h}
+    for name in names:
+        if f"{name}:{port}" in trusted:
+            return "exact"
+    for name in names:
+        prefix = f"{name}:"
+        for entry in trusted or ():
+            if not entry.startswith(prefix):
+                continue
+            rest = entry[len(prefix) :]
+            if "-" in rest:
+                try:
+                    lo, hi = (int(x) for x in rest.split("-", 1))
+                except ValueError:
+                    continue
+                if lo <= port <= hi:
+                    return "range"
+    return None
+
+
 def classify_simple(
     part: str,
     refuse: tuple[str, ...],
@@ -362,10 +407,21 @@ def classify_simple(
         return ALLOW, ""
     if program in ("curl", "wget"):
         method = _curl_method(tokens)
-        if method == "DELETE":
-            return ASK, "curl/wget DELETE — нужно согласие человека"
         host_port = _curl_host(tokens)
-        if host_port is not None and f"{host_port[0]}:{host_port[1]}" in trusted_hosts:
+        trust = (
+            _host_trusted(host_port[0], host_port[1], trusted_hosts)
+            if host_port is not None
+            else None
+        )
+        if trust == "range":
+            # порты доверенного диапазона — одноразовый песок задачи (FNR_18):
+            # разрушать там нечего, даже DELETE — технический вызов проб
+            return ALLOW, f"доверенный диапазон песочниц {host_port[0]}:{host_port[1]}"
+        if method == "DELETE":
+            # точный адрес продуктивного стенда или недоверенный хост:
+            # удаляются живые данные — вопрос человеку
+            return ASK, "curl/wget DELETE — нужно согласие человека"
+        if trust == "exact":
             return ALLOW, f"доверенный хост стенда {host_port[0]}:{host_port[1]}"
         if method in ("POST", "PUT", "PATCH"):
             return ASK, f"{method}-запрос на недоверенный хост"
@@ -375,6 +431,15 @@ def classify_simple(
         if _rm_operands_recyclable(operands):
             return ALLOW, "рекурсивное удаление восстановимых артефактов"
         return ASK, "rm -r: не восстановимые операнды"
+    if program in ("chmod", "chown"):
+        # права на свои скрипты проб — техническая операция QA (принцип
+        # согласий 13.12.2026: «chmod +x /tmp/probe.sh» не должен ждать
+        # человека); системные/абсолютные вне temp — по-прежнему вопрос
+        operands = [t for t in tokens[1:] if not t.startswith("-")]
+        if operands and all(
+            o.startswith(("/tmp/", "./", "../")) or not o.startswith("/") for o in operands
+        ):
+            return ALLOW, "chmod/chown во temp/относительных путях песка"
     if program == "git" and len(tokens) > 1 and tokens[1] == "push":
         # пуш агенту не нужен вовсе (решение владельца 11.12.2026): ветки
         # задач живут локально, публикацию и слияние в origin выполняет
@@ -391,6 +456,14 @@ def classify_simple(
         if any(t in ("main", "master", "refs/heads/main", "refs/heads/master") for t in targets):
             return REFUSE, "публикация основной ветки — не агентское решение"
         return REFUSE, "пуш выполняет владелец — агенты держат ветки задач локально"
+    # DB-клиенты (принцип согласий 13.12.2026: чтение — свободно, запись —
+    # вопрос человеку): инроспекция схем и SELECT — рутина QA-проб; запись,
+    # DDL и админ-функции — сознательное действие. Живая БД не выделяется
+    # портом: запись в ЛЮБУЮ базу агент делает осознанно.
+    if program in ("psql", "mysql", "mongosh", "redis-cli"):
+        if _DB_WRITE_RE.search(body):
+            return ASK, f"{program}: запись/админ в БД — нужно согласие человека"
+        return ALLOW, ""
     for pattern in ask:
         if re.search(pattern, body):
             return ASK, f"{program}: рискованная команда — нужно согласие человека"
@@ -405,29 +478,47 @@ def decide_command(
 ) -> tuple[str, str]:
     """Решение по команде целиком: строгий из стадий (refuse > ask > allow).
     Присваивания переменных разворачиваются в следующих стадиях («B=http://…;
-    curl "$B/x"»). Тела heredoc не анализируются как команды; heredoc-стадия
-    считается явно-скриптовой для интерпретатора/оболочки. Содержимое
-    подстановок (`…` / $(…)) оценивается той же политикой — read-only
-    подстановки не спрашивают, разрушительные отказывают."""
+    curl "$B/x"») и в подстановках («X=$(curl "$B/…")» — $(…) оценивается в
+    момент своей стадии, с уже накопленными присваиваниями). Тела heredoc не
+    анализируются как команды; heredoc-стадия считается явно-скриптовой для
+    интерпретатора/оболочки. Содержимое подстановок (`…` / $(…)) оценивается
+    той же политикой — read-only подстановки не спрашивают, разрушительные
+    отказывают."""
     if _CURL_PIPE_SHELL.search((command or "").strip()):
         return REFUSE, "скачивание и выполнение скрипта из сети одной командой"
     stripped, inners = _split_substitutions(command or "")
     rank = {ALLOW: 0, ASK: 1, REFUSE: 2}
     verdict, reason = ALLOW, ""
-    for inner in inners:
-        v, r = decide_command(inner, refuse, ask, trusted_hosts=trusted_hosts)
-        if rank[v] > rank[verdict]:
-            verdict, reason = v, r
-        if verdict == REFUSE:
-            break
     env: dict[str, str] = {}
+    seen = 0  # оболочка вычисляет $(…) в момент исполнения стадии, с
+    # присваиваниями предыдущих («B=http://…; X=$(curl "$B/…")» — запрос
+    # оценивается по разёрнутому хосту, а не по «неизвестному» $B)
     for stage, after_pipe in split_stages(stripped):
+        for _ in range(stage.count("_SUB_")):
+            if seen >= len(inners):
+                break
+            v, r = decide_command(
+                _expand_vars(inners[seen], env), refuse, ask, trusted_hosts=trusted_hosts
+            )
+            seen += 1
+            if rank[v] > rank[verdict]:
+                verdict, reason = v, r
+            if verdict == REFUSE:
+                return verdict, reason
         v, r = _classify_stage(stage, refuse, ask, trusted_hosts, env, from_pipe=after_pipe)
         if rank[v] > rank[verdict]:
             verdict, reason = v, r
         if verdict == REFUSE:
             break
         env.update(_collect_env(stage))
+    # подстановки, чьи плейсхолдеры вырезаны вместе с heredoc-телом (внутри
+    # «<< EOF … EOF»), стадий не увидели — оцениваются с накопленным env
+    for inner in inners[seen:]:
+        v, r = decide_command(_expand_vars(inner, env), refuse, ask, trusted_hosts=trusted_hosts)
+        if rank[v] > rank[verdict]:
+            verdict, reason = v, r
+        if verdict == REFUSE:
+            break
     return verdict, reason
 
 

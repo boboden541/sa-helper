@@ -130,6 +130,40 @@ async def test_interrupt_and_same_status_success_pause(_test_db):
         assert nxt3 is not None and nxt3 < now + dt.timedelta(minutes=pauses[0] + 1)
 
 
+async def test_pause_reason_codes_skip_retry_ladder(_test_db):
+    """AH-290 (СТ FNR_17 §4.4.1.5): прогоны, закрытые передачей работы
+    (interrupted + код handoff/paused), паузу повторного запуска НЕ создают —
+    _next_retry_at возвращает None, задача стартует на первом тике после
+    снятия паузы. Обычный failed с любым кодом — прежняя растущая серия."""
+    agent_id, code = await _ready_task(_test_db, status="in_progress")
+    maker = _maker(_test_db)
+    from daemon.runner.reservation import release_reservation
+
+    async with maker() as s:
+        task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        cfg = await load_daemon_settings(s)
+        pauses = retry_pauses_minutes(cfg)
+        now = dt.datetime.now(dt.timezone.utc)
+
+        await reserve_task(s, task.id, agent_id, "in_progress")
+        await release_reservation(s, task.id, "interrupted", reason_code="handoff")
+        assert await _next_retry_at(s, task.id, "in_progress", cfg) is None, (
+            "handoff не создаёт паузу повторного запуска"
+        )
+
+        await reserve_task(s, task.id, agent_id, "in_progress")
+        await release_reservation(s, task.id, "interrupted", reason_code="paused")
+        assert await _next_retry_at(s, task.id, "in_progress", cfg) is None, (
+            "paused не создаёт паузу повторного запуска"
+        )
+
+        # обычный failed (любой код причины) — прежняя серия от 1 минуты
+        await reserve_task(s, task.id, agent_id, "in_progress")
+        await release_reservation(s, task.id, "failed", reason_code="denied_gate")
+        nxt = await _next_retry_at(s, task.id, "in_progress", cfg)
+        assert nxt is not None and nxt < now + dt.timedelta(minutes=pauses[0] + 1)
+
+
 async def test_report_creates_missing_checklist_and_relations(_test_db):
     """Дефект 29.10.2026: чеклист с item_position на задаче без чеклиста тихо
     не применялся (UPDATE не попадал ни в одну строку) — декомпозиция Планировщика
