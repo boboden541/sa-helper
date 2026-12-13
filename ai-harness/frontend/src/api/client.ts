@@ -97,6 +97,9 @@ export interface ProjectInfo {
   name: string
   mnemonic: string
   isArchived: boolean
+  path?: string
+  baseBranch?: string
+  description?: string | null
   openCount?: number
   isPaused?: boolean
   pausedAt?: string | null
@@ -116,6 +119,63 @@ export interface ProjectConveyorState {
   pathStatus: string
   pathDetail: string | null
   pathCheckedAt: string | null
+}
+
+// Предпросмотр удаления (AH-301, СТ FNR_17 §4.7.2.4): масштаб — ровно 7 чисел,
+// связи — ровно 4 группы (все всегда в ответе, даже пустые)
+export interface DeletePreviewProject { id: string; mnemonic: string; name: string; path: string }
+
+export interface DeleteCounts {
+  tasks: number
+  openTasks: number
+  runs: number
+  chronicle: number
+  psiDocuments: number
+  relations: number
+  activeRuns: number
+}
+
+// a) связи задач, где ровно одна из двух задач в удаляемом проекте
+export interface CrossRelationItem {
+  id: string
+  kind: string                 // blocked_by | do_after
+  direction: 'outgoing' | 'incoming'
+  task: string                 // код задачи проекта
+  otherTask: string
+  otherTaskTitle: string
+  otherProject: string         // мнемоника чужого проекта
+}
+// b) задачи других проектов в историях удаляемого проекта
+export interface StoryChildOutsideItem { task: string; taskTitle: string; otherProject: string; story: string }
+// c) задачи удаляемого проекта в историях других проектов
+export interface TaskInOutsideStoryItem { task: string; story: string; storyProject: string }
+// d) пункты ПСИ историй других проектов, ссылающиеся на задачи проекта
+export interface PsiLinkItem {
+  story: string
+  storyProject: string
+  itemPosition: number
+  linkKind: 'bug_task' | 'coverage'
+  task: string
+}
+
+export interface DeleteCrossProject {
+  relations: CrossRelationItem[]
+  storyChildrenOutside: StoryChildOutsideItem[]
+  tasksInOutsideStories: TaskInOutsideStoryItem[]
+  psiLinks: PsiLinkItem[]
+}
+
+export interface DeletePreview {
+  project: DeletePreviewProject
+  counts: DeleteCounts
+  crossProject: DeleteCrossProject
+  hasCrossProject: boolean
+}
+
+// Ответ удаления (СТ §4.7.3.4): exportFile — имя файла копии для тоста
+export interface DeleteResult {
+  ok: boolean
+  deleted: { mnemonic: string; tasks: number; runs: number; stoppedRuns: number; exportFile: string }
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -262,6 +322,22 @@ export const api = {
       alerts: { code: string; message: string }[];
     }>(`/api/v1/pipeline-health?hours=${hours}`),
   projects: () => request<ProjectInfo[]>('/api/v1/projects'),
+  // предпросмотр удаления — только чтение (СТ FNR_17 §4.7.2); ошибки —
+  // двухслойный request(): err.message + err.status
+  deletePreview: (id: string) =>
+    request<DeletePreview>(`/api/v1/projects/${id}/delete-preview`),
+  // удаление (СТ §4.7.3.4): confirm — мнемоника (регистр не учитывается бэкендом,
+  // projects.py:403); acknowledgeCrossProject — отметка связей (схема extra="forbid",
+  // лишних ключей не отправлять). 503 «агенты не остановились» — повтор идемпотентен
+  deleteProject: (id: string, body: { confirm: string; acknowledgeCrossProject?: boolean }) =>
+    request<DeleteResult>(`/api/v1/projects/${id}`, {
+      method: 'DELETE',
+      body: JSON.stringify(
+        body.acknowledgeCrossProject === undefined
+          ? { confirm: body.confirm }
+          : { confirm: body.confirm, acknowledgeCrossProject: body.acknowledgeCrossProject },
+      ),
+    }),
   projectPause: (id: string, paused: boolean) =>
     // пауза строки проекта — одно нажатие, причина не запрашивается (СТ FNR_17 §5.2.1);
     // stopRequested — число агентов к остановке для тоста (AH-284)
