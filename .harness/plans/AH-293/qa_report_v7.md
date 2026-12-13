@@ -117,3 +117,14 @@ usecase/settings/projects.py:402-404). Проверка вручную: DELETE �
   закроется коммитом диалога автором.
 - U-d468b362/U-1de6be21/U-ceae04b5/U-0b86f9f4/U-6a2b033d/U-76ca8233/U-a6a31c10/U-d17dd170/
   U-2f5cab4f/U-decf5072/U-bd39d296 — вне объёма QA-этапа, не тронуты.
+
+## Догон main после отчёта (директива прицельного перепрогона)
+
+Main ушёл на 2 коммита (`c0ccc6c` — lint-фикс Locator в e2e/sandbox.ts, дублирующий
+`4417d69` ветки дословно — орт смёржил как совпадение; `0a94dba` — сантинел троттлинга
+демона, веткой не трогался). Merge `68beecf` — чистый, пришёл только
+`daemon/scheduler/ticks.py` (+4/−1). Гейты на смерженном HEAD: vitest **166/21**,
+lint **exit 0**, build **OK** (1.29 s). `git merge-base --is-ancestor main HEAD` → да:
+done-merge будет fast-forward. Содержательный барьер — только чужая WIP диалога удаления
+в главном чекауте (5 M + untracked, внешнее состояние; автомат повторит после коммита
+автора — прецеденты command_policy/test_bridge_scope).
