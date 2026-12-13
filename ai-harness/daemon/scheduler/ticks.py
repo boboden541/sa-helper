@@ -680,7 +680,10 @@ class TicksMixin:
         if counter < _STUCK_SLOTS_TICKS:
             return False
         now = time.monotonic()
-        if now - getattr(self, "_stuck_slots_at", 0.0) < _STUCK_SLOTS_NOTIFY_WINDOW:
+        # сантинел None: 0.0 на свежем раннере/хосте мал (uptime < окна) и
+        # глушал ПЕРВЫЙ алерт — CI падал [False, False, False]
+        last = getattr(self, "_stuck_slots_at", None)
+        if last is not None and now - last < _STUCK_SLOTS_NOTIFY_WINDOW:
             return False
         self._stuck_slots_at = now
         await raise_event(
