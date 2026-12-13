@@ -5,9 +5,10 @@ AC-4.2.1.1–4: состояния ok/missing/readonly/unknown + уведомл�
 AC-4.2.1.5–8: предел 5 с → unknown без остановки тика; архивные не проверяются;
 шаг выполняется на глобальной паузе; удаление проекта между чтением и записью.
 НФТ §4.2.1.5.3-4: ≤ 2 обращения к БД за шаг; ровно 1 проверка каталога на проект.
-Дополнительно: переходы в unknown и unknown→ok открытое уведомление не снимают
-(СТ п. 7, досье §9); зависшие проверки сидят в выделенном пуле шага — default
-executor демона (мост, соседние шаги) остаётся живым (ревью B1).
+Дополнительно: переход В unknown уведомление не трогает (СТ п. 7), unknown → ok
+снимает — путь только что проверен и доступен (AH-306); зависшие проверки сидят
+в выделенном пуле шага — default executor демона (мост, соседние шаги) остаётся
+живым (ревью B1).
 
 Root-нюанс (досье AH-282 §7): тесты и демон работают от root — chmod 0500
 не даёт readonly, поэтому readonly воспроизводится подменой os в модуле
@@ -337,13 +338,18 @@ async def test_ac_421_3_recovery_resolves_notification(hengine):
         shutil.rmtree(path, ignore_errors=True)
 
 
-# --- СТ §4.2.1.2.7 / досье §9: переход в unknown уведомление не трогает ------
+# --- СТ §4.2.1.2.7 + AH-306: переходы с unknown ------------------------------
+# В unknown (ok|missing|readonly → unknown) уведомление не трогается (п. 7):
+# таймаут/отказ ОС — не «восстановление». unknown → ok — путь только что
+# проверен и доступен (правка пути на существующий каталог сбрасывает
+# path_status в unknown) — открытое path-уведомление снимается (AH-306).
 
 
-async def test_unknown_transition_keeps_notification_open(hengine, monkeypatch):
-    """Открытое missing-уведомление живёт и через unknown, и через unknown→ok:
-    снимает его только восстановление missing|readonly → ok (СТ п. 7, досье §9).
-    unknown может быть и «проверка не завершилась», и отказ ОС — переход один."""
+async def test_unknown_transition_open_until_ok_resolves(hengine, monkeypatch):
+    """Открытое missing-уведомление живёт через переход в unknown (СТ п. 7) и
+    снимается на unknown → ok (AH-306): демон проверил путь и получил ok —
+    уведомление по этой мнемонике устарело. unknown — и «проверка не
+    завершилась», и отказ ОС, и сброс при правке пути — ветка перехода одна."""
     import daemon.path_check as pc
 
     path = os.path.join(tempfile.gettempdir(), f"pp-unknown-{uuid.uuid4().hex}")
@@ -368,11 +374,41 @@ async def test_unknown_transition_keeps_notification_open(hengine, monkeypatch):
         row = await _project_row(hengine, proj["id"])
         assert row["path_status"] == "ok"
         notifs = await _notifications(hengine, proj["mnemonic"])
-        assert len(notifs) == 1 and notifs[0]["resolved_at"] is None, (
-            "unknown→ok уведомление не снимает (СТ п. 7) — снимет человек"
+        assert len(notifs) == 1 and notifs[0]["resolved_at"] is not None, (
+            "unknown→ok снимает открытое path-уведомление (AH-306)"
         )
     finally:
         shutil.rmtree(path, ignore_errors=True)
+
+
+async def test_ok_to_ok_leaves_open_notification_alone(hengine):
+    """Установившийся режим ok → ok уведомление не трогает: ветка снимания —
+    только на переходе (AH-306: previous=ok, new=ok → resolve не вызывается).
+    Состояние «ok + открытое path-уведомление» — ровно то, при котором
+    безусловный resolve по факту ok ошибочно закрыл бы чужое/зависшее."""
+    tmp = _tmpdir()
+    try:
+        (proj,) = await _add_projects(hengine, [tmp], status="ok")
+        async with _maker(hengine)() as s:
+            await s.execute(
+                sa.text(
+                    "INSERT INTO notification (id, code, event_key, message) "
+                    "VALUES (:i, :m, 'provider_or_path_down', 'Путь проекта недоступен')"
+                ),
+                {"i": uuid.uuid4(), "m": proj["mnemonic"]},
+            )
+            await s.commit()
+
+        await _daemon(hengine).tick()
+
+        row = await _project_row(hengine, proj["id"])
+        assert row["path_status"] == "ok"
+        notifs = await _notifications(hengine, proj["mnemonic"])
+        assert len(notifs) == 1 and notifs[0]["resolved_at"] is None, (
+            "ok→ok уведомление не снимает — снимает только переход"
+        )
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 # --- AC-4.2.1.4: каталог только для чтения → readonly + уведомление ---------
@@ -598,10 +634,14 @@ async def test_ac_421_8_project_deleted_between_read_and_write(hengine, monkeypa
 async def test_nft_query_budget_two_statements(hengine):
     tmp = _tmpdir()
     try:
-        # 20 проектов на существующем каталоге: состояния не меняются
-        # (unknown → ok уведомлений не касается — СТ §4.2.1.2.7)
-        await _add_projects(hengine, [tmp] * 20)
+        # Установившийся режим: все не-архивные проекты в ok — и свои 20, и сид
+        # AH (сеется unknown по умолчанию, его демо-каталог существует). После
+        # AH-306 unknown → ok снимает уведомление отдельным UPDATE notification —
+        # бюджет 2 сломался бы на первом же переходе
+        await _add_projects(hengine, [tmp] * 20, status="ok")
         async with _maker(hengine)() as s:
+            await s.execute(sa.text("UPDATE project SET path_status = 'ok'"))
+            await s.commit()
             cfg = await load_daemon_settings(s)
 
         seen: set[str] = set()
