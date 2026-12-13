@@ -1,3 +1,83 @@
+# AH-294 — отчёт этапа «На ревью» v6 (повторный вход: дельта-ревью merge-интеграции main → ветка)
+
+Дата: 13.12.2026 · Ревьюер · Ветка `task/AH-294` @ `08e4449` (код — merge `2aa74b8`, docs `4f982d8`+`08e4449`).
+Дельта-чеклист ревьюера: 6/6 закрыто (№18–23); №1–17 остаются закрытыми (ревью v2 `e1461c3`,
+дельта v4 `8283f5d` — ниже в файле). **Вердикт: APPROVED (дельта, слияние)** — вердикт ревью v2/v4
+распространяется на merge-HEAD `4f982d8` и на текущий HEAD `08e4449` (дельта docs-only).
+
+## Вход
+
+- Постановка СТ FNR_17 §5.1.2 (AC §5.1.2.6); review_prep v3 (`08e4449` — план дельты №18–23);
+  dev_report v4 (`4f982d8`); qa_report v2/v3; review_report v5 (подготовка, `08e4449`).
+- Это дельта-ревью слияния: код фичи не менялся с одобренного ревью v2 (`f0ff10e`), проверяется
+  корректность объединения AH-294 с AH-295/AH-284 в `client.ts`/`App.tsx`, границы диффа,
+  гейты и консистентность документов — №1–17 не повторялись.
+
+## Дельта-пункты (№18–23)
+
+### №18 Стабильность одобренного кода через слияние — ✓
+
+- `git diff f0ff10e..HEAD -- warnings.tsx warnings.test.tsx store.ts` — **пуст**: код фичи
+  байт-в-байт одобренного ревью v2, слияние его не тронуло.
+- Дифф `client.ts`/`App.tsx` против `f0ff10e` исчерпывается интеграцией слияния:
+  `client.ts` — типы `ProjectInfo`/`ProjectConveyorState` (AH-295/AH-284 со стороны main),
+  смягчение контракта `pipelineStatus` (`paused?`/`projects?`), `projects(): ProjectInfo[]`,
+  `projectPause` (AH-284); `App.tsx` — live-машина AH-295 (`liveStates`, `loadProjects`,
+  `pauseSig`, фолбэк-опрос ≤60 с, `ProjectRow` в сайдбаре) и честный
+  `setPipelinePaused(Boolean(r.paused))` вместо каста — render AH-294 не изменён.
+- Маркеров конфликта (`<<<<<<<`/`>>>>>>>`) в `frontend/src` нет; `projCounts` удалён
+  main-версией — ссылок не осталось.
+- Состав `main...HEAD` не расширился: те же 24 файла (см. №21). Вердикт APPROVED v2/v4
+  распространяется на merge-HEAD `4f982d8`.
+
+### №19 Контракт pipelineStatus после слияния — ✓
+
+- `client.ts:272-277`: `pipelineStatus()` возвращает `{ paused?: boolean; warnings: PipelineWarning[]; projects?: PipelineProject[] }` — `paused`/`projects` опциональны.
+- Потребитель защищён: `r.projects ?? []` (`App.tsx:196` и `App.tsx:198`), `Boolean(r.paused)` (`App.tsx:197`) — ни `undefined`, ни отсутствующее поле не ломают ни одну из трёх set-функций.
+- Бэкенд 4.5.2 гарантирует состав при любом ответе: `paused` (`pipeline.py:86`), `projects` всегда в объекте (`pipeline.py:95`), `name` в каждой строке (`pipeline.py:98`) — плашка не теряет имя проекта и техблок ни при каком составе ответа.
+
+### №20 «Один снимок» и изоляция AH-294 — ✓
+
+- Единый `loadPipeline` (`App.tsx:191-201`): `warnings`, `pipelineProjects`, `pipelinePaused` ставятся из ОДНОГО ответа `r` (`App.tsx:193`, `App.tsx:196`, `App.tsx:197`) — требование СТ §5.1.2.2 п.7 сохранено после слияния.
+- Добавленный при слиянии `setLiveStates` (`App.tsx:199`) пишет в отдельный стейт AH-295 (`liveStates`, `App.tsx:97-98`) и на render AH-294 не влияет: он читает только `pipelineProjects` (`projectsByName` — `App.tsx:237`).
+- Render AH-294 не тронут: `NotifRow` (`App.tsx:375`), `WarnBar` с `projectsByName` (`App.tsx:413`); `warnings.tsx` (выбор заголовка по `kind`, техблок, кнопка) — без диффа с `f0ff10e`.
+
+### №21 Границы диффа после слияния — ✓
+
+- `main` — предок HEAD (`git merge-base --is-ancestor`: да); `main...HEAD` — те же 24 файла: 5 код-файлов `frontend/src` (`client.ts`, `App.tsx`, `store.ts`, `warnings.tsx`, `warnings.test.tsx`), `CHANGELOG.md` +34/-0 (`git diff --numstat`), 18 файлов досье/скриптов `.harness/plans/AH-294`.
+- Чужие файлы AH-295/AH-290/sandbox (`ProjectRow.tsx`, `projectRowModel.ts`, `live.ts`, `daemon/*`, `scripts/sandbox.sh`, backend-файлы AH-284/AH-305) в `main...HEAD` отсутствуют — они идентичны main.
+- Бэкенд 4.5.2 (`pipeline.py`) и демон 4.2.1 (`ticks.py`) в `main...HEAD` не тронуты (проверка по `--name-only`).
+
+### №22 Гейты на HEAD (собственный прогон ревьюера, 13.12) — ✓
+
+- HEAD `08e4449`: `npm test` — **152/152 (21 файл)**; точечно `warnings.test.tsx` — **13/13**; `npm run lint` (eslint) — 0 проблем; `npm run build` (`tsc -b && vite build`) — ok (chunk-size warning — прежний, до задачи).
+- Совпадает с dev_report v4 (152/152 на `2aa74b8`) и гейтами подготовщика на `4f982d8`; прошлые 136/136 (20 файлов) — докомитовый sync `40be93c`, устарели.
+
+### №23 Консистентность документов и честность статуса — ✓
+
+- dev_report v4 (`4f982d8`) и review_prep v3 (`08e4449`) закоммичены в ветку; дельта `4f982d8..08e4449` — только `review_prep.md` (docs-only).
+- Единственный failed-пункт чеклиста тестировщика (№12 — уведомление пути не снимается после правки пути) — дефект **демона**, вне диффа AH-294: правка пути ставит `path_status="unknown"` (`projects.py:145`), resolve демона срабатывает только на `(missing,readonly) → ok` (`ticks.py:411-412`), переход `unknown→ok` пропускается. Bug AH-306 (in_testing) — связь `do_after` на карточке AH-294; пере-тест №12/№18б — после фикса и синка.
+- Advisory-nit №1–3 ревью v2 НЕ чинились (осознанно: `warnings.tsx` не менялся с `f0ff10e`) — остаются advisory, слиянию не мешают.
+
+## Находки дельты
+
+- **Blocking — нет.**
+- **Advisory** — без новых: остаются advisory-nit №1–3 ревью v2 (висячее «проверено» на
+  некорректной непустой дате — `warnings.tsx:35-37`; `techDetail?: string` без null в типе —
+  `client.ts:102`, в рантайме безопасно guard-ом `w.techDetail || undefined` — `warnings.tsx:34-36`;
+  два guarded-края без прямых тестов — `warnings.tsx:40,71`).
+
+## Вердикт
+
+**APPROVED (дельта, слияние).** Код фичи идентичен одобренному на ревью v2; merge-интеграция
+AH-295/AH-284 в `client.ts`/`App.tsx` корректна: контракт смягчён, потребитель защищён,
+бэкенд-гарантии на месте, «один снимок» сохранён, render AH-294 не тронут; границы диффа
+стабильны (24 файла), гейты зелёные на merge-HEAD, документы консистентны, failed-пункт
+тестировщика — чужая зона (демон, AH-306, `do_after`). Готово к тестированию (раунд №18а
+на образах `:ah-294r2`; №12/№18б — после AH-306).
+
+---
+
 # AH-294 — отчёт этапа «На ревью» v4 (дельта-ревью: повторный вход после доработки)
 
 Дата: 13.12.2026 · Ревьюер · Ветка `task/AH-294` @ `8283f5d` (код `f0ff10e`, sync `ec186d1`).
