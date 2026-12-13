@@ -231,7 +231,12 @@ export async function applyBoardScrollLeft(page: Page, scrollLeft: number): Prom
 // уборка: пустой проект — насовсем (жёсткое удаление проходит только без задач)
 export async function deleteProject(request: APIRequestContext, sandbox: Sandbox | undefined): Promise<void> {
   if (!sandbox) return
-  const res = await request.delete(`${BASE}/api/v1/projects/${sandbox.id}`)
+  // AH-300 (СТ FNR_17 §4.7.3.4): удаление требует подтверждения мнемоникой
+  // (регистр не учитывается); Content-Type обязателен — иначе 422 (см. выше)
+  const res = await request.delete(`${BASE}/api/v1/projects/${sandbox.id}`, {
+    headers: JSON_HEADERS,
+    data: { confirm: sandbox.mnemonic },
+  })
   // 200 — удалён; 400 «Проект не найден» — уже убран предыдущим прогоном
   expect([200, 400], `убрать пустую песочницу ${sandbox.mnemonic}: HTTP ${res.status()}`).toContain(res.status())
 }

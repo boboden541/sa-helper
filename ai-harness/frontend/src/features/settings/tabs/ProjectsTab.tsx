@@ -1,14 +1,24 @@
 // Вкладка «Проекты» — cm-row с CRUD (правка/архив/удаление). Перенесено из
-// монолита Settings.tsx разметка 1:1.
+// монолита Settings.tsx разметка 1:1. AH-301 (СТ FNR_17 §5.4.1): «Удалить»
+// открывает диалог подтверждения (ProjectDeleteDialog) вместо прямого DELETE;
+// строка показывает состояние паузы (время, автор, причина) и значок
+// недоступного пути — модель строки переиспользуется из projectRowModel (5.2.1).
 
 import { useEffect, useState } from 'react'
+import { api, type ProjectInfo } from '../../../api/client'
+import { toast } from '../../../shared/toast'
+import { fmtWhen, mergeProjectStates, pathTooltip, pathUnavailable } from '../../projects/projectRowModel'
+import { ProjectDeleteDialog } from './ProjectDeleteDialog'
 
 export function Projects() {
-  const [list, setList] = useState<{ id: string; name: string; mnemonic: string; path: string; baseBranch: string; isArchived: boolean; description?: string }[]>([])
+  const [list, setList] = useState<ProjectInfo[]>([])
   const [edit, setEdit] = useState<{ id?: string; name: string; mnemonic: string; path: string; baseBranch: string; description: string } | null>(null)
+  const [del, setDel] = useState<{ id: string; mnemonic: string; name: string } | null>(null)
   const [note, setNote] = useState<string | null>(null)
-  const reload = () => { void fetch('/api/v1/projects').then((r) => r.json()).then(setList) }
+  const reload = () => { void api.projects().then(setList).catch((err: Error) => setNote(err.message)) }
   useEffect(reload, [])
+  // модель строки боковой панели (AH-295): pathUnavailable/pathTooltip — переиспользование
+  const rows = mergeProjectStates(list, [])
 
   const save = async () => {
     if (!edit) return
@@ -50,25 +60,41 @@ export function Projects() {
           </div>
         </div>
       )}
+      {/* удаление — только через диалог с предпросмотром и мнемоникой (AH-301) */}
+      {del && (
+        <ProjectDeleteDialog
+          project={del}
+          onClose={() => setDel(null)}
+          onSuccess={(r) => {
+            toast(`Проект ${r.deleted.mnemonic} удалён. Копия: ${r.deleted.exportFile}`)
+            setDel(null)
+            reload()
+          }}
+          onSync={reload}
+          onLoadError={(message) => { setDel(null); setNote(message) }}
+        />
+      )}
       <div className="col-mgr mt12">
-        {list.map((p) => (
-          <div key={p.id} className={`prov-row ${p.isArchived ? 'proj-arch' : ''}`}>
+        {rows.map((p) => (
+          <div key={p.id} className={`prov-row ${p.isArchived ? 'proj-arch' : ''} ${p.paused ? 'proj-hold' : ''}`}>
             <div className="pr-main">
-              <b><span className="mono">{p.mnemonic}</span> · {p.name}</b>
-              <div className="muted">{p.path} · ветка {p.baseBranch}{p.isArchived ? ' · в архиве' : ''}</div>
+              <b><span className="mono">{p.mnemonic}</span> · {p.name}
+                {pathUnavailable(p) && <span className="path-warn" title={pathTooltip(p)}> ⚠</span>}
+              </b>
+              <div className="muted">
+                {p.path} · ветка {p.baseBranch}{p.isArchived ? ' · в архиве' : ''}
+                {/* состояние паузы: время, автор, причина (AC-5.4.1.8) */}
+                {p.paused && ` · на паузе с ${fmtWhen(p.pausedAt)}, ${p.pausedBy ?? '—'}: ${p.pauseReason ?? 'причина не указана'}`}
+              </div>
             </div>
             <div className="pr-actions">
-              <button className="btn small" onClick={() => setEdit({ id: p.id, name: p.name, mnemonic: p.mnemonic, path: p.path, baseBranch: p.baseBranch, description: p.description ?? '' })}>Править</button>
+              <button className="btn small" onClick={() => setEdit({ id: p.id, name: p.name, mnemonic: p.mnemonic, path: p.path ?? '', baseBranch: p.baseBranch ?? 'main', description: p.description ?? '' })}>Править</button>
               <button className="btn small" onClick={async () => {
                 const res = await fetch(`/api/v1/projects/${p.id}/archive?archived=${!p.isArchived}`, { method: 'POST' })
                 const body = await res.json().catch(() => ({}))
                 if (!res.ok) setNote(body.message || 'Не удалось изменить архив'); else reload()
               }}>{p.isArchived ? 'Из архива' : 'В архив'}</button>
-              <button className="btn danger small" onClick={async () => {
-                const res = await fetch(`/api/v1/projects/${p.id}`, { method: 'DELETE' })
-                const body = await res.json().catch(() => ({}))
-                if (!res.ok) setNote(body.message); else reload()
-              }}>Удалить</button>
+              <button className="btn danger small" onClick={() => setDel({ id: p.id, mnemonic: p.mnemonic, name: p.name })}>Удалить</button>
             </div>
           </div>
         ))}
