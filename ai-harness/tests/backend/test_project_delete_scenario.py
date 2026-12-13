@@ -46,6 +46,14 @@ _STOP_MSG = (
 # ---------- помощники сценариев (копия test_pause_scenarios.py:23-70) ----------
 
 
+@pytest.fixture(autouse=True)
+def _exports_dir(monkeypatch, tmp_path):
+    """Каталог экспорта по умолчанию — тестовый tmp для КАЖДОГО теста обоих
+    файлов сценария: системный дефолт (/app) не существует на хосте вне
+    контейнера — успешные удаления падали Errno 30 (CI-пул 13.12)."""
+    monkeypatch.setenv("HARNESS_EXPORTS_DIR", str(tmp_path / "exports"))
+
+
 async def _actor(session):
 
     return (await session.execute(sa.select(User).where(User.name == "Алексей"))).scalar_one()
