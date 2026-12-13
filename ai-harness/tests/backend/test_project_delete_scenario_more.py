@@ -32,7 +32,6 @@ from usecase.settings import projects as projects_uc
 from tests.backend.test_project_delete_scenario import (
     _actor,
     _count,
-    _exports_dir,
     _exports_env,
     _finished_run,
     _insert,
