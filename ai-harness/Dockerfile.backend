@@ -22,6 +22,8 @@ COPY db ./db
 # db.seeds.flow_seed (пресеты flow) импортируется контуром «+ тип задачи»
 ENV PYTHONPATH="/app/backend/src:/app"
 
+# таймаут pip 15с падал на флейках PyPI (сборки 13-14.12); 120с — терпимо к деградации сети
+ENV PIP_DEFAULT_TIMEOUT=120
 RUN pip install --no-cache-dir . && pip install --no-cache-dir 'claude-agent-sdk>=0.2.174,<0.3'
 
 # демон запускается той же библиотекой домена (python -m daemon.main)
