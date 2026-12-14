@@ -266,9 +266,12 @@ test('14 Настройки Проекты: создание — архив — 
   expect(openMs, `НФТ-1: диалог ≤300 мс от клика до видимости (замер ${openMs} мс)`).toBeLessThanOrEqual(300)
 
   const dialog = page.locator('.modal-card')
-  // запроса DELETE до подтверждения нет: подтверждение недоступно до предпросмотра
-  await expect(dialog.getByText('Загрузка предпросмотра…')).toBeVisible()
+  // запроса DELETE до подтверждения нет: подтверждение недоступно до предпросмотра.
+  // «Загрузка предпросмотра…» видна только пока fetch не вернулся — на быстром
+  // бэкенде масштаб уже отрисован; либо/либо без гонки (ревью AH-301, A-3)
+  await expect(dialog.getByText(/Загрузка предпросмотра…|Масштаб удаления/)).toBeVisible()
   const delBtn = dialog.locator('button', { hasText: 'Удалить' })
+  // disabled истинно в обоих состояниях: гейт = пустое поле мнемоники (+ нет предпросмотра)
   await expect(delBtn).toBeDisabled()
   await expect(dialog.getByText(/Масштаб удаления/)).toBeVisible({ timeout: 10000 })
 
