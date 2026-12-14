@@ -90,12 +90,24 @@ export interface TaskCard {
 
 export interface GateInfo { allowed: string[]; denied: { to: string; reason: string }[] }
 
-// Состояние конвейера — полный ответ GET /pipeline-status (контракт AH-285,
-// СТ FNR_17 §4.5.2.4); раньше тип содержал только warnings и paused читался
-// кастомом в каркасе (AH-293, пункт 2 чеклиста)
-export interface PipelineWarning { level: string; message: string; goto?: string }
+// Предупреждение конвейера (СТ FNR_17 §4.5.2.4, backend usecase/settings/pipeline.py):
+// kind выбирает заголовок плашки на фронте (§5.1.2); project/techDetail заполняются
+// только у недоступного пути проекта; кнопка конвейера и строка демона (AH-293)
+// читают level/message/goto
+export interface PipelineWarning {
+  kind?: string
+  level: string
+  message: string
+  goto?: string
+  project?: string
+  techDetail?: string
+}
 
-export interface PipelineProjectState {
+// Состояние проекта в ответе pipeline-status (projects[]): имя и время проверки
+// пути нужны плашке — текст «Проект <название> (<мнемоника>)» и техблок «проверено»
+// (AH-294); состав шире живого ProjectConveyorState — name в REST всегда есть
+// (backend usecase/settings/pipeline.py)
+export interface PipelineProject {
   mnemonic: string
   name: string
   paused: boolean
@@ -105,6 +117,9 @@ export interface PipelineProjectState {
   stopping: boolean
 }
 
+// Состояние конвейера — полный ответ GET /pipeline-status (контракт AH-285,
+// СТ FNR_17 §4.5.2.4); раньше тип содержал только warnings и paused читался
+// кастомом в каркасе (AH-293, пункт 2 чеклиста)
 export interface PipelineStatus {
   paused: boolean
   daemonAlive: boolean        // пульс демона свежее 150 с (§8.1)
@@ -113,7 +128,7 @@ export interface PipelineStatus {
   pausedProjects: number
   stopGraceSeconds: number
   warnings: PipelineWarning[]
-  projects: PipelineProjectState[]
+  projects: PipelineProject[]
 }
 
 // Проект: строка GET /api/v1/projects — состояние конвейера читается из базы
@@ -330,7 +345,7 @@ export const api = {
       method: 'POST', body: JSON.stringify({ paused, reason: reason || null }),
     }),
   // полный контракт GET /pipeline-status (AH-285): PipelineStatus — надмножество
-  // инлайн-типа каркаса, состав PipelineProjectState совместим с ProjectConveyorState
+  // инлайн-типа каркаса, состав PipelineProject совместим с ProjectConveyorState
   pipelineStatus: () => request<PipelineStatus>('/api/v1/pipeline-status'),
   queue: () => request<{ working: { code: string; status: string; agent: string; minutes?: number }[]; waiting: { code: string; status: string; attempts: number }[]; blocked: { code: string; reason: string }[] }>('/api/v1/queue'),
   pipelineHealth: (hours = 24) =>

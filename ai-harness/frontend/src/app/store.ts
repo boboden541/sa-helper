@@ -19,6 +19,16 @@ interface AppState {
   setEve: (open: boolean) => void
 }
 
+// Код задачи: <мнемоника 2-10 латинских букв>-<номер> (deep links, ФТ-ah-17).
+// Единый источник правила «код задачи» для parseHash и колокольчика
+// уведомлений: код без номера (мнемоника проекта — событие недоступного пути
+// 4.2.1) задачей не считается, клик по нему ведёт иначе (СТ FNR_17 §5.1.2.2 п.8)
+export const TASK_CODE_RE = /^([A-Za-z]{2,10}-\d+)(\/page)?$/
+
+export function isTaskCode(code: string): boolean {
+  return TASK_CODE_RE.test(code)
+}
+
 export function parseHash(hash: string): Partial<AppState> {
   const clean = hash.replace(/^#\/?/, '')
   const result: Partial<AppState> = {}
@@ -32,7 +42,7 @@ export function parseHash(hash: string): Partial<AppState> {
     const tab = clean.split('/')[1]
     if (tab) result.settingsTab = tab
   }
-  const taskMatch = clean.match(/^([A-Za-z]{2,10}-\d+)(\/page)?$/)
+  const taskMatch = clean.match(TASK_CODE_RE)
   if (taskMatch) {
     result.view = 'task'
     result.taskCode = taskMatch[1].toUpperCase()
