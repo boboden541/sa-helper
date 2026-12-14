@@ -120,6 +120,9 @@ async def apply_transition(
         # выход из blocked (человек/автомат): блокер снят — чистим причину и
         # сбрасываем бюджет прогонов: «человек разобрался», счётчик с нуля
         # (инцидент VITRINA-1: без сброса RUN_LIMIT не давал вернуть задачу)
+        if task.blocked_rule == "LOOP_WATCHDOG":
+            # дозор циклов: человек разобрался — счётчик пустых кругов с нуля
+            task.empty_cycles = 0
         task.blocked_reason = None
         task.blocked_rule = None
         task.runs_reset_at = task.updated_at
@@ -146,6 +149,17 @@ async def apply_transition(
     task_for_hook = task
     task_for_hook.status_key = to
     await on_transition(session, task_for_hook, to)
+    # дозор циклов (концепт «печать» 13.12): возврат с верификации без
+    # продуктовой дельты — пустой круг; N подряд = процессная проблема —
+    # блокировка LOOP_WATCHDOG и уведомление человеку. Коммитов не делает
+    if (
+        _allow_cascade
+        and prev_key in ("in_review", "in_testing", "qa_ready")
+        and to == "in_progress"
+    ):
+        from usecase.task.loop_watchdog import watch_rework
+
+        await watch_rework(session, task, prev_key)
     if commit:
         await session.commit()
 

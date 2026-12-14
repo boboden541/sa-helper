@@ -91,6 +91,9 @@ class Task(Base):
     # merge в основной checkout не удался (грязная копия/конфликт) — прогон
     # не сгорает, очередь демона повторяет слияние каждый тик
     merge_pending_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # дозор циклов (концепт «печать» 13.12): подряд идущие возвраты с
+    # верификации без продуктовой дельты; порог — daemon.loop_watchdog_cycles
+    empty_cycles: Mapped[int] = mapped_column(SmallInteger, default=0, server_default="0")
 
 
 class Checklist(Base):
