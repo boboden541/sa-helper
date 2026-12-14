@@ -87,6 +87,10 @@ class Task(Base):
     # применяется повторно при тех же фактах (анти-цикл); сбрасывается при
     # любом не-автоматическом переходе задачи
     auto_latches: Mapped[dict | None] = mapped_column(JSONB)
+    # отложенное слияние (концепт «печать» 13.12): VERIFIED-отчёт принят, но
+    # merge в основной checkout не удался (грязная копия/конфликт) — прогон
+    # не сгорает, очередь демона повторяет слияние каждый тик
+    merge_pending_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Checklist(Base):
@@ -221,6 +225,37 @@ class TaskBranch(Base):
     head_commit: Mapped[str | None] = mapped_column(String(64))
     merge_commit: Mapped[str | None] = mapped_column(String(64))
     diff_stats: Mapped[dict | None] = mapped_column(JSONB)
+
+
+class TaskStamp(Base):
+    """Печать верификации дельты (концепт «печать», 13.12.2026): ревью/QA
+    одобряют не задачу, а конкретную дельту ветки. Активная печать одного
+    вида на задачу (частичный уникальный индекс); пока продуктовые файлы с
+    момента зачёта (head_commit) не менялись, статусы ревью/теста проходят
+    без агентов. Инфраструктурные касания (docs/.harness/*.md) печать
+    сохраняют — AH-293: семь кругов ревью на APPROVED-код."""
+
+    __tablename__ = "task_stamp"
+    __table_args__ = (
+        Index(
+            "idx_task_stamp_active",
+            "task_id",
+            "kind",
+            unique=True,
+            postgresql_where=text("revoked_at IS NULL"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    task_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("task.id", ondelete="CASCADE"))
+    # 'review' | 'qa' — чей зачёт
+    kind: Mapped[str] = mapped_column(String(16))
+    # HEAD ветки задачи на момент одобрения: с ним сравнивается дельта
+    head_commit: Mapped[str] = mapped_column(String(64))
+    # версия отчёта, из которого зачёт (прослеживаемость)
+    report_version: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class TaskRun(Base):

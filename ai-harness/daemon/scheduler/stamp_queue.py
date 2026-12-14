@@ -1,0 +1,190 @@
+"""Печать верификации дельты (концепт «печать», 13.12.2026): fast-path
+статусов ревью/теста по действующей печати и очередь отложенных слияний.
+Миксин StampQueueMixin подключается в Daemon (core)."""
+
+from __future__ import annotations
+
+import datetime as dt
+
+import sqlalchemy as sa
+from infrastructure.git.worktree import GitError
+from repository.models import Task
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from daemon.scheduler.helpers import _chronicle
+
+
+class StampQueueMixin:
+    _STAMP_NEXT = {
+        "review_ready": ("review", "in_review"),
+        "in_review": ("review", "qa_ready"),
+        "qa_ready": ("qa", "in_testing"),
+        "in_testing": ("qa", "done"),
+    }
+
+    async def _tick_stamp_fast_path(self, session: AsyncSession) -> int:
+        """Печать верификации дельты: ревью/QA одобряют конкретную дельту
+        ветки; пока продуктовые файлы с зачёта не менялись, статусы ревью/
+        теста проходят без агентов — по тем же рёбрам flow, что и отчёты
+        (subject auto, правило STAMP). Инфраструктурные касания
+        (docs/.harness/*.md) и merge-догоны main печать сохраняют
+        (AH-293: семь кругов ревью на APPROVED-коде)."""
+        from domain.model.validators import DomainError
+        from usecase.task.transition import TransitionDenied, apply_transition
+        from usecase.task.verify_stamp import stamp_valid
+
+        rows = (
+            (
+                await session.execute(
+                    sa.select(Task).where(
+                        Task.status_key.in_(self._STAMP_NEXT),
+                        Task.merge_pending_since.is_(None),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        moved = 0
+        for task in rows:
+            kind, to = self._STAMP_NEXT[task.status_key]
+            stamp = await stamp_valid(session, task, kind)
+            if stamp is None:
+                continue
+            agent = await self._assigned_agent(session, task)
+            if agent is None:
+                continue  # на статус нет назначенного агента — fast-path не действует
+            # ребро проверяем ДО слияния: у flow без этого ребра (нестандартный
+            # словарь стадий) печать не действует — иначе merge ушёл бы в main
+            # без перехода и повторился следующим тиком
+            from domain.transition.graph import load_graph
+            from usecase.task.transition import task_flow_version_id
+
+            graph = await load_graph(session, await task_flow_version_id(session, task))
+            if graph.edge(task.status_key, to) is None:
+                continue
+            if to == "done":
+                try:
+                    await self._merge_before_done(session, task)
+                except GitError:
+                    await self._defer_merge(session, task, "печать QA действительна")
+                    continue
+            try:
+                await apply_transition(
+                    session,
+                    agent,
+                    task.code,
+                    to,
+                    rule_code="STAMP",
+                    comment=(
+                        f"Печать {kind}: продуктовая дельта ветки с зачёта "
+                        f"{stamp.head_commit} не менялась — этап пройден без агентов"
+                    ),
+                    commit=False,
+                )
+                moved += 1
+            except (TransitionDenied, DomainError):
+                # flow этого типа задачи не содержит ребра — задача живёт как прежде
+                await session.rollback()
+                continue
+        if moved:
+            await session.commit()
+        return moved
+
+    async def _tick_merge_queue(self, session: AsyncSession) -> int:
+        """Очередь отложенных слияний: VERIFIED-отчёт принят (merge_pending),
+        прогон не сгорает и не перезапускается — демон повторяет merge каждый
+        тик, сериализованно (один merge за тик — гонки догонов исключены).
+        Успех → done; затянувшееся ожидание — уведомление человеку."""
+        from usecase.journal.notifications import raise_event, resolve
+        from usecase.task.transition import apply_transition
+
+        task = (
+            await session.execute(
+                sa.select(Task)
+                .where(
+                    Task.merge_pending_since.is_not(None),
+                    Task.status_key.in_(("qa_ready", "in_testing")),
+                )
+                .order_by(Task.merge_pending_since)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if task is None:
+            return 0
+        try:
+            await self._merge_before_done(session, task)
+        except GitError as err:
+            open_note = (
+                await session.execute(
+                    sa.text(
+                        "SELECT count(*) FROM notification "
+                        "WHERE event_key = 'merge_deferred' AND code = :c "
+                        "AND resolved_at IS NULL"
+                    ),
+                    {"c": task.code},
+                )
+            ).scalar_one()
+            if not open_note:
+                await raise_event(
+                    session,
+                    task.code,
+                    "merge_deferred",
+                    f"{task.code}: VERIFIED принят, слияние отложено — checkout "
+                    f"занят или конфликт; очередь повторяет каждый тик ({str(err)[:160]})",
+                    str(err)[:500],
+                )
+            await session.commit()
+            return 0
+        agent = await self._assigned_agent(session, task)
+        if agent is None:
+            return 0
+        task.merge_pending_since = None
+        await apply_transition(
+            session,
+            agent,
+            task.code,
+            "done",
+            rule_code="STAMP",
+            comment="Слияние выполнено очередью демона — VERIFIED-зачёт применён",
+            commit=False,
+        )
+        await resolve(session, task.code, ["merge_deferred"])
+        await session.commit()
+        return 1
+
+    @staticmethod
+    async def _assigned_agent(session: AsyncSession, task):
+        """Назначенный агент статуса (матрица Assignment): рёбра этапов —
+        runner=agent, subject auto их не исполняет."""
+        from repository.models import Assignment, User
+
+        return (
+            await session.execute(
+                sa.select(User)
+                .join(Assignment, Assignment.user_id == User.id)
+                .where(
+                    Assignment.task_type_id == task.task_type_id,
+                    Assignment.status_key == task.status_key,
+                    User.user_type == "agent",
+                    User.is_service.is_(False),
+                )
+                .order_by(Assignment.position)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+
+    async def _defer_merge(self, session: AsyncSession, task, reason: str) -> None:
+        """Отложить слияние: прогон не сгорает, задача ждёт очередь (тик не
+        перезапускает этап — launch пропускает merge_pending)."""
+        if task.merge_pending_since is None:
+            task.merge_pending_since = dt.datetime.now(dt.timezone.utc)
+        session.add(
+            _chronicle(
+                task.id,
+                "engine",
+                f"{reason} — слияние отложено в очередь демона "
+                "(checkout занят или конфликт; ретраи каждый тик)",
+            )
+        )
+        await session.commit()

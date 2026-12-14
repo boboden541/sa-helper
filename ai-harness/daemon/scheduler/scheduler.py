@@ -28,6 +28,7 @@ from daemon.scheduler.helpers import (
 from daemon.scheduler.launch import LaunchMixin
 from daemon.scheduler.reports import ReportMixin
 from daemon.scheduler.run import RunMixin
+from daemon.scheduler.stamp_queue import StampQueueMixin
 from daemon.scheduler.stops import StopsMixin
 from daemon.scheduler.support import SupportMixin
 from daemon.scheduler.ticks import TicksMixin
@@ -46,6 +47,7 @@ __all__ = [
 
 class Daemon(
     TicksMixin,
+    StampQueueMixin,
     LaunchMixin,
     RunMixin,
     SupportMixin,
@@ -214,6 +216,17 @@ class Daemon(
                     "проверка зависших слотов не удалась (%s) — повтор следующим тиком", err
                 )
                 summary["stuck_slots"] = "error"
+            # печать верификации (13.12): статусы ревью/теста проходят без
+            # агентов по действующей печати; отложенные слияния — очередь.
+            # Сбой шага не роняет тик
+            try:
+                summary["stamp_fast_path"] = await self._tick_stamp_fast_path(session)
+                summary["merge_queue"] = await self._tick_merge_queue(session)
+            except Exception as err:  # noqa: BLE001 — шаг не роняет тик
+                logging.getLogger("daemon").warning(
+                    "печать/очередь слияний не удались (%s) — повтор следующим тиком", err
+                )
+                summary["stamp_fast_path"] = "error"
             summary["launched"] = await self._launch_ready(session, cfg, standing)
             summary["interrupted"] = await self._check_interrupts(session)
             # ночной дозор осиротевших ресурсов проб (FNR_18 4.2.4): раз в сутки,

@@ -9,6 +9,7 @@ task/<код> валило слияние «not something we can merge» и сж
 from __future__ import annotations
 
 import subprocess
+from pathlib import Path
 
 import sqlalchemy as sa
 from repository.models import (
@@ -153,10 +154,11 @@ def _mk_conflict_repo(tmp_path, branch: str):
 
 
 async def test_merge_conflict_hands_over_to_agent(_test_db, tmp_path):
-    """Конфликт слияния перед done больше не блокирует задачу: попытка сгорает
-    с кодом merge_conflict (GATE_RETRY_CODES — следующий прогон получает блок
-    «разреши конфликт», работа этапа не повторяется), задача остаётся на
-    статусе; исчерпание попыток даёт AUTO_BLOCK как у любой другой причины."""
+    """Конфликт слияния перед done — отложенное слияние (концепт «печать»
+    13.12): VERIFIED-отчёт принят, прогон УСПЕШЕН (работа этапа и попытка не
+    сгорают), merge_pending ставится — очередь демона ретраит каждый тик;
+    затянувшееся ожидание уведомляет человека; после разрешения конфликта
+    очередь применяет done."""
     agent_id, code = await _ready_task(_test_db, status="in_testing")
     maker = _maker(_test_db)
     daemon = Daemon(maker, runner=None)
@@ -192,17 +194,61 @@ async def test_merge_conflict_hands_over_to_agent(_test_db, tmp_path):
     async with maker() as s:
         task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
         assert task.status_key == "in_testing", "задача остаётся на статусе"
-        assert task.retry_count == 1, "merge-конфликт сжигает попытку (ограничение цикла)"
+        assert task.retry_count == 0, "попытка не сгорает — отчёт VERIFIED принят"
+        assert task.merge_pending_since is not None, "слияние отложено в очередь"
         run_row = (await s.execute(sa.select(TaskRun).where(TaskRun.id == run.id))).scalar_one()
-        assert run_row.outcome == "failed" and run_row.reason_code == "merge_conflict"
+        assert run_row.outcome == "success", "VERIFIED-прогон не сгорает на слиянии"
+    # конфликт сам не разрешится: очередь уведомляет человека, pending остаётся
+    async with maker() as s:
+        merged = await daemon._tick_merge_queue(s)
+        await s.commit()
+        assert merged == 0
+        task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        assert task.merge_pending_since is not None and task.status_key == "in_testing"
         note = (
             await s.execute(
                 sa.select(Notification.message).where(
-                    Notification.code == code, Notification.event_key == "merge_conflict"
+                    Notification.code == code, Notification.event_key == "merge_deferred"
                 )
             )
         ).scalar_one_or_none()
-        assert note and "агентом" in note.lower()
+        assert note and "отложено" in note.lower()
+    # конфликт разрешён (человек): очередь применяет слияние и done
+    async with maker() as s:
+        repo_ = Path(str((await s.get(Project, task.project_id)).path))
+    subprocess.run(["git", "merge", "--abort"], cwd=repo_, capture_output=True)
+    (repo_ / "f.txt").write_text("resolved\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "resolve"],
+        cwd=repo_,
+        check=True,
+        capture_output=True,
+    )
+    # -X ours: человек разрешает конфликт в пользу main — merge завершается
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "merge",
+            "-X",
+            "ours",
+            "--no-edit",
+            f"task/{code}",
+        ],
+        cwd=repo_,
+        check=True,
+        capture_output=True,
+    )
+    async with maker() as s:
+        merged = await daemon._tick_merge_queue(s)
+        assert merged == 1
+        task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        assert task.status_key == "done"
+        assert task.merge_pending_since is None
 
 
 async def test_merge_without_branch_skips_and_done(_test_db, tmp_path):
