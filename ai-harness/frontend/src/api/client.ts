@@ -90,6 +90,32 @@ export interface TaskCard {
 
 export interface GateInfo { allowed: string[]; denied: { to: string; reason: string }[] }
 
+// Предупреждение конвейера (СТ FNR_17 §4.5.2.4, backend usecase/settings/pipeline.py):
+// kind выбирает заголовок плашки на фронте (§5.1.2); project/techDetail заполняются
+// только у недоступного пути проекта
+export interface PipelineWarning {
+  kind?: string
+  level: string
+  message: string
+  goto?: string
+  project?: string
+  techDetail?: string
+}
+
+// Состояние проекта в ответе pipeline-status (projects[]): имя и время проверки
+// пути нужны плашке — текст «Проект <название> (<мнемоника>)» и техблок «проверено»
+// (AH-294); состав шире живого ProjectConveyorState — name в REST всегда есть
+// (backend usecase/settings/pipeline.py)
+export interface PipelineProject {
+  mnemonic: string
+  name: string
+  paused: boolean
+  pathStatus: string
+  pathDetail: string | null
+  pathCheckedAt: string | null
+  stopping: boolean
+}
+
 // Проект: строка GET /api/v1/projects — состояние конвейера читается из базы
 // (СТ FNR_17 §4.5.2.5); поля паузы пишет POST /projects/{id}/pause (AH-284)
 export interface ProjectInfo {
@@ -306,8 +332,8 @@ export const api = {
   pipelineStatus: () =>
     request<{
       paused?: boolean
-      warnings: { level: string; message: string; goto?: string }[]
-      projects?: ProjectConveyorState[]
+      warnings: PipelineWarning[]
+      projects?: PipelineProject[]
     }>('/api/v1/pipeline-status'),
   queue: () => request<{ working: { code: string; status: string; agent: string; minutes?: number }[]; waiting: { code: string; status: string; attempts: number }[]; blocked: { code: string; reason: string }[] }>('/api/v1/queue'),
   pipelineHealth: (hours = 24) =>
