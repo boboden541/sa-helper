@@ -174,6 +174,57 @@ def _commit_all(wt: Path, msg: str) -> None:
     )
 
 
+def _main_moves(repo: Path) -> None:
+    (repo / "other.txt").write_text("main side\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "main moves"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+
+
+async def test_sync_merges_despite_nonintersecting_dirty(repo):
+    """Догон не блокируется грязью, не пересекающейся с дельтой main:
+    инструментарий (.claude-удаления, node_modules) раньше молча отключал
+    автодогон на все раунды задачи — AH-301 14.12 не узнала про 9853c11."""
+    wt = await ensure_task_worktree(str(repo), "AH-23", "main")
+    (wt / "feature.txt").write_text("task side\n", encoding="utf-8")
+    _commit_all(wt, "work")
+    # мусор инструментов: незакоммиченное удаление трекаемого файла + untracked
+    (wt / "feature.txt").unlink()
+    (wt / "node_modules").mkdir()
+    (wt / "node_modules" / "lib.js").write_text("x\n", encoding="utf-8")
+    _main_moves(repo)
+    sync = await sync_task_branch(str(repo), "AH-23", "main")
+    assert sync.get("synced") is True and sync.get("commit")
+    assert (wt / "other.txt").read_text(encoding="utf-8") == "main side\n"
+    # незакоммиченный след сессии сохранён (удаление feature.txt на месте)
+    assert not (wt / "feature.txt").exists()
+
+
+async def test_sync_dirty_intersection_reports_dirty(repo):
+    """Грязь, ПЕРЕСЕКАЮЩАЯСЯ с дельтой main: git отказывает слиянию —
+    классифицируется как dirty (без попытки abort), разрешение агенту."""
+    wt = await ensure_task_worktree(str(repo), "AH-24", "main")
+    (wt / "shared.txt").write_text("task committed\n", encoding="utf-8")
+    _commit_all(wt, "work")
+    (wt / "shared.txt").write_text("task UNCOMMITTED edit\n", encoding="utf-8")
+    (repo / "shared.txt").write_text("main side\n", encoding="utf-8")
+    _main_moves(repo)
+    sync = await sync_task_branch(str(repo), "AH-24", "main")
+    assert sync.get("reason") == "dirty"
+    assert sync.get("synced") is False
+    # слияние не началось: никакого MERGE_HEAD, правка агента не тронута
+    merge_head = wt / ".git" / "MERGE_HEAD"
+    if not merge_head.exists():  # worktree: .git — файл-ссылка
+        gitdir = (wt / ".git").read_text(encoding="utf-8").split("gitdir:", 1)[1].strip()
+        merge_head = Path(gitdir) / "MERGE_HEAD"
+    assert not merge_head.exists()
+    assert (wt / "shared.txt").read_text(encoding="utf-8") == "task UNCOMMITTED edit\n"
+
+
 async def test_sync_task_branch_merges_base(repo):
     """Ветка задачи отстала от main: sync вливает main в ветку (свежий код
     для ревьюера/тестировщика), возвращает commit и обновляет worktree."""
