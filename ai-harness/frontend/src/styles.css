@@ -158,6 +158,7 @@ svg{display:block}
 @media (max-width:1360px){
   .search kbd{display:none}
   .conn .conn-label{display:none}
+  .pipeline-btn .pl-label{display:none}
 }
 @media (max-width:1120px){
   /* поиск сворачивается в иконку и разворачивается при фокусе (клик по лупе
@@ -169,10 +170,6 @@ svg{display:block}
     border-color:var(--accent); background:var(--surface);
   }
   .search:focus-within input{flex:1 1 auto; width:auto}
-  /* подпись состояния кнопки конвейера (AH-293): раньше пряталась на ≤1360px,
-     но теперь подпись — носитель состояния по AC-5.1.1.3/8, прячется только
-     вместе со сворачиванием поиска */
-  .pipeline-btn .pl-label{display:none}
 }
 @media (max-width:980px){
   .topbar h1{display:none}
@@ -1044,7 +1041,6 @@ summary.icon-btn::-webkit-details-marker{display:none}
 .del-stages{margin:10px 0; display:flex; flex-direction:column; gap:4px}
 .del-stage{font-size:13px; color:var(--text3)}
 .del-stage.active{color:var(--text); font-weight:600}
-.del-stage.active::after{content:'…'}
 
 /* ============ Режим правки доски ============ */
 /* touch-action:none — иначе тач-жест перетаскивания перехватывает скролл
@@ -1293,7 +1289,6 @@ table.mx td{vertical-align:top}
 @media (prefers-reduced-motion: reduce){
   *,*::before,*::after{transition-duration:.01ms !important; animation-duration:.01ms !important}
   .dot.pulse{animation:none}
-  .dot.calm{animation:none} /* AH-293 (AC-5.1.1.8): «уменьшить движение» гасит и спокойный пульс кнопки */
 }
 
 /* ============ Экран входа (ФТ-ah-73; вне макета — в его стилистике) ============ */
@@ -1328,8 +1323,10 @@ table.mx td{vertical-align:top}
 .rl-row details summary{cursor:pointer; color:var(--text3); font-size:11px}
 .rl-row .rl-text{white-space:pre-wrap}
 
-/* Рубильник конвейера в топбаре (решение владельца 26.10.2026; AH-293 —
-   состояние переведено на data-state кнопки, прежний .paused удалён) */
+/* Рубильник конвейера в топбаре (решение владельца 26.10.2026) */
+.pipeline-btn{position:relative}
+.pipeline-btn .dot{position:absolute; right:5px; bottom:5px; width:7px; height:7px; border-radius:3px}
+.pipeline-btn.paused{color:#cf4436; border-color:color-mix(in srgb, #cf4436 45%, transparent)}
 button.conn.off{cursor:pointer; color:var(--text2)}
 button.conn.off:hover{color:var(--accent-text)}
 
@@ -1429,46 +1426,15 @@ button.conn.off:hover{color:var(--accent-text)}
    (с сохранением геометрии в localStorage) */
 .eve-panel{resize:none}
 .eve-stop{margin-left:auto; flex-shrink:0}
-/* Кнопка конвейера (AH-293, СТ §5.1.1): значок, индикатор, подпись состояния,
-   число активных прогонов, постоянная подпись «весь конвейер»; макет утверждён
-   владельцем 12.12.2026 (dossier §9, риск R-08). Состояния — data-state. */
+/* Рубильник конвейера: явная кнопка с подписью состояния */
 .pipeline-btn{
   display:flex; align-items:center; gap:7px; height:34px; padding:0 12px;
   border:1px solid var(--border); border-radius:var(--r-m); background:var(--surface);
   color:var(--text2); font-size:12.5px; cursor:pointer; white-space:nowrap;
 }
-.pipeline-btn:hover:not(:disabled){border-color:var(--border2); color:var(--text)}
-.pipeline-btn:disabled{cursor:default; color:var(--text3)}
-.pipeline-btn .pl-runs{font-weight:600; color:var(--text)}
-.pipeline-btn .pl-scope{color:var(--text3); font-size:11.5px}
-/* обёртка: метка пауз проектов живёт ПОД кнопкой, не перекрывая соседей панели */
-.pipeline-wrap{display:flex; flex-direction:column; align-items:flex-end; gap:3px}
-.pipeline-pp{font-size:11px; color:var(--warn); white-space:nowrap; line-height:1.2; cursor:default}
-.pipeline-pp .pp-short{display:none}
-/* Цвета состояний (митигация R-08): красный — глобальная пауза, янтарный —
-   «останавливаем», серый — «демон не отвечает»/«нет связи», зелёный — «работает» */
-.pipeline-btn.is-paused{
-  color:var(--danger); border-color:color-mix(in srgb, #cf4436 40%, transparent);
-  background:color-mix(in srgb, #cf4436 8%, var(--surface));
-}
-.pipeline-btn.is-paused .dot{background:var(--danger)}
-.pipeline-btn.is-stopping{
-  color:var(--warn); border-color:color-mix(in srgb, #a8690f 40%, transparent);
-  background:color-mix(in srgb, #a8690f 8%, var(--surface));
-}
-.pipeline-btn.is-stopping .dot{background:var(--warn)}
-.pipeline-btn.is-running .dot{background:var(--ok)}
-.pipeline-btn.is-down .dot, .pipeline-btn.is-offline .dot, .pipeline-btn.is-loading .dot{background:var(--text3)}
-/* спокойная анимация «работает» при нуле прогонов — та же механика пульса,
-   вдвое медленнее (гасится тем же правилом reduced-motion, см. AC-5.1.1.8) */
-.dot.calm{animation:pulse 4.8s ease-in-out infinite}
-@media (max-width:1360px){
-  /* подпись состояния остаётся видимой (носитель состояния по AC-5.1.1.3/8) —
-     прячется позже, вместе со сворачиванием поиска; метка пауз проектов
-     сокращается до «пауза: N» (СТ §5.1.1.2.1) */
-  .pipeline-pp .pp-long{display:none}
-  .pipeline-pp .pp-short{display:inline}
-}
+.pipeline-btn:hover{border-color:var(--border2); color:var(--text)}
+.pipeline-btn.paused{color:var(--danger); border-color:color-mix(in srgb, #cf4436 40%, transparent);
+  background:color-mix(in srgb, #cf4436 8%, var(--surface))}
 
 /* Разбивка токенов (фича 30.10.2026): клик по сумме раскрывает вход/выход/кэш */
 .tok-click{cursor:pointer}

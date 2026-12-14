@@ -193,9 +193,12 @@ export function ProjectDeleteDialog({ project, onClose, onSuccess, onSync, onLoa
               </div>
             )}
             <div className="edit-actions" style={{ justifyContent: 'flex-end' }}>
-              {retryable
-                ? <button className="btn danger" onClick={() => void runDelete()}>Повторить</button>
-                : <button className="btn danger" disabled={!canDelete} onClick={() => void runDelete()}>Удалить</button>}
+              {/* «Повторить» (503) связана тем же гейтом canDelete (ревью A-1):
+                испорченная после отказа мнемоника/снятая отметка не уходят
+                в заведомо невалидный DELETE */}
+              <button className="btn danger" disabled={!canDelete} onClick={() => void runDelete()}>
+                {retryable ? 'Повторить' : 'Удалить'}
+              </button>
               <button className="btn" disabled={deleting} onClick={onClose}>Отмена</button>
             </div>
           </>

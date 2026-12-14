@@ -240,6 +240,30 @@ describe('Диалог удаления проекта (AH-301, СТ §5.4.1)', 
     expect(deleteCalls()[1].body).toEqual(deleteCalls()[0].body)
   })
 
+  it('retry_after_503_honors_mnemonic_gate', async () => {
+    // ревью A-1: «Повторить» связана тем же гейтом, что и «Удалить» — испорченная
+    // мнемоника после 503 не уходит в заведомо невалидный DELETE
+    makeRouter([proj()], {
+      onDelete: () => ({ status: 503, json: { message: 'Агенты проекта не остановились за 75 секунд — проект оставлен на паузе. Повторите позже.', techDetail: 'runs_without_stop=1' } }),
+      listAfterDelete: [proj({ isPaused: true, pausedAt: '2026-12-13T09:00:00Z', pausedBy: 'Демон', pauseReason: 'удаление проекта' })],
+    })
+    render(<Projects />)
+    const modal = await openDialog()
+    fireEvent.change(mnemonicInput(modal), { target: { value: 'DEL' } })
+    fireEvent.click(dialogDeleteBtn(modal))
+    await modal.findByText(/не остановились за 75 секунд/)
+    const retry = dialogRetryBtn(modal)
+    expect(retry.disabled).toBe(false)
+    fireEvent.change(mnemonicInput(modal), { target: { value: 'XXX' } })
+    expect(retry.disabled).toBe(true)
+    // вернули (регистр не учитывается) — повтор снова доступен и уходит
+    fireEvent.change(mnemonicInput(modal), { target: { value: 'del' } })
+    expect(retry.disabled).toBe(false)
+    fireEvent.click(retry)
+    await waitFor(() => expect(deleteCalls()).toHaveLength(2))
+    expect(deleteCalls()[1].body).toEqual({ confirm: 'del' })
+  })
+
   it('validation_error_400_409_in_dialog', async () => {
     makeRouter([proj()], { onDelete: () => ({ status: 409, json: { message: 'Есть межпроектные связи — нужна отметка согласия' } }) })
     render(<Projects />)
