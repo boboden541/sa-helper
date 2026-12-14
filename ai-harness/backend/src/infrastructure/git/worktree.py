@@ -299,10 +299,15 @@ async def sync_task_branch(
     (в worktree) перед запуском агента. Ревьюер/тестировщик проверяют
     актуальное состояние main, а не срез на момент старта задачи.
 
-    up-to-date / нет worktree / грязная копия → {"synced": False, "reason": ...}
-    (грязная не трогается: агент может держать незакоммиченный след сессии);
-    конфликт → {"synced": False, "reason": "conflict", "files": [...]} —
-    слияние отменяется, разрешение отдаётся агенту (прицельный блок в контексте);
+    up-to-date / нет worktree → {"synced": False, "reason": ...};
+    грязная копия догону НЕ мешает, если незакоммиченные файлы не
+    пересекаются с дельтой base (git сам отказывает слиянию при
+    пересечении; прежняя проверка «любая грязь = пропуск» молча отключала
+    автодогон на все раунды задачи — 117 позиций инструментария
+    (.claude/node_modules) в AH-301, 14.12.2026); пересечение →
+    {"reason": "dirty", "stderr": ...}; конфликт слияния →
+    {"reason": "conflict", "files": [...]} — слияние отменяется,
+    разрешение отдаётся агенту (прицельный блок в контексте);
     успех → {"synced": True, "commit": "<sha>"}."""
     root = Path(task_repo_root(project_path, repo_path))
     branch = f"task/{task_code}"
@@ -314,15 +319,24 @@ async def sync_task_branch(
         return {"synced": False, "reason": "up_to_date"}
     except GitError:
         pass  # base не предок ветки — ветка отстала, синхронизируем
-    if not await worktree_is_clean(wt):
-        return {"synced": False, "reason": "dirty"}
     try:
         await _git(
             ["merge", "--no-ff", "-m", f"sync: {base_branch} → {branch}", base_branch], cwd=wt
         )
         commit = await _git(["rev-parse", "HEAD"], cwd=wt)
         return {"synced": True, "commit": commit}
-    except GitError:
+    except GitError as err:
+        stderr = (err.stderr or "").lower()
+        dirty_marks = (
+            "would be overwritten",
+            "not uptodate",
+            "cannot merge",
+            "uncommitted changes",
+        )
+        if any(mark in stderr for mark in dirty_marks):
+            # пересекающаяся грязь: слияние не началось (abort не нужен),
+            # незакоммиченный след сессии не тронут
+            return {"synced": False, "reason": "dirty", "stderr": stderr[:400]}
         try:
             await _git(["merge", "--abort"], cwd=wt)
         except GitError:
