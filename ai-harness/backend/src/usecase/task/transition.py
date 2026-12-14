@@ -108,6 +108,9 @@ async def apply_transition(
     task.status_key = to
     task.retry_count = 0  # счётчик попыток сбрасывается при входе в статус (ФТ-ah-33)
     task.stall_count = 0  # смена статуса — прогресс по определению (0021)
+    # любой переход снимает отложенное слияние: задача вышла из состояния
+    # ожидания очереди (ручной перевод человека — честный способ расцепить)
+    task.merge_pending_since = None
     task.updated_at = dt.datetime.now(dt.timezone.utc)
     if subject.kind != "auto":
         _clear_auto_latches(task)

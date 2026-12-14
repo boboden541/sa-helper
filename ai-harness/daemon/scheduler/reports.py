@@ -14,7 +14,6 @@ from repository.models import Project, Task
 
 from daemon.runner.reservation import release_reservation
 from daemon.scheduler.helpers import (
-    MERGE_CONFLICT,
     _chronicle,
     active_child_titles,
     blocked_reason_from_summary,
@@ -344,47 +343,35 @@ class ReportMixin:
                                 )
                                 return True
                     raise TransitionDenied(decision.reason, code=decision.code)
+                # печать верификации (концепт «печать» 13.12): APPROVED/VERIFIED
+                # привязываются к дельте ветки — пока продуктовые файлы не
+                # менялись, fast-path тика проходит статусы без агентов
+                if to == "qa_ready":
+                    await self._mint_stamp_safe(session, task, "review")
                 if to == "done" and task.task_type_id:
+                    await self._mint_stamp_safe(session, task, "qa")
                     await self._merge_before_done(session, task)
                 # ФТ-FNR15-07: агентский переход комментирует система —
                 # выжимка отчёта в хронику перехода (след «что сделано»)
                 task = await apply_transition(
                     session, agent, task.code, to, comment=report.summary_md[:500], commit=False
                 )
-            except GitError as err:
-                # конфликт/грязная копия при слиянии больше не блокирует задачу
-                # сразу: агент разрешает конфликт прицельным перепрогоном
-                # (GATE_RETRY_CODES += merge_conflict — блок «разреши конфликт»
-                # в контексте, подтверждённая работа этапа не повторяется).
-                # Попытка сгорает — цикл ограничен лестницей попыток; исчерпание
-                # даёт AUTO_BLOCK с полной причиной. Конфликты append-only
-                # журналов (CHANGELOG) снимает union-драйвер .gitattributes.
-                from usecase.journal.notifications import raise_event
-
-                task.retry_count += 1
-                session.add(
-                    _chronicle(
-                        task.id,
-                        "engine",
-                        f"Слияние ветки задачи не удалось — конфликт отдаётся агенту "
-                        f"на разрешение: {str(err)[:250]}",
-                    )
-                )
-                await raise_event(
-                    session,
-                    task.code,
-                    "merge_conflict",
-                    f"{task.code}: конфликт слияния — следующая попытка разрешает его агентом",
-                    str(err)[:500],
-                )
+            except GitError:
+                # отложенное слияние (концепт «печать» 13.12): VERIFIED/APPROVED
+                # отчёт принят — работа этапа НЕ повторяется и попытка не
+                # сгорает; merge откладывается в очередь демона (ретраи каждый
+                # тик, сериализованно). Прежняя семантика «конфликт отдаётся
+                # агенту» сжигала полный круг этапов на каждый догон main
+                # (AH-293: семь кругов на APPROVED-коде).
+                await self._defer_merge(session, task, "слияние по отчёту не удалось")
                 await self._finish_staying(
                     session,
                     task,
                     cfg,
                     run_id,
-                    "failed",
-                    f"merge failed: {str(err)[:300]}",
-                    MERGE_CONFLICT,
+                    "success",
+                    "merge deferred — слияние отложено в очередь демона",
+                    None,
                 )
                 return True
             except TransitionDenied as denied:
@@ -779,3 +766,15 @@ class ReportMixin:
             )
         except Exception:  # noqa: BLE001 - неуспешная уборка не роняет переход
             log.info("worktree cleanup skipped for %s", task.code, exc_info=True)
+
+    async def _mint_stamp_safe(self, session, task, kind: str) -> None:
+        """Печать верификации (концепт «печать» 13.12): зачёт привязывается к
+        HEAD ветки на момент одобрения отчёта. Нет ветки/репозитория — печати
+        нет, этапы идут как прежде; сбой git печать не создаёт."""
+        from infrastructure.git.worktree import GitError
+        from usecase.task.verify_stamp import mint_stamp
+
+        try:
+            await mint_stamp(session, task, kind)
+        except GitError:
+            log.info("stamp mint skipped for %s (%s)", task.code, kind, exc_info=True)

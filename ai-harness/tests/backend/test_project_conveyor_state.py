@@ -107,8 +107,8 @@ async def test_project_conveyor_state_columns(session):
     version = (
         await session.execute(sa_text("SELECT version_num FROM alembic_version"))
     ).scalar_one()
-    # голова цепочки — 0028 (FNR_18: реестр ресурсов qa_resource; 0027 AH-286 ниже)
-    assert version == "0028"  # FNR_18: голова цепочки — реестр ресурсов проб
+    # голова цепочки — 0029 (печать верификации дельты + очередь слияний)
+    assert version == "0029"
     # автор паузы ссылается на user с очисткой при удалении (СТ §4.1.1.2.5)
     fk_def = await _constraint_def(session, "project", "fk_project_paused_by_user")
     assert fk_def is not None, "fk_project_paused_by_user отсутствует"

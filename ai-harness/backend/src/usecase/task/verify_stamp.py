@@ -1,0 +1,138 @@
+"""Печать верификации дельты (концепт «печать», 13.12.2026).
+
+Ревью/QA одобряют не задачу, а конкретную дельту ветки: печать фиксирует
+HEAD ветки на момент одобрения. Пока продуктовые файлы с этого коммита не
+менялись, статусы ревью/теста проходят без агентов (fast-path тика демона).
+Инфраструктурные касания — документация, .harness, *.md — печать сохраняют:
+AH-293 сожгла семь кругов ревью на APPROVED-коде из-за merge-догонов и
+lint-фиксов. Продуктовый коммит печать сжигает — этапы идут как прежде.
+
+Границы продукта консервативны: всё, что не признано инфраструктурой явно,
+считается продуктом. Слияния main приходят merge-коммитами и исключаются
+(--no-merges) — догон main печати не сжигает.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import uuid
+
+import sqlalchemy as sa
+from infrastructure.git.worktree import GitError, _git
+from repository.models import Project, TaskStamp
+from sqlalchemy.ext.asyncio import AsyncSession
+
+# инфраструктура: документация, служебные каталоги конвейера, markdown
+INFRA_PREFIXES = ("sa_documentation/", ".harness/")
+INFRA_SUFFIXES = (".md",)
+INFRA_NAMES = {"changelog.md", "license", ".gitignore"}
+
+
+def is_infra_path(path: str) -> bool:
+    p = (path or "").strip().lower().lstrip("./")
+    if not p:
+        return True
+    if p.startswith(INFRA_PREFIXES):
+        return True
+    if p.endswith(INFRA_SUFFIXES):
+        return True
+    return p.rsplit("/", 1)[-1] in INFRA_NAMES
+
+
+async def _branch_root(session: AsyncSession, task) -> str | None:
+    """Корень git-репозитория задачи (как в _merge_before_done); нет репо — None."""
+    from pathlib import Path
+
+    from infrastructure.paths import host_to_container, task_repo_root
+
+    project = await session.get(Project, task.project_id)
+    if project is None or not project.path:
+        return None
+    if not task.repo_path and not (Path(host_to_container(project.path)) / ".git").exists():
+        return None
+    return host_to_container(task_repo_root(project.path, task.repo_path))
+
+
+async def mint_stamp(
+    session: AsyncSession, task, kind: str, report_version: int | None = None
+) -> TaskStamp | None:
+    """Зачёт: HEAD ветки task/<код> на момент одобрения. Нет ветки (работа в
+    основной) — печатей нет, этапы идут как прежде. Прежняя активная печать
+    того же вида снимается."""
+    root = await _branch_root(session, task)
+    if root is None:
+        return None
+    branch = f"task/{task.code}"
+    try:
+        head = (await _git(["rev-parse", "--short", f"refs/heads/{branch}"], cwd=root)).strip()
+    except GitError:
+        return None
+    if not head:
+        return None
+    now = dt.datetime.now(dt.timezone.utc)
+    await session.execute(
+        sa.update(TaskStamp)
+        .where(
+            TaskStamp.task_id == task.id,
+            TaskStamp.kind == kind,
+            TaskStamp.revoked_at.is_(None),
+        )
+        .values(revoked_at=now)
+    )
+    stamp = TaskStamp(task_id=task.id, kind=kind, head_commit=head, report_version=report_version)
+    session.add(stamp)
+    return stamp
+
+
+async def active_stamp(session: AsyncSession, task_id: uuid.UUID, kind: str) -> TaskStamp | None:
+    return (
+        await session.execute(
+            sa.select(TaskStamp).where(
+                TaskStamp.task_id == task_id,
+                TaskStamp.kind == kind,
+                TaskStamp.revoked_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+
+
+async def product_files_since(session: AsyncSession, task, head_commit: str) -> list[str]:
+    """Продуктовые файлы, изменённые на ветке с момента зачёта. Merge-коммиты
+    (догон main) исключаются — печать сжигает только СВОЯ продуктовая работа."""
+    root = await _branch_root(session, task)
+    if root is None:
+        return ["<нет репозитория>"]
+    branch = f"task/{task.code}"
+    try:
+        out = await _git(
+            [
+                # --first-parent: только СВОЯ линия ветки. Голый --no-merges
+                # видел и влитые коммиты main (второй родитель merge) — догон
+                # main сжигал печать (AH-293); merge-коммит исключается, а
+                # first-parent не заходит в чужую линию вообще
+                "log",
+                "--first-parent",
+                "--no-merges",
+                "--name-only",
+                "--format=",
+                f"{head_commit}..refs/heads/{branch}",
+            ],
+            cwd=root,
+        )
+    except GitError:
+        # ветку переписали/удалили — зачёту доверять нельзя
+        return ["<ветка недоступна>"]
+    return sorted({f.strip() for f in out.splitlines() if f.strip() and not is_infra_path(f)})
+
+
+async def stamp_valid(session: AsyncSession, task, kind: str) -> TaskStamp | None:
+    """Действующая печать: активна И продуктовая дельта с зачёта пуста."""
+    stamp = await active_stamp(session, task.id, kind)
+    if stamp is None:
+        return None
+    product = await product_files_since(session, task, stamp.head_commit)
+    if product:
+        now = dt.datetime.now(dt.timezone.utc)
+        stamp.revoked_at = now
+        return None
+    return stamp
