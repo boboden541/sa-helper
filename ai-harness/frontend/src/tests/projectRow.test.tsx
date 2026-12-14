@@ -6,9 +6,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import type { ProjectRecord } from '../features/projects/projectRowModel'
-// node-типов в tsconfig нет (types: vitest/globals + jest-dom) — тесту нужен
-// только readFileSync стилей; vitest/esbuild исполняют импорт независимо от types
-// @ts-expect-error node:fs не входит в declared types проекта
+// readFileSync стилей: @types/node объявлен в devDependencies (AH-293, 1b8dd5b),
+// поэтому node:fs типопроводим независимо от types: vitest/globals + jest-dom
 import { readFileSync } from 'node:fs'
 
 // ---------- заглушки среды ДО импорта App (тянет store.ts → matchMedia/localStorage)

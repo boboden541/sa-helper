@@ -1,0 +1,36 @@
+// AH-293 QA: TCP-форвардер для маршрута API песка.
+// vite preview сборки ветки проксирует /api на жёстко заданный localhost:8000
+// (ai-harness/frontend/vite.config.ts, override нет), а песочный бэкенд AH-293
+// слушает host.docker.internal:24000 (см. .env.sandbox задачи). Скрипт слушает
+// 127.0.0.1:8000 и ::1:8000 (node http-proxy может резолвить localhost в оба)
+// и транслирует TCP в песок. Живой бэкенд ai-harness-* контейнера агента не
+// занимает :8000 (проверено 12.12.2026) — конфликтов нет.
+//
+// Запуск:  node .../.harness/plans/AH-293/qa/port8000-forward.mjs
+// Останов: Ctrl-C (это и есть сценарий «нет связи» в чеклисте, п.13)
+// Проверка: curl http://localhost:4173/api/v1/pipeline-status  → JSON песка
+import net from 'node:net'
+
+const TARGET_HOST = process.env.FWD_TARGET_HOST ?? 'host.docker.internal'
+const TARGET_PORT = Number(process.env.FWD_TARGET_PORT ?? 24000)
+
+let n = 0
+function handle(client) {
+  const id = ++n
+  const up = net.connect(TARGET_PORT, TARGET_HOST)
+  client.on('error', () => up.destroy())
+  up.on('error', () => client.destroy())
+  const close = () => { up.destroy(); client.destroy() }
+  client.on('close', close)
+  up.on('close', close)
+  client.pipe(up)
+  up.pipe(client)
+  console.log(`#${id} open -> ${TARGET_HOST}:${TARGET_PORT}`)
+  up.on('connect', () => console.log(`#${id} upstream connected`))
+}
+
+for (const host of ['127.0.0.1', '::1']) {
+  const server = net.createServer(handle)
+  server.on('error', (e) => console.error(`listen ${host}:8000 failed:`, e.code))
+  server.listen(8000, host, () => console.log(`fwd ${host}:8000 -> ${TARGET_HOST}:${TARGET_PORT}`))
+}
