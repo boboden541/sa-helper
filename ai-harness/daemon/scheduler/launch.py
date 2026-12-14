@@ -49,6 +49,7 @@ class LaunchMixin:
                 .outerjoin(Project, Project.id == Task.project_id)
                 .where(
                     Task.status_key.notin_(("pending", "blocked", "done", "canceled")),
+                    Task.merge_pending_since.is_(None),
                     Project.is_archived.is_(False),
                 )
             )
