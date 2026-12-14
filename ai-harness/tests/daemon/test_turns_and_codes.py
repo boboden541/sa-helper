@@ -138,3 +138,79 @@ async def test_timeout_start_does_not_burn_attempt(_test_db):
             {},
         )
         assert task.retry_count == 1
+
+
+class _ThinkingReportSDK:
+    """Отчёт приходит thought-блоком (GLM-мост кладёт ответ модели в
+    reasoning), затем фоновые уведомления докручивают сессию до мягкого
+    лимита. AH-293 14.12: VERIFIED-отчёт тестировщика в 08:42, четыре
+    смены сессии отбрасывали его — работа готова, конвейер кружится."""
+
+    ClaudeAgentOptions = _Opts
+
+    @staticmethod
+    def _turn(text: str):
+        return _Msg(
+            subtype=None,
+            usage=None,
+            message=None,
+            result=None,
+            content=[_Msg(thinking=text, text=None, name=None)],
+        )
+
+    @staticmethod
+    async def query(*, prompt, options):
+        for i in range(3):
+            yield _ThinkingReportSDK._turn(f"шаг работы {i}")
+        yield _ThinkingReportSDK._turn(
+            '{"status": "success", "summary_md": "VERIFIED: все пункты закрыты",'
+            ' "proposed_transition": {"to": "done", "reason": "контрольный раунд чист"}'
+            "}"
+        )
+        for i in range(10):
+            yield _ThinkingReportSDK._turn(f"ответ устаревшему уведомлению {i}")
+
+
+async def test_soft_limit_harvests_report_from_session():
+    """Мягкий лимит не выбрасывает уже написанный отчёт: работа завершена,
+    лимит догнал сессию на фоновых уведомлениях — отчёт из сессии принимается."""
+    runner = ar.ClaudeCodeRunner(sdk_module=_ThinkingReportSDK())
+    req = ar.RunRequest(task_code="AH-T", context_md="к", soft_turns=5)
+    report = await runner.run(req)
+    assert report.status == "success", "отчёт из сессии должен пережить мягкий лимит"
+    assert report.proposed_transition == {"to": "done", "reason": "контрольный раунд чист"}
+
+
+async def test_thinking_block_report_on_normal_end():
+    """Отчёт thought-блоком при штатном конце сессии: текст ассистента пуст,
+    но отчёт по контракту в сессии есть — не no_report."""
+    runner = ar.ClaudeCodeRunner(sdk_module=_ThinkingReportSDK())
+    req = ar.RunRequest(task_code="AH-T", context_md="к", soft_turns=None)
+    report = await runner.run(req)
+    assert report.status == "success"
+    assert "VERIFIED" in report.summary_md
+
+
+class _NoiseSDK:
+    """Только размышления без отчёта: мягкий лимит = плановая смена сессии."""
+
+    ClaudeAgentOptions = _Opts
+
+    @staticmethod
+    async def query(*, prompt, options):
+        for i in range(20):
+            yield _Msg(
+                subtype=None,
+                usage=None,
+                message=None,
+                result=None,
+                content=[_Msg(thinking=f"размышление {i}", text=None, name=None)],
+            )
+
+
+async def test_soft_limit_without_report_stays_soft_turns():
+    runner = ar.ClaudeCodeRunner(sdk_module=_NoiseSDK())
+    req = ar.RunRequest(task_code="AH-T", context_md="к", soft_turns=5)
+    report = await runner.run(req)
+    assert report.status == "failed"
+    assert report.outcome_code == "soft_turns"

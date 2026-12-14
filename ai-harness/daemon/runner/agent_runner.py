@@ -235,7 +235,7 @@ class ClaudeCodeRunner:
                 " (и CLI Claude Code: npm i -g @anthropic-ai/claude-code)"
             ) from err
 
-    async def _iterate_sdk(self, req, prompt, options, collected, usage):
+    async def _iterate_sdk(self, req, prompt, options, collected, collected_think, usage):
         """Iterates SDK messages with per-message timeout and process cleanup.
 
         The old code iterated without timeouts: a hung SDK = an eternal asyncio
@@ -266,7 +266,7 @@ class ClaudeCodeRunner:
                 # Прежняя проверка bool(content) считала и tool-результаты —
                 # лимит тратился вдвое быстрее (аудит 09.12: в оборванных
                 # прогонах thinking+tool+tool_result = ровно soft_turns)
-                turns += await self._emit_message(req, message, collected, usage)
+                turns += await self._emit_message(req, message, collected, collected_think, usage)
                 if req.soft_turns and turns >= req.soft_turns:
                     # мягкий лимит: сессия длинная — ход дорожает (кэш = ходы x
                     # префикс), внимание размывается. Завершаем; прогресс — в
@@ -334,10 +334,11 @@ class ClaudeCodeRunner:
             saved_env = {k: os.environ.get(k) for k in env}
             os.environ.update(env)
         collected: list[str] = []
+        collected_think: list[str] = []
         usage: dict = {"input": 0, "output": 0, "cache": 0, "total": 0}
         turns = 0
         try:
-            turns = await self._iterate_sdk(req, prompt, options, collected, usage)
+            turns = await self._iterate_sdk(req, prompt, options, collected, collected_think, usage)
         except RunnerTimeout as err:
             await req.emit("system", text=f"timeout: {err.args[0]}")
             phase = "старт" if err.args and err.args[0] == "start" else "работа"
@@ -347,8 +348,29 @@ class ClaudeCodeRunner:
                 outcome_code="timeout_start" if phase == "старт" else "timeout_work",
             )
         except RunnerSoftLimit as err:
-            # не failed-дефект: плановая смена сессии до деградации длинного
+            # Урожай смене сессии не пережить (collected живёт только здесь):
+            # если агент УЖЕ вернул отчёт по контракту, а сессия докрутилась до
+            # мягкого лимита на фоновых уведомлениях — потерять отчёт значило
+            # сжечь весь круг и начать его заново (AH-293 14.12: VERIFIED-отчёт
+            # тестировщика написан в 08:42, четыре смены сессии отбрасывали его
+            # до 09:20, токены горели на ответах устаревшим уведомлениям).
+            # Не failed-дефект: плановая смена сессии до деградации длинного
             # контекста; прогресс в чеклисте/коммитах, handoff уйдёт в контекст
+            harvest = self._harvest(collected, collected_think)
+            if harvest is not None:
+                await req.emit(
+                    "system",
+                    text=f"мягкий лимит ходов ({err}) — из сессии извлечён отчёт по контракту",
+                )
+                await req.emit(
+                    "report",
+                    text=harvest.summary_md,
+                    data={
+                        "status": harvest.status,
+                        "proposed_transition": harvest.proposed_transition,
+                    },
+                )
+                return harvest
             await req.emit("system", text="смена сессии (мягкий лимит ходов)")
             return RunReport(
                 status="failed",
@@ -367,6 +389,13 @@ class ClaudeCodeRunner:
                     else:
                         os.environ[k] = v
         report = parse_report("\n".join(collected))
+        if report.outcome_code == "no_report" and collected_think:
+            # финальный ответ пришёл thought-блоком (GLM-мост иногда кладёт
+            # ответ модели в reasoning): текст ассистента пуст, но отчёт в
+            # сессии есть — терять его нельзя
+            alt = parse_report("\n".join(collected + collected_think))
+            if alt.outcome_code != "no_report":
+                report = alt
         if report.status == "failed" and (
             req.turn_state.get("max_turns_hit") or turns >= req.max_turns
         ):
@@ -380,8 +409,27 @@ class ClaudeCodeRunner:
         )
         return report
 
+    def _harvest(self, collected: list[str], collected_think: list[str]) -> RunReport | None:
+        """Отчёт по контракту из текстов сессии (перед сменой сессии):
+        сначала текст ассистента, при no_report — вместе с thought-блоками.
+        None = отчёта нет, плановая смена сессии без потерь."""
+
+        def _has(text: str) -> bool:
+            return parse_report(text).outcome_code != "no_report"
+
+        if collected and _has("\n".join(collected)):
+            return parse_report("\n".join(collected))
+        if collected_think and _has("\n".join(collected + collected_think)):
+            return parse_report("\n".join(collected + collected_think))
+        return None
+
     async def _emit_message(
-        self, req: RunRequest, message, collected: list[str], usage: dict
+        self,
+        req: RunRequest,
+        message,
+        collected: list[str],
+        collected_think: list[str],
+        usage: dict,
     ) -> bool:
         """Обработка сообщения SDK; True = это был ХОД ассистента (для мягкого
         лимита — tool-результаты и служебные сообщения ходами не считаются:
@@ -433,6 +481,7 @@ class ClaudeCodeRunner:
             ):
                 await req.emit("tool_result", text=_tail(str(getattr(block, "content", ""))))
             elif thinking:
+                collected_think.append(thinking)
                 await req.emit("thinking", text=thinking)
             elif text:
                 collected.append(text)
