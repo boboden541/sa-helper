@@ -240,6 +240,13 @@ class ClaudeCodeRunner:
 
         The old code iterated without timeouts: a hung SDK = an eternal asyncio
         task, an unkilled process, and a task stuck forever in _active.
+
+        Wall-clock: work-дедлайн держит ИНДЕПЕНДЕНТНЫЙ таймер (asyncio.timeout_at
+        вокруг цикла), а не «остаток до дедлайна» на каждом сообщении — поток
+        служебных сообщений CLI побеждал абсолютный дедлайн: wait_for с
+        remaining≈0 мгновенно завершался по уже готовому сообщению, и прогон
+        жил в молчаливом потреблении сколь угодно долго (AH-297 14.12:
+        тестировщик 17 часов молча занимал слот при work-бюджете 60 минут).
         """
         import asyncio
 
@@ -252,29 +259,38 @@ class ClaudeCodeRunner:
         started = False
         turns = 0
         try:
-            while True:
-                remaining = start_to if not started else max(0.0, deadline - loop.time())
-                try:
-                    message = await asyncio.wait_for(gen.__anext__(), timeout=remaining)
-                except StopAsyncIteration:
-                    break
-                except asyncio.TimeoutError:
-                    raise RunnerTimeout("start" if not started else "work") from None
-                started = True
-                # ход = сообщение АССИСТЕНТА; tool-результаты (UserMessage с
-                # ToolResultBlock) и служебные сообщения ходами не считаются.
-                # Прежняя проверка bool(content) считала и tool-результаты —
-                # лимит тратился вдвое быстрее (аудит 09.12: в оборванных
-                # прогонах thinking+tool+tool_result = ровно soft_turns)
-                turns += await self._emit_message(req, message, collected, collected_think, usage)
-                if req.soft_turns and turns >= req.soft_turns:
-                    # мягкий лимит: сессия длинная — ход дорожает (кэш = ходы x
-                    # префикс), внимание размывается. Завершаем; прогресс — в
-                    # чеклисте/коммитах; следующий прогон = свежая сессия + handoff
-                    await req.emit(
-                        "system", text=f"мягкий лимит ходов ({req.soft_turns}) — смена сессии"
+            async with asyncio.timeout_at(deadline):
+                while True:
+                    remaining = start_to if not started else max(0.0, deadline - loop.time())
+                    try:
+                        message = await asyncio.wait_for(gen.__anext__(), timeout=remaining)
+                    except StopAsyncIteration:
+                        break
+                    except asyncio.TimeoutError:
+                        if loop.time() >= deadline:
+                            raise RunnerTimeout("work") from None
+                        raise RunnerTimeout("start") from None
+                    started = True
+                    # ход = сообщение АССИСТЕНТА; tool-результаты (UserMessage с
+                    # ToolResultBlock) и служебные сообщения ходами не считаются.
+                    # Прежняя проверка bool(content) считала и tool-результаты —
+                    # лимит тратился вдвое быстрее (аудит 09.12: в оборванных
+                    # прогонах thinking+tool+tool_result = ровно soft_turns)
+                    turns += await self._emit_message(
+                        req, message, collected, collected_think, usage
                     )
-                    raise RunnerSoftLimit(str(req.soft_turns)) from None
+                    if req.soft_turns and turns >= req.soft_turns:
+                        # мягкий лимит: сессия длинная — ход дорожает (кэш = ходы x
+                        # префикс), внимание размывается. Завершаем; прогресс — в
+                        # чеклисте/коммитах; следующий прогон = свежая сессия + handoff
+                        await req.emit(
+                            "system", text=f"мягкий лимит ходов ({req.soft_turns}) — смена сессии"
+                        )
+                        raise RunnerSoftLimit(str(req.soft_turns)) from None
+        except TimeoutError:
+            # сработал независимый wall-clock (asyncio.timeout_at): бюджет работы
+            # исчерпан независимо от того, как часто поток подаёт сообщения
+            raise RunnerTimeout("work") from None
         finally:
             try:
                 await gen.aclose()
