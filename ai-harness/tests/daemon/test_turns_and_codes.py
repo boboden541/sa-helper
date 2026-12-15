@@ -214,3 +214,25 @@ async def test_soft_limit_without_report_stays_soft_turns():
     report = await runner.run(req)
     assert report.status == "failed"
     assert report.outcome_code == "soft_turns"
+
+
+class _TrickleSDK:
+    """Бесконечный поток ПУСТЫХ служебных сообщений: каждый wait_for
+    завершается мгновенно по готовому сообщению, и прежний «остаток до
+    дедлайна на сообщении» не срабатывал никогда — прогон жил в молчаливом
+    потреблении (AH-297 14.12: 17 часов тишины при work-бюджете 60 минут)."""
+
+    ClaudeAgentOptions = _Opts
+
+    @staticmethod
+    async def query(*, prompt, options):
+        while True:
+            yield _Msg(subtype=None, usage=None, message=None, result=None, content=None)
+
+
+async def test_work_deadline_beats_message_trickle():
+    runner = ar.ClaudeCodeRunner(sdk_module=_TrickleSDK())
+    req = ar.RunRequest(task_code="AH-T", context_md="к", timeouts={"start": 5, "work": 1})
+    report = await runner.run(req)
+    assert report.status == "failed"
+    assert report.outcome_code == "timeout_work", "wall-clock должен убить прогон по бюджету"
