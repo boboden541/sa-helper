@@ -395,15 +395,11 @@ async def test_delta_full_recoverage_no_phantom_headings(client, _test_db):
     v2 = [
         {
             "heading": "Г1 (новая редакция)",
-            "items": [
-                {"action": "Пункт про первого v2", "expected": "Ок v2", "taskCode": child1}
-            ],
+            "items": [{"action": "Пункт про первого v2", "expected": "Ок v2", "taskCode": child1}],
         },
         {
             "heading": "Г2 (новая редакция)",
-            "items": [
-                {"action": "Пункт про второго v2", "expected": "Ок v2", "taskCode": child2}
-            ],
+            "items": [{"action": "Пункт про второго v2", "expected": "Ок v2", "taskCode": child2}],
         },
     ]
     r = await client.post(f"/api/v1/stories/{story}/psi", json={"sections": v2})
@@ -445,9 +441,7 @@ async def test_delta_drops_heading_of_fully_affected_section(client, _test_db):
     v2 = [
         {
             "heading": "Г1 (переработка)",
-            "items": [
-                {"action": "Пункт про ребёнка v2", "expected": "Ок v2", "taskCode": child}
-            ],
+            "items": [{"action": "Пункт про ребёнка v2", "expected": "Ок v2", "taskCode": child}],
         },
     ]
     r = await client.post(f"/api/v1/stories/{story}/psi", json={"sections": v2})
