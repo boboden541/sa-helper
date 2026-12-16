@@ -426,9 +426,7 @@ class VerificationMixin:
                         failed.append(f"элемент не объект: {str(item)[:80]}")
                         continue
                     title = norm_task_title(str(item.get("title") or ""))
-                    title, desc = fit_child_title(
-                        title, str(item.get("description_md") or "")
-                    )
+                    title, desc = fit_child_title(title, str(item.get("description_md") or ""))
                     if not title:
                         failed.append("пустой title")
                         continue

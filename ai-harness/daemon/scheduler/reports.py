@@ -673,9 +673,7 @@ class ReportMixin:
             failed: list[str] = []
             for item in report.tasks_create:
                 title = norm_task_title(str(item.get("title") or ""))
-                title, desc = fit_child_title(
-                    title, str(item.get("description_md") or "")
-                )
+                title, desc = fit_child_title(title, str(item.get("description_md") or ""))
                 if not title:
                     continue  # парсер фильтрует пустые — защита от ручной сборки отчёта
                 if title in active_titles:

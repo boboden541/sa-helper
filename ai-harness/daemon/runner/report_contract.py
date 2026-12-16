@@ -449,9 +449,7 @@ def _report_from(raw: dict, text: str) -> RunReport:
     psi_verdict = bool(verdict_raw) if isinstance(verdict_raw, bool) else None
     psi_note_raw = raw.get("psi_note")
     psi_note = (
-        str(psi_note_raw)[:4000]
-        if isinstance(psi_note_raw, str) and psi_note_raw.strip()
-        else None
+        str(psi_note_raw)[:4000] if isinstance(psi_note_raw, str) and psi_note_raw.strip() else None
     )
 
     return RunReport(

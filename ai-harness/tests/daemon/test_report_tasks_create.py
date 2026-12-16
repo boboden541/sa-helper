@@ -281,9 +281,7 @@ async def test_psi_verdict_applied_from_report(_test_db):
         story = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
         chk = (
             await s.execute(
-                sa.select(Checklist).where(
-                    Checklist.task_id == story.id, Checklist.kind == "psi"
-                )
+                sa.select(Checklist).where(Checklist.task_id == story.id, Checklist.kind == "psi")
             )
         ).scalar_one()
         assert chk.manager_review_state == "rejected"
@@ -319,9 +317,7 @@ async def test_psi_verdict_ignored_off_psi_review(_test_db):
         story = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
         chk = (
             await s.execute(
-                sa.select(Checklist).where(
-                    Checklist.task_id == story.id, Checklist.kind == "psi"
-                )
+                sa.select(Checklist).where(Checklist.task_id == story.id, Checklist.kind == "psi")
             )
         ).scalar_one()
         assert chk.manager_review_state is None
