@@ -215,13 +215,17 @@ class StopsMixin:
         task_id = task.id
         task_code = str(task.code)
         agent_id = run.agent_id
+        # cwd — контейнерный путь (НАХОДКА-1 qa_report v2): project.path в БД
+        # хранится «как на компьютере», сырой путь в контейнере демона не
+        # существует — git падал и факт «Состояние рабочей копии» деградировал
+        # до «неизвестно». Та же формула, что у cwd прогона (run.py) и файла
+        # документа (_document_path)
+        from infrastructure.paths import host_to_container, task_repo_root
+
+        cwd = host_to_container(task_repo_root(project.path, task.repo_path))
         try:
             async with session.begin_nested():
-                from infrastructure.paths import task_repo_root
-
-                text = await _fallback_document(
-                    session, task, run, task_repo_root(project.path, task.repo_path), None
-                )
+                text = await _fallback_document(session, task, run, cwd, None)
                 file_path, ver, file_note = await self._save_handoff_document(
                     session, task, text, agent_id
                 )
