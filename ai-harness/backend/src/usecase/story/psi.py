@@ -120,7 +120,9 @@ async def create_version(
     действующих пунктов, регистрация работает в РЕЖИМЕ ДЕЛЬТЫ — пункты, чьи задачи
     не затронуты payload'ом, механически переносятся из прошлой версии
     (carry_forward, carried_from_version), и файл рендерится из полного документа
-    (перенесённые секции + дельта). Иначе — полный документ (прежний контракт)."""
+    (перенесённые секции + дельта). Секции переносятся ЦЕЛИКОМ и только если в
+    них остался хотя бы переносимый пункт — заголовки опустевших секций не
+    тянутся пустыми группами (AH-307). Иначе — полный документ (прежний контракт)."""
     story = await _story(session, story_code)
     version = (
         await session.execute(
@@ -188,29 +190,50 @@ async def create_version(
 
     carried_from = version - 1
     if delta_mode:
-        # переносятся все строки, КРОМЕ пунктов, чьи задачи затронуты payload'ом
-        carried_rows = [
-            old
-            for old in old_rows
-            if not (old.kind == "item" and old.linked_task_id in payload_task_ids.values())
-        ]
+        # AH-307: перенос СЕКЦИОННЫЙ. Секция = заголовок + пункты до следующего
+        # заголовка любого уровня; переносится целиком, только если в ней остался
+        # хотя бы один пункт, не затронутый payload'ом. Прежний построчный фильтр
+        # пропускал заголовки безусловно (у них нет linked_task_id) — старые
+        # группы тянулись пустыми фантомами (в AH-278: 21 заголовок вместо 11).
+        # Пункты до первого заголовка сохраняют прежний fallback «Без секции».
+        old_sections: list[tuple[ChecklistItem | None, list[ChecklistItem]]] = []
+        section_head: ChecklistItem | None = None
+        section_items: list[ChecklistItem] = []
+        for old in old_rows:
+            if old.kind == "heading":
+                if section_head is not None or section_items:
+                    old_sections.append((section_head, section_items))
+                section_head = old
+                section_items = []
+            else:
+                section_items.append(old)
+        if section_head is not None or section_items:
+            old_sections.append((section_head, section_items))
+
+        carried_rows: list[ChecklistItem] = []
         # полный документ = перенесённые секции (в прежнем порядке) + дельта-секции
         full_sections: list[dict] = []
-        current: dict | None = None
-        for old in carried_rows:
-            if old.kind == "heading":
-                current = {"heading": old.text, "items": []}
-                full_sections.append(current)
-            else:
-                if current is None:
-                    current = {"heading": "Без секции", "items": []}
-                    full_sections.append(current)
-                current["items"].append(
+        for head, items_ in old_sections:
+            kept = [
+                i
+                for i in items_
+                if not (i.kind == "item" and i.linked_task_id in payload_task_ids.values())
+            ]
+            if not kept:
+                continue  # опустевшая секция уходит целиком — фантом не тянем
+            full_sections.append(
+                {"heading": head.text if head is not None else "Без секции", "items": []}
+            )
+            if head is not None:
+                carried_rows.append(head)
+            for i in kept:
+                full_sections[-1]["items"].append(
                     {
-                        "action": old.text,
-                        "expected": old.psi_expected or "",
+                        "action": i.text,
+                        "expected": i.psi_expected or "",
                     }
                 )
+                carried_rows.append(i)
         full_sections.extend(sections)
         render_sections = full_sections
         carried_count = sum(1 for old in carried_rows if old.kind == "item")
@@ -273,7 +296,9 @@ async def create_version(
     chk.manager_review_version = None
     chk.manager_review_state = None
 
-    carry_note = f", перенесено {carried_count}" if delta_mode else ""
+    # «перенесено N» — только при реальном переносе: нулевой перенос выглядит
+    # как полный режим (AH-307, как ручной обход v7/v8 в AH-278)
+    carry_note = f", перенесено {carried_count}" if delta_mode and carried_count > 0 else ""
     session.add(
         Chronicle(
             task_id=story.id,
