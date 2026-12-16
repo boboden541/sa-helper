@@ -45,6 +45,12 @@ class RunReport:
     # конвейере — агент сам живой стек не трогает. {"op": "restart_daemon",
     # "note": "почему"}; неизвестная операция — отказ с записью в хронику
     stack_op: dict | None = None
+    # вердикт ПСИ-ревизии (фикс AH-278 16.12): доставляется отчётом прогона
+    # вместо POST-а агента в живой контур — дважды упирались в согласие-хук
+    # (AH-185, AH-278). Применяет демон на статусе psi_review: флаг
+    # psi_manager_approved/rejected открывает авто-рёбра M3b/M3c
+    psi_verdict: bool | None = None
+    psi_note: str | None = None
 
 
 REPORT_CONTRACT = """
@@ -66,7 +72,9 @@ REPORT_CONTRACT = """
  "artifact_kind": "dev_report|review_report|qa_report",
  "dossier_path": "путь к каталогу документов этапа относительно корня проекта",
  "handoff_md": "документ передачи — ТОЛЬКО при остановке прогона по запросу остановки",
- "stack_op": {"op": "restart_daemon", "note": "зачем нужен рестарт живого демона"}
+ "stack_op": {"op": "restart_daemon", "note": "зачем нужен рестарт живого демона"},
+ "psi_verdict": "true|false — вердикт ревизии ПСИ (заполнять ТОЛЬКО на статусе psi_review)",
+ "psi_note": "адресные причины — обязательны при psi_verdict=false",
  "proposed_transition": {"to": "ключ статуса", "reason": "почему"},
  "questions": ["вопросы человеку"],
  "comments": ["короткие комментарии к задаче от первого лица (что сделано, что нашёл)"],
@@ -124,6 +132,10 @@ high/critical не дают закрыть задачу; закрыл — status
 ЗАПРЕЩЕНО предлагать переход по ребру с исполнителем auto («Автоматически»,
 runner=auto) — его выполнит автозеркало при выполнении условия ребра (when
 указан в контексте задачи); такое предложение отклоняется и сжигает попытку.
+ПСИ-РЕВИЗИЯ (статус psi_review): вердикт доставляется ЭТИМ отчётом — поля
+psi_verdict (true|false) и psi_note (адресные причины при false). POST-запросы
+и любые записи в живой конвейер запрещены: демон применит вердикт сам, авто-рёбра
+M3b/M3c переведут историю без твоего участия — переход самому не предлагать.
 Комментарии: видны человеку в карточке задачи — пишите по делу, 1–3 предложения.
 КОММЕНТАРИИ ОБЯЗАТЕЛЬНЫ при любом исходе (success, failed, blocked): от первого
 лица — что сделано, что нашёл, где остановился. Следующая сессия начинает работу
@@ -137,7 +149,8 @@ runner=auto) — его выполнит автозеркало при выпо�
 low/medium/high/critical; type_key — из типов проекта
 (common_task/qa_task/bug/analyse_task; без него демон возьмёт common_task).
 Идемпотентность обеспечивает демон — сверка по title внутри истории: повторный
-отчёт может повторять список без риска дублей. Связи DAG между новыми задачами
+отчёт может повторять список без риска дублей. title длиннее 64 символов демон
+обрежет с «…», полный текст перенесёт в начало описания. Связи DAG между новыми задачами
 ставь ПОСЛЕ их создания — существующим relations_updates по кодам, узнанным
 после создания (демон вернёт их в контексте следующего прогона).
 """
@@ -432,6 +445,14 @@ def _report_from(raw: dict, text: str) -> RunReport:
         and isinstance(r.get("task_code"), str)
         and r.get("kind") in ("do_after", "blocked_by")
     ]
+    verdict_raw = raw.get("psi_verdict")
+    psi_verdict = bool(verdict_raw) if isinstance(verdict_raw, bool) else None
+    psi_note_raw = raw.get("psi_note")
+    psi_note = (
+        str(psi_note_raw)[:4000]
+        if isinstance(psi_note_raw, str) and psi_note_raw.strip()
+        else None
+    )
 
     return RunReport(
         status=raw["status"],
@@ -452,6 +473,8 @@ def _report_from(raw: dict, text: str) -> RunReport:
         tasks_create=_tasks_create(raw.get("tasks_create")),
         handoff_md=_handoff(raw.get("handoff_md")),
         stack_op=_stack_op(raw.get("stack_op")),
+        psi_verdict=psi_verdict,
+        psi_note=psi_note,
     )
 
 

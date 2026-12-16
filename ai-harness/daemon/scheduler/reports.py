@@ -17,6 +17,7 @@ from daemon.scheduler.helpers import (
     _chronicle,
     active_child_titles,
     blocked_reason_from_summary,
+    fit_child_title,
     log,
     norm_task_title,
 )
@@ -289,6 +290,31 @@ class ReportMixin:
                 session, task, cfg, run_id, "interrupted", report.summary_md[:200], "soft_turns"
             )
             return True
+
+        if (
+            report.status == "success"
+            and task.status_key == "psi_review"
+            and report.psi_verdict is not None
+        ):
+            # Фикс AH-278 (16.12): вердикт ПСИ-ревизии доставляется отчётом
+            # прогона, а не POST-ом агента в живой контур — дважды упирались
+            # в согласие-хук (AH-185, AH-278). Флаг psi_manager_approved/
+            # rejected открывает авто-рёбра M3b/M3c — их применяет автозеркало.
+            from domain.model.validators import DomainError
+            from usecase.story.psi import set_manager_review
+
+            try:
+                await set_manager_review(
+                    session, task.code, agent, report.psi_verdict, report.psi_note or ""
+                )
+            except DomainError as err:
+                session.add(
+                    _chronicle(
+                        task.id,
+                        "agent",
+                        f"Вердикт ревизии ПСИ не применён: {err.message}",
+                    )
+                )
 
         if report.status == "success" and not report.proposed_transition:
             # агент не предложил переход — задача остаётся на статусе; повтор
@@ -647,6 +673,9 @@ class ReportMixin:
             failed: list[str] = []
             for item in report.tasks_create:
                 title = norm_task_title(str(item.get("title") or ""))
+                title, desc = fit_child_title(
+                    title, str(item.get("description_md") or "")
+                )
                 if not title:
                     continue  # парсер фильтрует пустые — защита от ручной сборки отчёта
                 if title in active_titles:
@@ -665,7 +694,7 @@ class ReportMixin:
                             title=title,
                             priority=priority,
                             author_tag="by_ai",
-                            description_md=item.get("description_md") or "",
+                            description_md=desc,
                             story_code=story_code,
                         ),
                     )

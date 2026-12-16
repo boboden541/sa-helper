@@ -4,7 +4,8 @@ AC-T2-1 — дети сразу todo (минуя pending), коды — очер
 AC-T2-2 — повторное применение не создаёт дублей (пропуск по нормализованному title);
 AC-T2-3 — ref_version истории растёт на число созданных детей, события REF в хронике;
 AC-T2-4 — не-история игнорирует блок с записью в хронику;
-изоляция отказов элементов (title 65–200, битый priority, неизвестный type_key).
+изоляция отказов элементов (битый priority, неизвестный type_key); длинный
+title обрезается (фикс AH-278); вердикт ПСИ-ревизии применяется из отчёта.
 """
 
 from __future__ import annotations
@@ -216,23 +217,27 @@ async def test_report_tasks_create_ignored_for_non_story(_test_db):
 
 
 async def test_report_tasks_create_element_failures_isolated(_test_db):
-    """Отказ одного элемента не роняет остальные: title 65–200 (валидация ≤64),
-    неизвестный type_key — элемент в хронику с причиной; битый priority —
-    дефолт приоритета истории."""
+    """Отказ одного элемента не роняет остальные: неизвестный type_key —
+    элемент в хронику с причиной; битый priority — дефолт приоритета
+    истории; длинный title (>64) обрезается с «…», полный текст — в начало
+    описания (фикс AH-278: замечания ревизии не теряются)."""
     agent_id, code = await _ready_story(_test_db)
+    long_title = "Т" * 80
     await _apply(
         _test_db,
         code,
         agent_id,
         [
-            {"title": "Т" * 80, "priority": "high"},  # парсер пускает (≤200), валидация нет
+            {"title": long_title, "priority": "high"},  # >64 — обрезка, а не отказ
             {"title": "Валидная подзадача", "priority": "urgent"},  # битый priority → дефолт
             {"title": "Чужой тип", "type_key": "alien_type"},  # неизвестный type_key → отказ
         ],
     )
     children = await _children(_test_db, code)
-    assert [c.title for c in children] == ["Валидная подзадача"], "создан только валидный"
-    assert children[0].priority == "medium", "битый priority заменён приоритетом истории"
+    assert [c.title for c in children] == ["Т" * 63 + "…", "Валидная подзадача"]
+    assert children[0].priority == "high", "обрезанный title создаётся с приоритетом элемента"
+    assert children[0].description_md.startswith(f"Полное название: {long_title}")
+    assert children[1].priority == "medium", "битый priority заменён приоритетом истории"
     async with _maker(_test_db)() as s:
         story = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
         messages = (
@@ -244,4 +249,79 @@ async def test_report_tasks_create_element_failures_isolated(_test_db):
         assert failures, "неудачные элементы — в хронику с причинами"
         joined = " ".join(failures)
         assert "Чужой тип" in joined and "alien_type" in joined
-        assert "Т" * 40 in joined, "длинный title отражён в причине"
+        assert "Т" * 40 not in joined, "длинный title больше не отказ — обрезка"
+
+
+async def test_psi_verdict_applied_from_report(_test_db):
+    """Фикс AH-278 (16.12): вердикт ПСИ-ревизии доставляется отчётом прогона —
+    демон применяет вердикт сам (state=rejected), POST агента в живой контур
+    больше не нужен; авто-рёбра M3b/M3c открываются флагом."""
+    from repository.models import Checklist, PsiDocument
+
+    agent_id, code = await _ready_story(_test_db, status="psi_review")
+    async with _maker(_test_db)() as s:
+        story = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        s.add(Checklist(task_id=story.id, kind="psi"))
+        s.add(PsiDocument(story_id=story.id, version=1, author_id=agent_id))
+        await s.commit()
+
+    maker = _maker(_test_db)
+    async with maker() as s:
+        story = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        agent = await s.get(User, agent_id)
+        report = ar.RunReport(
+            status="success",
+            summary_md="ревизия ПСИ v1: невоспроизводимые пункты",
+            psi_verdict=False,
+            psi_note="$TRK не определена; PSI278 не создаётся ни одним шагом",
+        )
+        await _daemon(maker)._apply_report(s, story, agent, report, {})
+
+    async with _maker(_test_db)() as s:
+        story = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        chk = (
+            await s.execute(
+                sa.select(Checklist).where(
+                    Checklist.task_id == story.id, Checklist.kind == "psi"
+                )
+            )
+        ).scalar_one()
+        assert chk.manager_review_state == "rejected"
+        assert chk.manager_review_version == 1
+        messages = (
+            (await s.execute(sa.select(Chronicle.message).where(Chronicle.task_id == story.id)))
+            .scalars()
+            .all()
+        )
+        assert any("ОТКЛОНИЛ" in m for m in messages), "вердикт — в хронику с причиной"
+
+
+async def test_psi_verdict_ignored_off_psi_review(_test_db):
+    """Вердикт в отчёте не на статусе psi_review не применяется — поля отчёта
+    других этапов не задевают вердиктную логику."""
+    from repository.models import Checklist, PsiDocument
+
+    agent_id, code = await _ready_story(_test_db, status="qa_ready")
+    async with _maker(_test_db)() as s:
+        story = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        s.add(Checklist(task_id=story.id, kind="psi"))
+        s.add(PsiDocument(story_id=story.id, version=1, author_id=agent_id))
+        await s.commit()
+
+    maker = _maker(_test_db)
+    async with maker() as s:
+        story = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        agent = await s.get(User, agent_id)
+        report = ar.RunReport(status="success", summary_md="не ревизия", psi_verdict=True)
+        await _daemon(maker)._apply_report(s, story, agent, report, {})
+
+    async with _maker(_test_db)() as s:
+        story = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        chk = (
+            await s.execute(
+                sa.select(Checklist).where(
+                    Checklist.task_id == story.id, Checklist.kind == "psi"
+                )
+            )
+        ).scalar_one()
+        assert chk.manager_review_state is None
