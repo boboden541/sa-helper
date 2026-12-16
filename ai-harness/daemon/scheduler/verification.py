@@ -33,6 +33,7 @@ from daemon.scheduler.helpers import (
     STALL_EXEMPT_OUTCOMES,
     _chronicle,
     active_child_titles,
+    fit_child_title,
     norm_task_title,
 )
 
@@ -425,6 +426,7 @@ class VerificationMixin:
                         failed.append(f"элемент не объект: {str(item)[:80]}")
                         continue
                     title = norm_task_title(str(item.get("title") or ""))
+                    title, desc = fit_child_title(title, str(item.get("description_md") or ""))
                     if not title:
                         failed.append("пустой title")
                         continue
@@ -444,7 +446,7 @@ class VerificationMixin:
                                 title=title,
                                 priority=priority,
                                 author_tag="by_ai",
-                                description_md=item.get("description_md") or "",
+                                description_md=desc,
                                 story_code=story_code,
                             ),
                         )

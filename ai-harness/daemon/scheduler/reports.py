@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import uuid
 from pathlib import Path
 
 import sqlalchemy as sa
@@ -17,6 +16,7 @@ from daemon.scheduler.helpers import (
     _chronicle,
     active_child_titles,
     blocked_reason_from_summary,
+    fit_child_title,
     log,
     norm_task_title,
 )
@@ -48,89 +48,6 @@ class ReportMixin:
             except Exception:  # noqa: BLE001 — отказ операции текстом в хронику
                 log.exception("stack_op apply failed: %s", task.code)
 
-    async def _apply_stack_op(self, task, run_id, report) -> None:
-        """Стековая операция из отчёта QA (FNR_18 4.2.5): приём при включённом
-        ключе, отчёте прогона QA-статуса (in_testing), отсутствии открытой
-        операции у задачи; неизвестная операция или отказ приёма — запись в
-        хронику (п.6 правил СТ)."""
-        from repository.models import QaStackOp
-
-        from daemon.scheduler.helpers import _chronicle
-
-        requested = report.stack_op or {}
-
-        def _chron(session, tid, text: str) -> None:
-            session.add(_chronicle(tid, "auto", text))
-
-        async with self._maker() as s:
-            enabled = (
-                await s.execute(
-                    sa.text("SELECT value FROM app_setting WHERE key = 'daemon.stack_op_enabled'")
-                )
-            ).scalar_one_or_none()
-            if enabled == "false":
-                _chron(
-                    s,
-                    task.id,
-                    "Стековая операция отклонена: приём выключен "
-                    f"(daemon.stack_op_enabled=false): {requested.get('op')}",
-                )
-                await s.commit()
-                return
-            run_status = (
-                (
-                    await s.execute(
-                        sa.text("SELECT status_key FROM task_run WHERE id = :r"),
-                        {"r": str(run_id)} if run_id else {"r": None},
-                    )
-                ).scalar_one_or_none()
-                if run_id
-                else None
-            )
-            if run_status != "in_testing":
-                _chron(
-                    s,
-                    task.id,
-                    f"Стековая операция отклонена: отчёт не QA-прогона (статус {run_status})",
-                )
-                await s.commit()
-                return
-            op = requested.get("op")
-            open_row = (
-                await s.execute(
-                    sa.text(
-                        "SELECT id FROM qa_stack_op WHERE task_id = :t "
-                        "AND status IN ('requested','deferred','executing')"
-                    ),
-                    {"t": str(task.id)},
-                )
-            ).scalar_one_or_none()
-            if open_row is not None:
-                _chron(
-                    s,
-                    task.id,
-                    f"Стековая операция отклонена: у задачи уже есть незавершённая ({op})",
-                )
-                await s.commit()
-                return
-            if op not in ("restart_daemon",):
-                _chron(s, task.id, f"Стековая операция неизвестна — отказ: {op}")
-                await s.commit()
-                return
-            s.add(
-                QaStackOp(
-                    task_id=task.id,
-                    run_id=uuid.UUID(str(run_id)) if run_id else None,
-                    op=op,
-                    status="requested",
-                    note=requested.get("note"),
-                )
-            )
-            _chron(
-                s, task.id, f"Стековая операция принята в очередь: {op} (окно — пустой конвейер)"
-            )
-            await s.commit()
-
     async def _apply_report_txn(
         self, session, task, agent, report, cfg, run_id: str | None = None
     ) -> bool:
@@ -140,6 +57,7 @@ class ReportMixin:
         сбой посередине оставлял «чеклист закрыт, переход не сделан».
         Возвращает True, если отчёт закоммичен (блок tasks_create применяется
         только тогда); False — задача ушла со статусу прогона, отчёт чужой."""
+        from domain.flow.behaviors import NAIVE_REVIEW, has_behavior
         from infrastructure.git.worktree import GitError
         from repository.models import Chronicle, Task, TaskRun
         from usecase.task.transition import TransitionDenied, apply_transition
@@ -289,6 +207,32 @@ class ReportMixin:
                 session, task, cfg, run_id, "interrupted", report.summary_md[:200], "soft_turns"
             )
             return True
+
+        if (
+            report.status == "success"
+            and report.psi_verdict is not None
+            and await has_behavior(session, task, NAIVE_REVIEW)
+        ):
+            # Фикс AH-278 (16.12): вердикт ПСИ-ревизии доставляется отчётом
+            # прогона, а не POST-ом агента в живой контур — дважды упирались
+            # в согласие-хук (AH-185, AH-278). Флаг psi_manager_approved/
+            # rejected открывает авто-рёбра M3b/M3c — их применяет автозеркало.
+            # Поведение статуса (naive_review), не литеральный ключ (ФНР-16).
+            from domain.model.validators import DomainError
+            from usecase.story.psi import set_manager_review
+
+            try:
+                await set_manager_review(
+                    session, task.code, agent, report.psi_verdict, report.psi_note or ""
+                )
+            except DomainError as err:
+                session.add(
+                    _chronicle(
+                        task.id,
+                        "agent",
+                        f"Вердикт ревизии ПСИ не применён: {err.message}",
+                    )
+                )
 
         if report.status == "success" and not report.proposed_transition:
             # агент не предложил переход — задача остаётся на статусе; повтор
@@ -647,6 +591,7 @@ class ReportMixin:
             failed: list[str] = []
             for item in report.tasks_create:
                 title = norm_task_title(str(item.get("title") or ""))
+                title, desc = fit_child_title(title, str(item.get("description_md") or ""))
                 if not title:
                     continue  # парсер фильтрует пустые — защита от ручной сборки отчёта
                 if title in active_titles:
@@ -665,7 +610,7 @@ class ReportMixin:
                             title=title,
                             priority=priority,
                             author_tag="by_ai",
-                            description_md=item.get("description_md") or "",
+                            description_md=desc,
                             story_code=story_code,
                         ),
                     )
