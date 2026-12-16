@@ -57,6 +57,7 @@ class ReportMixin:
         сбой посередине оставлял «чеклист закрыт, переход не сделан».
         Возвращает True, если отчёт закоммичен (блок tasks_create применяется
         только тогда); False — задача ушла со статусу прогона, отчёт чужой."""
+        from domain.flow.behaviors import NAIVE_REVIEW, has_behavior
         from infrastructure.git.worktree import GitError
         from repository.models import Chronicle, Task, TaskRun
         from usecase.task.transition import TransitionDenied, apply_transition
@@ -209,13 +210,14 @@ class ReportMixin:
 
         if (
             report.status == "success"
-            and task.status_key == "psi_review"
             and report.psi_verdict is not None
+            and await has_behavior(session, task, NAIVE_REVIEW)
         ):
             # Фикс AH-278 (16.12): вердикт ПСИ-ревизии доставляется отчётом
             # прогона, а не POST-ом агента в живой контур — дважды упирались
             # в согласие-хук (AH-185, AH-278). Флаг psi_manager_approved/
             # rejected открывает авто-рёбра M3b/M3c — их применяет автозеркало.
+            # Поведение статуса (naive_review), не литеральный ключ (ФНР-16).
             from domain.model.validators import DomainError
             from usecase.story.psi import set_manager_review
 
