@@ -168,3 +168,21 @@ def test_harness_tools_note_mentions_create_tasks():
     note_both = harness_tools_note(both)
     assert "mcp__harness__ask_person" in note_both
     assert "mcp__harness__create_tasks" in note_both, "подсказки инструментов соседствуют"
+
+
+async def test_create_tasks_truncates_long_title(_test_db):
+    """Фикс AH-278 (16.12): title длиннее 64 символов не отваливается —
+    демон обрезает с «…», полный текст переезжает в описание (замечания
+    ревизии ПСИ больше не теряются молча)."""
+    agent_id, code = await _ready_story(_test_db)
+    cb = await _create_tasks_cb(_test_db, code, agent_id)
+    req = RunRequest(task_code=code, context_md="c", create_tasks=cb)
+    tool, _names = _tool(req)
+    long = "[ПСИ] Дельта-регистрация оставляет пустые группы-фантомы в psi.md и psi-чеклисте"
+    out = await tool({"tasks": [{"title": long, "description_md": "чинить фантомы"}]})
+    payload = json.loads(out["content"][0]["text"])
+    assert payload["created"], "подзадача создана, а не отклонена лимитом названия"
+    kids = await _children(_test_db, code)
+    assert kids[0].title == long[:63] + "…"
+    assert kids[0].description_md.startswith(f"Полное название: {long}")
+    assert "чинить фантомы" in kids[0].description_md

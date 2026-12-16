@@ -38,6 +38,21 @@ def norm_task_title(title: str) -> str:
     return " ".join((title or "").split())
 
 
+CHILD_TITLE_MAX = 64
+
+
+def fit_child_title(title: str, description_md: str = "") -> tuple[str, str]:
+    """Лимит названия задачи 64 символа (validators): длинный title агента
+    обрезается с «…», полный текст переезжает в начало описания. Инцидент
+    AH-278: подзадача ревизии ПСИ молча не создалась (название 76 символов) —
+    замечание ревизора терялось."""
+    if len(title) <= CHILD_TITLE_MAX:
+        return title, description_md
+    fitted = title[: CHILD_TITLE_MAX - 1].rstrip() + "…"
+    note = f"Полное название: {title}"
+    return fitted, f"{note}\n\n{description_md}" if description_md else note
+
+
 async def active_child_titles(session: AsyncSession, story_id) -> set[str]:
     """Нормализованные title действующих (не терминальных) детей истории —
     общий хелпер сверки идемпотентности по title для обеих дорог создания

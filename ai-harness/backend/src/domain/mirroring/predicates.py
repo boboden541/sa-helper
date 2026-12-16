@@ -98,9 +98,22 @@ async def story_in_progress(session, task, ctx) -> bool:
 @predicate(
     "psi_plan_registered_current",
     "план ПСИ зарегистрирован и заверен текущим эталоном",
-    uses=("psi_plan_ref", "ref_version", "psi_doc_version"),
+    uses=(
+        "psi_plan_ref",
+        "ref_version",
+        "psi_doc_version",
+        "manager_state",
+        "manager_review_version",
+        "manager_latest",
+    ),
 )
 async def psi_plan_registered_current(session, task, ctx) -> bool:
+    # «rejected» на последней версии гасит M3a: иначе M3c (возврат составителю)
+    # мгновенно перезаводил ревизию — хлопок qa_ready↔psi_review каждый тик
+    # (AH-278 16.12; вторая защита — защёлки движка engine.decide_mirror).
+    # Новая версия документа от составителя снова открывает M3a.
+    if ctx.manager_state == "rejected" and ctx.manager_review_version == ctx.manager_latest:
+        return False
     return ctx.psi_plan_ref is not None and ctx.psi_plan_ref >= (ctx.ref_version or 1)
 
 
