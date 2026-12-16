@@ -36,6 +36,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from daemon.config import stop_grace_seconds
 from daemon.runner.reservation import release_reservation
+from daemon.scheduler.handoff import _fallback_document
 from daemon.scheduler.helpers import _chronicle
 
 log = logging.getLogger("daemon")
@@ -129,7 +130,7 @@ class StopsMixin:
         # транзакция закрыта до ожиданий выхода сопрограмм (урок 29.10.2026)
         await session.commit()
 
-        stopped: list[tuple[uuid.UUID, uuid.UUID, str]] = []
+        stopped: list[tuple[uuid.UUID, uuid.UUID, str, Task, Project, TaskRun]] = []
         for run, task, project in rows:
             t = self._active.get(str(run.id))
             if t is None or t.done():
@@ -162,9 +163,9 @@ class StopsMixin:
                 continue  # stopped_at не ставится (правило 13)
             self._active.pop(str(run.id), None)
             self._runs.pop(str(run.id), None)
-            stopped.append((run.id, task.id, reason))
+            stopped.append((run.id, task.id, reason, task, project, run))
 
-        for run_id, task_id, reason in stopped:
+        for run_id, task_id, reason, task, project, run in stopped:
             # время фактической остановки: сопрограмма уже вышла; фолбэк, если
             # finally прогона не успел (идемпотентно по stopped_at IS NULL)
             await session.execute(
@@ -180,6 +181,9 @@ class StopsMixin:
                 from daemon.questions import close_open_questions
 
                 await close_open_questions(session, str(run_id))
+                # СТ FNR_17 §4.3.3.2 п.8 (AH-326): остановка принудительная —
+                # приёма отчёта не будет, документ составляет демон
+                await self._force_stop_handoff(session, task, project, run, reason)
                 await release_reservation(
                     session,
                     task_id,
@@ -192,6 +196,53 @@ class StopsMixin:
         if stopped:
             await session.commit()
         return len(stopped)
+
+    async def _force_stop_handoff(
+        self, session: AsyncSession, task: Task, project: Project, run: TaskRun, reason: str
+    ) -> None:
+        """Запасной документ передачи при принудительной остановке (СТ FNR_17
+        §4.3.3.2 п.8, AH-326): демон составляет его из фактов прогона — время
+        работы, открытые пункты чеклиста, состояние рабочей копии, последние
+        действия — с пометкой «Составлен демоном» и сохраняет в оба места общим
+        сохранителем (HandoffMixin._save_handoff_document: файл
+        `.harness/handoffs/<код>.md` + запись kind=handoff версии max+1), с
+        ветвлениями п.9/п.10 (каталог недоступен / у проекта нет пути — запись
+        есть, пометка о файле в хронике). Сбой составления не блокирует
+        закрытие прогона: откатывается только savepoint (AH-303 — ORM-объекты
+        после отката не трогаются, значения сняты строками до составления).
+        Ручной перехват (ФТ-ah-32) сюда не доходит — стоп-запроса нет."""
+        # значения — до savepoint: после отката ORM-объекты не читаются
+        task_id = task.id
+        task_code = str(task.code)
+        agent_id = run.agent_id
+        try:
+            async with session.begin_nested():
+                from infrastructure.paths import task_repo_root
+
+                text = await _fallback_document(
+                    session, task, run, task_repo_root(project.path, task.repo_path), None
+                )
+                file_path, ver, file_note = await self._save_handoff_document(
+                    session, task, text, agent_id
+                )
+                where = f", файл {file_path}" if file_path else ""
+                session.add(
+                    _chronicle(
+                        task_id,
+                        "agent",
+                        f"Документ передачи составлен демоном "
+                        f"(принудительная остановка: {reason}) — запись handoff v{ver}{where}",
+                    )
+                )
+                if file_note:
+                    session.add(_chronicle(task_id, "agent", file_note))
+        except Exception:  # noqa: BLE001 — документ не роняет закрытие прогона
+            log.warning(
+                "запасной документ передачи не составлен (%s, причина: %s)",
+                task_code,
+                reason,
+                exc_info=True,
+            )
 
     async def _mark_stopped_at(self, run_id) -> None:
         """Best-effort отметка фактической остановки (СТ §4.3.1.2 п.9): момент
