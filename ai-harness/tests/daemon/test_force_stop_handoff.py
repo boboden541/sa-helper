@@ -6,6 +6,8 @@
 в оба места — файл `.harness/handoffs/<код>.md` и запись task_artifact
 kind=handoff (версия max+1, лимит 20000), с ветвлениями п.9/п.10 (каталог
 недоступен / у проекта нет пути — запись есть, файла нет, пометка в хронике).
+cwd составителя — контейнерный путь (НАХОДКА-1 qa_report v2): project.path
+хранится «как на компьютере», git-факт доступен только по host_to_container.
 
 Паттерн — test_tick_stops (живые сопрограммы прямо в daemon._active, раннер
 не участвует) + test_handoff_document (путь проекта, файл, хроника).
@@ -286,5 +288,69 @@ async def test_force_stop_no_project_path_record_only(_test_db, tmp_path):
         assert any("нет пути" in m for m in chron), f"пометка «нет пути» в хронике: {chron}"
         run = await _run_row(maker, run_id)
         assert run.outcome == "interrupted" and run.reason_code == "paused"
+    finally:
+        await _finish(eng, daemon, _maker(_test_db))
+
+
+# ------------------------------------ НАХОДКА-1 qa_report v2 (cwd СТ п.8)
+
+
+async def test_force_stop_handoff_cwd_converted_to_container_path(_test_db, tmp_path, monkeypatch):
+    """Путь проекта «как на компьютере» (paths.py: в БД хранится хост-путь,
+    контейнеры видят файлы под HARNESS_CONTAINER_HOME): cwd составителя
+    запасного документа преобразуется host_to_container — та же формула, что
+    у файла документа (_document_path) и cwd прогона (run.py). Репозиторий
+    доступен ТОЛЬКО по контейнерному пути → git-статус в факте «Состояние
+    рабочей копии» настоящий, а не «неизвестно (git недоступен)» — на
+    стандартных ~-/Users-путях факт систематически деградировал (сырой
+    хост-путь в контейнере не существует)."""
+    import subprocess
+    from pathlib import Path
+
+    from infrastructure.paths import host_to_container
+
+    host_home = tmp_path / "host-home"  # «контейнерная» домашняя директория
+    host_home.mkdir()
+    monkeypatch.setenv("HARNESS_HOST_HOME", str(tmp_path))
+    monkeypatch.setenv("HARNESS_CONTAINER_HOME", str(host_home))
+    # рабочая копия существует ТОЛЬКО по контейнерному пути (как видит её
+    # демон): git доступен лишь преобразованному cwd — сырой хост-путь
+    # (несуществующий каталог) дал бы «git недоступен»
+    host_proj = tmp_path / "proj"
+    cont_proj = Path(host_to_container(str(host_proj)))
+    assert cont_proj.resolve() == (host_home / "proj").resolve()
+    cont_proj.mkdir(parents=True)
+    subprocess.run(["git", "init", "-b", "main", str(cont_proj)], check=True, capture_output=True)
+    (cont_proj / "draft.py").write_text("x = 1\n", encoding="utf-8")
+
+    eng = create_async_engine(_test_url())
+    daemon = None
+    maker = _maker(eng)
+    try:
+        _, code = await _ready_task(_test_db)
+        await _set_project_path(eng, str(host_proj))  # хост-путь «как на компьютере»
+        agent = await _agent_id(maker)
+        from daemon.runner.fake_runner import FakeRunner
+
+        daemon = Daemon(maker, FakeRunner())
+        task_id, run_id = await _make_run(eng, code, agent)
+        _plant(daemon, run_id, code, agent)
+        await _run_log(eng, run_id, 1, "Edit stops.py — правка ветки остановки")
+        await _pause_project(eng, "AH", True)
+
+        requested, stopped = await _run_step(daemon, maker)
+
+        assert requested == 1 and stopped == 1
+        ver, body = await _handoff_row(eng, task_id)
+        assert ver == 1 and "Составлен демоном" in body
+        assert "неизвестно (git недоступен)" not in body, (
+            f"факт «Состояние рабочей копии» деградировал (cwd — сырой хост-путь): {body}"
+        )
+        assert "не отслеживаются 1" in body and "draft.py" in body, (
+            f"настоящий git-статус не вошёл в документ: {body}"
+        )
+        doc_path = cont_proj / ".harness" / "handoffs" / f"{code}.md"
+        assert doc_path.is_file(), f"файла документа нет по контейнерному пути: {doc_path}"
+        assert doc_path.read_text(encoding="utf-8") == body
     finally:
         await _finish(eng, daemon, _maker(_test_db))
