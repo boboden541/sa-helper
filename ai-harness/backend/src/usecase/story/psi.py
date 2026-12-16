@@ -543,7 +543,9 @@ async def link_bug(session: AsyncSession, story_code: str, position: int, bug_co
     await session.commit()
     # M4 (ФТ-ah-36): «все баги заведены с привязкой к истории» → blocked (из in testing)
     _, items_now = await _current_doc_and_items(session, story.id)
-    failed_items = [i for i in items_now if i.kind == "item" and i.status == "failed"]
+    doc_items = _doc_items(items_now)
+    failed_positions = [n for n, item in enumerate(doc_items, start=1) if item.status == "failed"]
+    failed_items = [doc_items[n - 1] for n in failed_positions]
     if (
         failed_items
         and all(i.bug_task_id for i in failed_items)
@@ -551,7 +553,7 @@ async def link_bug(session: AsyncSession, story_code: str, position: int, bug_co
     ):
         from usecase.story.mirror import apply_m4
 
-        await apply_m4(session, story)
+        await apply_m4(session, story, failed_positions)
 
 
 async def mark_item(

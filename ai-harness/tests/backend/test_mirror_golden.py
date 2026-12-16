@@ -35,7 +35,10 @@ def old_evaluate(
         story_status == "in_progress" or (story_status == "blocked" and blocked_rule == "M5")
     ):
         return ("M2", "qa_ready")
-    if story_status == "qa_ready" and psi_ready:
+    if story_status == "qa_ready" and psi_ready and not manager_rejected:
+        # Отклонение от исторического rules.py, задокументировано (фикс AH-278
+        # 16.12): rejected последней версии гасит M3a — иначе M3c→M3a хлопок
+        # qa_ready↔psi_review каждый тик. Исторический эталон здесь был багом.
         return ("M3a", "psi_review")
     if story_status == "psi_review" and manager_approved:
         return ("M3b", "in_testing")

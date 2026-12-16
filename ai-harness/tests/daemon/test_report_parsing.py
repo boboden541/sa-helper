@@ -192,3 +192,36 @@ def test_report_contract_documents_handoff_md_rule():
 
     assert "handoff_md" in REPORT_CONTRACT
     assert "запросу остановки" in REPORT_CONTRACT
+
+
+def test_psi_verdict_fields_parsing():
+    """Фикс AH-278 (16.12): вердикт ПСИ-ревизии в отчёте — psi_verdict/psi_note."""
+    text = json.dumps(
+        {
+            "status": "success",
+            "summary_md": "ревизия ПСИ v1 завершена",
+            "psi_verdict": False,
+            "psi_note": "$TRK не определена; PSI278 не создаётся ни одним шагом",
+        }
+    )
+    report = parse_report(text)
+    assert report.psi_verdict is False
+    assert report.psi_note == "$TRK не определена; PSI278 не создаётся ни одним шагом"
+
+    # не-bool и пустая нота — None (честное отсутствие вердикта)
+    raw = {"status": "success", "summary_md": "", "psi_verdict": "false", "psi_note": "  "}
+    report = parse_report(json.dumps(raw))
+    assert report.psi_verdict is None and report.psi_note is None
+
+    # вердикт без полей — None (остальные этапы не задевает)
+    report = parse_report(json.dumps({"status": "success", "summary_md": "ок"}))
+    assert report.psi_verdict is None and report.psi_note is None
+
+
+def test_report_contract_mentions_psi_verdict_and_title_fit():
+    """Контракт говорит агенту о доставке вердикта отчётом и обрезке title."""
+    from daemon.runner.agent_runner import REPORT_CONTRACT
+
+    assert "psi_verdict" in REPORT_CONTRACT
+    assert "запрещены" in REPORT_CONTRACT, "POST в живой контур явно запрещён контрактом"
+    assert "64 символов" in REPORT_CONTRACT

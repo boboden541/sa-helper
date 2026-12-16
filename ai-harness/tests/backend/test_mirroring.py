@@ -244,39 +244,25 @@ async def _story_with_rejected_psi(session, actor, title="История защ�
 
 
 async def test_latch_stops_m3_flap(session, actor_id):
-    """Отклонённая ревизия + зарегистрированный план = оба условия истинны:
-    без защёлок история ходила по кругу qa_ready↔psi_review каждый тик.
-    Теперь цикл делает один лишний оборот и останавливается, первая блокировка
-    пишется в хронику ровно один раз."""
+    """Хлопок qa_ready↔psi_review устранён двумя слоями: (1) предикат M3a
+    гашен отклонённой последней версией (фикс AH-278 16.12) — после M3c
+    ревизия не перезаводится вовсе; (2) применённое ребро защёлкивается при
+    неизменных фактах — M3c не отработает повторно до изменения фактов."""
     actor = await session.get(User, actor_id)
     story = await _story_with_rejected_psi(session, actor)
 
     rule = await recompute_story_mirroring(session, story)  # M3c → qa_ready
     story = await _refresh(session, story)
     assert rule == "M3c" and story.status_key == "qa_ready"
+    assert story.auto_latches, "применённое ребро защёлкнуто"
 
-    rule = await recompute_story_mirroring(session, story)  # M3a → psi_review
-    story = await _refresh(session, story)
-    assert rule == "M3a" and story.status_key == "psi_review"
-
-    rule = await recompute_story_mirroring(session, story)  # M3c заблокирована защёлкой
-    story = await _refresh(session, story)
-    assert rule is None and story.status_key == "psi_review"
-
-    for _ in range(3):  # тики при тех же фактах — тишина
+    for _ in range(3):  # тики при тех же фактах — тишина, хлопка нет
         rule = await recompute_story_mirroring(session, story)
         story = await _refresh(session, story)
-        assert rule is None and story.status_key == "psi_review"
+        assert rule is None, "M3a гашен предикатом rejected-версии"
+        assert story.status_key == "qa_ready"
 
-    assert len(story.auto_latches or {}) == 2  # оба ребра защёлкнуты
-    rows = (
-        await session.execute(
-            sa.select(sa.func.count())
-            .select_from(Chronicle)
-            .where(Chronicle.task_id == story.id, Chronicle.rule_code == "AUTO_LATCH")
-        )
-    ).scalar_one()
-    assert rows == 1, "блокировка защёлки пишется в хронику один раз, не каждый тик"
+    assert len(story.auto_latches or {}) == 1  # защёлкнуто применённое M3c
 
 
 async def test_latch_recharges_on_new_psi_version(session, actor_id):
@@ -289,9 +275,11 @@ async def test_latch_recharges_on_new_psi_version(session, actor_id):
     story = await _story_with_rejected_psi(session, actor)
     await recompute_story_mirroring(session, story)  # M3c → qa_ready
     story = await _refresh(session, story)
-    await recompute_story_mirroring(session, story)  # M3a → psi_review
+    # фикс AH-278 (16.12): rejected последней версии гасит M3a — история
+    # ожидает составителя, а не ходит по кругу
+    assert await recompute_story_mirroring(session, story) is None
     story = await _refresh(session, story)
-    assert await recompute_story_mirroring(session, story) is None  # защёлка держит
+    assert story.status_key == "qa_ready"
 
     await create_version(
         session,
@@ -300,10 +288,11 @@ async def test_latch_recharges_on_new_psi_version(session, actor_id):
         [{"heading": "Раздел 2", "items": [{"action": "Шаг 2", "expected": "Успех"}]}],
     )
     story = await _refresh(session, story)
+    # новая версия открыла M3a (гашение снялось) — история на ревизии v2;
     # вердикт «rejected» относится к v1 (review_version=1, latest=2) — M3c не срабатывает
     rule = await recompute_story_mirroring(session, story)
     story = await _refresh(session, story)
-    assert rule is None and story.status_key == "psi_review"
+    assert rule == "M3a" and story.status_key == "psi_review"
 
     await set_manager_review(session, story.code, actor, False, "v2 тоже невоспроизводим")
     rule = await recompute_story_mirroring(session, story)
@@ -380,5 +369,40 @@ def test_edge_fingerprint_sensitive_and_stable():
     assert edge_fingerprint(edge, MirrorCtx(**changed_ref)) != fp1
 
     # вне списка uses поля отпечаток не меняют
-    other = dict(base, manager_state="approved")
+    other = dict(base, story_kind="common")
     assert edge_fingerprint(edge, MirrorCtx(**other)) == fp1
+
+    # manager_state в uses M3a с фикса AH-278 (16.12): rejected гасит ребро
+    changed_manager = dict(base, manager_state="rejected")
+    assert edge_fingerprint(edge, MirrorCtx(**changed_manager)) != fp1
+
+
+async def test_m3a_gashed_by_rejection_of_latest_version(session, actor_id):
+    """Фикс AH-278 (16.12): «rejected» последней версии гасит M3a — возврат
+    составителю не перезаводит ревизию мгновенно (хлопок qa_ready↔psi_review
+    каждый тик; вторая защита — защёлки — лишь откладывала переводы). Новая
+    версия документа от составителя снова открывает M3a."""
+    from usecase.story.psi import create_version
+
+    actor = await session.get(User, actor_id)
+    story = await _story_with_rejected_psi(session, actor)
+    await recompute_story_mirroring(session, story)  # M3c → qa_ready
+    story = await _refresh(session, story)
+    assert story.status_key == "qa_ready"
+
+    # фикс: M3a больше не перезаводит ревизию отклонённой версии
+    assert await recompute_story_mirroring(session, story) is None
+    story = await _refresh(session, story)
+    assert story.status_key == "qa_ready"
+
+    # составитель зарегистрировал следующую версию — M3a открывается
+    await create_version(
+        session,
+        story.code,
+        actor,
+        [{"heading": "Раздел 2", "items": [{"action": "Шаг 2", "expected": "Успех"}]}],
+    )
+    story = await _refresh(session, story)
+    rule = await recompute_story_mirroring(session, story)
+    story = await _refresh(session, story)
+    assert rule == "M3a" and story.status_key == "psi_review"
