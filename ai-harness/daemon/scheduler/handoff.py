@@ -10,11 +10,15 @@
 
 Агент не оставил документ — демон составляет запасной из фактов прогона:
 время работы, открытые пункты чеклиста, состояние рабочей копии, последние
-действия (пометка «Составлен демоном», код причины paused).
+действия (пометка «Составлен демоном», код причины paused). То же делает
+принудительная остановка (свип тика §4.3.1, AH-326): сопрограмма отменена,
+приёма отчёта не будет — документ составляет демон (stops.py), сохранение
+в оба места — общий _save_handoff_document этого модуля.
 
 Границы: запрос на остановку и принудительная остановка — §4.3.1 (AH-286);
 жёсткая отмена asyncio-задачи (ручной перехват, ФТ-ah-32) минует приём —
-CancelledError проходит мимо except Exception в run.py, документа нет.
+CancelledError проходит мимо except Exception в run.py, стоп-запроса нет,
+документа нет.
 """
 
 from __future__ import annotations
@@ -253,6 +257,59 @@ class HandoffMixin:
             return "пауза конвейера"
         return None
 
+    async def _save_handoff_document(
+        self, session, task, text: str, created_by
+    ) -> tuple[Path | None, int, str | None]:
+        """Общий сохранитель документа передачи (СТ FNR_17 §4.3.3.2 п.8–11),
+        один для обоих путей приёма — ветки отчёта агента (_accept_stopped_run)
+        и принудительной остановки (stops.py, AH-326): файл
+        `.harness/handoffs/<код>.md` — полный текст, перезапись при повторной
+        остановке; запись task_artifact kind=handoff версии max+1 — текст через
+        _record_body (лимит 20000 с пометкой обрезки, CHECK базы). Возвращает
+        (путь файла, версия записи, пометка о файле). Каталог недоступен (п.9)
+        или у проекта нет пути (п.10) — файла нет, запись есть, пометка —
+        для хроники вызывающего."""
+        from repository.models import TaskArtifact
+
+        project = await session.get(Project, task.project_id)
+        file_note: str | None = None
+        file_path: Path | None = None
+        if not project or not project.path:
+            file_note = (
+                "Файл документа передачи не записан: у проекта нет пути — "
+                "текст только в записи артефакта"
+            )
+        else:
+            file_path = _document_path(project.path, task.repo_path, task.code)
+            try:
+                file_path.parent.mkdir(parents=True, exist_ok=True)
+                file_path.write_text(text, encoding="utf-8")
+            except OSError as err:
+                file_note = (
+                    f"Файл документа передачи не записан ({str(err)[:200]}) — "
+                    "текст только в записи артефакта"
+                )
+                file_path = None
+        ver = (
+            await session.execute(
+                sa.text(
+                    "SELECT coalesce(max(version),0)+1 FROM task_artifact "
+                    "WHERE task_id = :t AND kind = 'handoff'"
+                ),
+                {"t": str(task.id)},
+            )
+        ).scalar_one()
+        session.add(
+            TaskArtifact(
+                task_id=task.id,
+                kind="handoff",
+                version=ver,
+                body_md=_record_body(text),
+                created_by=created_by,
+            )
+        )
+        return file_path, ver, file_note
+
     async def _accept_stopped_run(
         self, task, agent, report, cfg, run_id: str | None, run_cwd: str | None
     ) -> bool:
@@ -346,48 +403,12 @@ class HandoffMixin:
                             TaskComment(task_id=fresh.id, author_id=agent.id, body=body[:4000])
                         )
 
-                # файл: полный текст, перезапись при повторной остановке;
-                # недоступный каталог — файла нет, запись есть, пометка в хронике
-                project = await session.get(Project, fresh.project_id)
-                file_note: str | None = None
-                file_path: Path | None = None
-                if not project or not project.path:
-                    file_note = (
-                        "Файл документа передачи не записан: у проекта нет пути — "
-                        "текст только в записи артефакта"
-                    )
-                else:
-                    file_path = _document_path(project.path, fresh.repo_path, fresh.code)
-                    try:
-                        file_path.parent.mkdir(parents=True, exist_ok=True)
-                        file_path.write_text(text, encoding="utf-8")
-                    except OSError as err:
-                        file_note = (
-                            f"Файл документа передачи не записан ({str(err)[:200]}) — "
-                            "текст только в записи артефакта"
-                        )
-                        file_path = None
-
-                # запись вида handoff: версия max+1 — повторная остановка даёт v2
-                from repository.models import TaskArtifact
-
-                ver = (
-                    await session.execute(
-                        sa.text(
-                            "SELECT coalesce(max(version),0)+1 FROM task_artifact "
-                            "WHERE task_id = :t AND kind = 'handoff'"
-                        ),
-                        {"t": str(fresh.id)},
-                    )
-                ).scalar_one()
-                session.add(
-                    TaskArtifact(
-                        task_id=fresh.id,
-                        kind="handoff",
-                        version=ver,
-                        body_md=_record_body(text),
-                        created_by=agent.id,
-                    )
+                # файл + запись вида handoff — общий сохранитель (СТ §4.3.3.2
+                # п.8–11): файл — полный текст с перезаписью при повторной
+                # остановке, запись — версия max+1 (повторная остановка даёт v2);
+                # недоступный каталог / нет пути — файла нет, запись есть
+                file_path, ver, file_note = await self._save_handoff_document(
+                    session, fresh, text, agent.id
                 )
                 where = f", файл {file_path}" if file_path else ""
                 zone_note = f"; {zone}" if zone else ""
