@@ -27,6 +27,7 @@ from daemon.scheduler.helpers import (
 )
 from daemon.scheduler.launch import LaunchMixin
 from daemon.scheduler.reports import ReportMixin
+from daemon.scheduler.stack_ops import StackOpsMixin
 from daemon.scheduler.run import RunMixin
 from daemon.scheduler.stamp_queue import StampQueueMixin
 from daemon.scheduler.stops import StopsMixin
@@ -52,6 +53,7 @@ class Daemon(
     RunMixin,
     SupportMixin,
     ReportMixin,
+    StackOpsMixin,
     VerificationMixin,
     HandoffMixin,
     StopsMixin,
