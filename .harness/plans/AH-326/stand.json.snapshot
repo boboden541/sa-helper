@@ -1,0 +1,25 @@
+{
+  "project": "AH",
+  "note": "Снапшот манифеста тестового стенда для AH-306 (источник — .harness/stand.json главного чекаута; .harness в .gitignore, в worktree файла нет). Порты — self-hosted исключение: проект ai-harness и ЕСТЬ трекер (docker-compose.yml в корне). AH-306 порты/эндпоинты/схемы НЕ меняет — актуализация stand.json не требуется.",
+  "services": {
+    "backend": {
+      "type": "api",
+      "base_url": "http://host.docker.internal:8000",
+      "health": "/api/v1/healthz",
+      "note": "PATCH /api/v1/projects/{id} со сменой path сбрасывает path_status=unknown (projects.py:145) — штатное поведение, фикс AH-306 в демоне"
+    },
+    "frontend": {
+      "type": "web",
+      "base_url": "http://host.docker.internal:8088",
+      "note": "для AH-306 не используется (дефект демонский)"
+    },
+    "postgres": {
+      "type": "db",
+      "dsn": "postgresql://harness:harness@host.docker.internal:5433/ai_harness",
+      "test_dsn": "postgresql+asyncpg://harness:harness@host.docker.internal:5433/ai_harness_test"
+    }
+  },
+  "unit": {
+    "daemon_backend": "из каталога ai-harness: TEST_DATABASE_URL=postgresql+asyncpg://harness:harness@host.docker.internal:5433/ai_harness_test pytest tests/daemon tests/backend"
+  }
+}
