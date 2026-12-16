@@ -132,10 +132,15 @@ async def recompute_story_mirroring(
     return decision.rule_code
 
 
-async def apply_m4(session: AsyncSession, story: Task) -> None:
+async def apply_m4(
+    session: AsyncSession, story: Task, failed_positions: list[int] | None = None
+) -> None:
     """Событийное правило M4: тестирование/ПСИ завершились замечаниями, баги заведены.
 
     Счётчик циклов по M4; лимит (по умолчанию 5) → blocked «цикл не сходится» (ФТ-ah-36).
+    Причину блокировки заполняем на карточку: apply_transition сбрасывает
+    blocked_reason — без этого карточка блокируется с пустой причиной
+    (AH-278, 16.12: владелец не увидел, почему история заблокирована).
     """
     raw = (
         await session.execute(
@@ -160,9 +165,25 @@ async def apply_m4(session: AsyncSession, story: Task) -> None:
         session.add(_chronicle(story.id, "M4", f"Автоблокировка: {story.blocked_reason}"))
     else:
         if story.status_key != "blocked":
-            await apply_transition(
-                session, None, story.code, "blocked", subject_kind="auto", rule_code="M4"
+            positions = ", ".join(f"П.{n}" for n in (failed_positions or []))
+            reason = (
+                f"Цикл доработки {story.m4_count}: пункты ПСИ не пройдены"
+                + (f" — {positions}" if positions else "")
+                + "; баги заведены и привязаны к пунктам. Разблокировка — "
+                "после починки багов и повторного тестирования"
             )
+            task = await apply_transition(
+                session,
+                None,
+                story.code,
+                "blocked",
+                subject_kind="auto",
+                rule_code="M4",
+                commit=False,
+            )
+            task.blocked_reason = reason
+            session.add(_chronicle(story.id, "M4", f"Автоблокировка: {reason}"))
+            await session.commit()
         else:
             session.add(
                 _chronicle(story.id, "M4", f"Цикл доработки {story.m4_count} (лимит {limit})")

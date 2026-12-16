@@ -223,6 +223,33 @@ async def test_m4_cycle_limit_without_seed_setting(session, actor_id):
     assert story.status_key == "blocked" and story.blocked_rule == "M4"
 
 
+async def test_m4_fills_blocked_reason(session, actor_id):
+    """Фикс AH-278 (16.12): M4-блокировка заполняет blocked_reason адресным
+    текстом — карточка объясняет, какие пункты ПСИ провалены (раньше причина
+    была пустой: apply_transition сбрасывал поле, текст жил только в хронике)."""
+    from usecase.task.transition import apply_force
+
+    actor = await session.get(User, actor_id)
+    story = await _mk_story(session, actor_id, "История для причины блокировки")
+    await session.execute(sa.text("DELETE FROM app_setting WHERE key='rework.cycle_limit'"))
+    await session.commit()
+    await apply_force(session, actor, story.code, "in_testing", "поставим на тестирование")
+    await session.refresh(story)
+
+    await apply_m4(session, story, failed_positions=[20, 21, 26])
+    await session.refresh(story)
+    assert story.status_key == "blocked"
+    assert story.blocked_reason and "П.20, П.21, П.26" in story.blocked_reason
+    assert "Цикл доработки 1" in story.blocked_reason
+
+    # лимит циклов — прежняя адресная причина «цикл не сходится» не сломана
+    story.m4_count = 4
+    await session.commit()
+    await apply_m4(session, story)
+    await session.refresh(story)
+    assert "Цикл не сходится" in (story.blocked_reason or "")
+
+
 async def test_m4_cycle_limit_bad_value_defaults(session, actor_id):
     """Мусор в rework.cycle_limit тоже не роняет правило — дефолт 5."""
     story = await _mk_story(session, actor_id, "История для мусорного лимита")

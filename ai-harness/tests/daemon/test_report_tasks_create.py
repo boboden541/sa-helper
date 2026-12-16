@@ -321,3 +321,41 @@ async def test_psi_verdict_ignored_off_psi_review(_test_db):
             )
         ).scalar_one()
         assert chk.manager_review_state is None
+
+
+async def test_report_comments_reach_card(_test_db):
+    """Фикс AH-278 (16.12): комментарии отчёта попадают в карточку задачи —
+    раньше поле comments парсилось, но нигде не применялось, и карточка
+    теряла голос тестировщика. Пустые строки фильтруются, лимит 8 × 2000."""
+    from repository.models import TaskComment
+
+    agent_id, code = await _ready_story(_test_db, status="in_testing")
+    maker = _maker(_test_db)
+    async with maker() as s:
+        story = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        agent = await s.get(User, agent_id)
+        report = ar.RunReport(
+            status="success",
+            summary_md="тестирование завершено",
+            comments=["Прогнал ПСИ по шагам, 2 пункта не пройдены", "   ", "х" * 2100],
+        )
+        await _daemon(maker)._apply_report(s, story, agent, report, {})
+
+    async with _maker(_test_db)() as s:
+        story = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        comments = (
+            (
+                await s.execute(
+                    sa.select(TaskComment)
+                    .where(TaskComment.task_id == story.id)
+                    .order_by(TaskComment.created_at)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert [c.body for c in comments] == [
+            "Прогнал ПСИ по шагам, 2 пункта не пройдены",
+            "х" * 2000,
+        ], "пустая строка отфильтрована, длинная обрезана до 2000"
+        assert all(str(c.author_id) == str(agent_id) for c in comments), "автор — агент прогона"

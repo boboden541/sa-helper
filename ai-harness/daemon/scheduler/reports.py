@@ -59,7 +59,7 @@ class ReportMixin:
         только тогда); False — задача ушла со статусу прогона, отчёт чужой."""
         from domain.flow.behaviors import NAIVE_REVIEW, has_behavior
         from infrastructure.git.worktree import GitError
-        from repository.models import Chronicle, Task, TaskRun
+        from repository.models import Chronicle, Task, TaskComment, TaskRun
         from usecase.task.transition import TransitionDenied, apply_transition
 
         from daemon.questions import close_open_questions
@@ -177,6 +177,14 @@ class ReportMixin:
             )
         await self._apply_relations(session, task, report)
         await self._apply_checklist_updates(session, task, report)
+        # Комментарии отчёта — в карточку задачи (контракт: комментарии
+        # обязательны при любом исходе). Вставка ДО стражей: post-factum
+        # применение (автозеркало увело задачу посреди прогона — AH-278,
+        # 16.12) возвращалось раньше блока комментариев, и карточка теряла
+        # голос тестировщика. Лимит канона комментариев: 8 × 2000.
+        for comment in (str(c).strip() for c in report.comments[:8]):
+            if comment:
+                session.add(TaskComment(task_id=task.id, author_id=agent.id, body=comment[:2000]))
 
         if stale:
             # уведено автоматом: артефакт/связи/чеклист применены выше,
