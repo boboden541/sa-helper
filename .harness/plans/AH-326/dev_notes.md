@@ -47,3 +47,65 @@ test_handoff_document (_set_project_path).
 
 Наблюдение по среде: `.claude` в worktree — симлинк; skip-worktree флаги
 оставлены, чтобы merge/статус не спотыкались (в коммит не попадают).
+
+## П.5 TDD GREEN — ВЫПОЛНЕНО (коммит 2eca58f)
+
+- Общий сохранитель `HandoffMixin._save_handoff_document` (handoff.py:260):
+  файл `_document_path` с ветвлениями п.9 (OSError → file_note)/п.10
+  (`not project.path` → file_note), запись TaskArtifact kind=handoff версии
+  max+1 через `_record_body` (лимит 20000 с пометкой обрезки). Возвращает
+  (путь|None, версия, пометка о файле) — вызывающий пишет хронику.
+- Приём-путь `_accept_stopped_run` переведён на сохранитель БЕЗ смены
+  поведения (handoff.py:410) — все 8 тестов test_handoff_document зелёные.
+- Force-ветка `_force_stops` (stops.py:184, finished is None): перед
+  `release_reservation` вызывается `_force_stop_handoff`
+  (stops.py:200) — `_fallback_document(session, task, run,
+  task_repo_root(project.path, task.repo_path), None)`, создающий записи =
+  run.agent_id, хроника «Документ передачи составлен демоном (принудительная
+  остановка: <причина>) — запись handoff vN» + пометка о файле. Сбой
+  составления — savepoint `begin_nested` (образец reservation.py:36–47,
+  урок AH-303: id/код/агент сняты строками до составления, ORM-объекты после
+  отката не читаются), `except Exception` только логирует — закрытие прогона
+  `release_reservation` и коммит шага stops.py:192–193 не блокирует.
+- Причина в хронику — исходный `reason` свипа («paused», «deleting»,
+  «grace_expired»), не перепутан с stop-запросом.
+
+## П.6 Регресс — ВЫПОЛНЕНО
+
+- Целевой стоп-стек: test_force_stop_handoff (4) + test_handoff_document
+  (8) + test_tick_stops (12) = **24 passed**.
+- Полный `pytest tests/daemon tests/backend`: **725 passed, 6 failed** — те
+  же 6 наследованных от main (список идентичен baseline п.1: analysis_1111,
+  flow_settings×3, conveyor_state, tools_registry; +1 error project_freeze
+  в baseline; на этом прогоне без error). Новых падений нет.
+- Нюанс среды: из контейнера агента `localhost:5433` не открыт (публикация
+  порта — на хосте), postgres доступен по имени сервиса `postgres:5432` —
+  прогон с `TEST_DATABASE_URL=postgresql+asyncpg://harness:harness@postgres:5432/ai_harness_test`
+  (тот же сервер ai-harness-postgres, та же тестовая БД).
+- Ручной перехват (ФТ-ah-32) без документа — тесты приём-пути зелёные.
+
+## П.7 Документация — ВЫПОЛНЕНО
+
+- CHANGELOG.md: запись «Незаголовочное» → «Принудительная остановка
+  составляет запасной документ передачи (AH-326, 16.12.2026)» по образцу
+  соседних AH-307/AH-306.
+- СТ FNR_17 §4.3.3.2 п.8–12 и naming_conventions «Документ передачи»
+  сверены по sa_documentation — НЕ меняются: формулировки уже предписывают
+  фиксируемое поведение («остановка была принудительной → составляет
+  демон»; «без отчёта — демон («Составлен демоном»)»).
+
+## П.8 stand.json — ВЫПОЛНЕНО (сверка, изменений нет)
+
+- Фикс не меняет порты/эндпоинты/схемы: правки только в daemon/scheduler
+  (stops.py, handoff.py) и тестах; миграций нет. Live `.harness/stand.json`
+  главного чекаута остаётся прежним.
+- Снапшот в досье обновлён дословной копией live-манифеста
+  (прежний был копией снапшота AH-306 с чужой пометкой).
+
+## П.9 Финал
+
+- Коммиты: test(daemon) 7032805 (RED, 4 теста), fix(daemon) 2eca58f
+  (GREEN), docs(changelog) — CHANGELOG + досье. Маркеров конфликтов нет
+  (git grep <<<<<<<). Отчёт разработки — dev_report.md в досье.
+- П.1–9 чеклиста закрыты; предлагается переход → review_ready.
+
