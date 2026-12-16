@@ -42,6 +42,58 @@ async def _mk_story_with_child(client) -> tuple[str, str]:
     return story, r.json()["code"]
 
 
+async def _mk_child(client, story: str, title: str) -> str:
+    r = await client.post(
+        "/api/v1/tasks",
+        json={
+            "projectId": "AH",
+            "type": "common_task",
+            "title": title,
+            "priority": "medium",
+            "authorTag": "by_human",
+            "storyCode": story,
+        },
+    )
+    assert r.status_code == 200, r.text
+    return r.json()["code"]
+
+
+async def _psi_items(client, story: str) -> list[dict]:
+    r = await client.get(f"/api/v1/stories/{story}/psi")
+    assert r.status_code == 200, r.text
+    return r.json()["items"]
+
+
+def _assert_no_empty_sections(items: list[dict]) -> None:
+    """AH-307 (AC-4): у каждой группы есть ≥1 пункт — пустых групп-фантомов нет
+    ни в psi-чеклисте, ни в psi.md (обе поверхности строятся из одного
+    carried_rows/full_sections)."""
+    sections: list[list] = []  # [заголовок, число пунктов]
+    for i in items:
+        if i["kind"] == "heading":
+            sections.append([i["text"], 0])
+        elif i["kind"] == "item":
+            assert sections, f"пункт «{i['text']}» вне секции"
+            sections[-1][1] += 1
+    empty = [h for h, n in sections if n == 0]
+    assert not empty, f"пустые группы-фантомы: {empty}"
+
+
+async def _psi_composed_message(story: str, version: int) -> str:
+    """Хроника регистрации: сообщение «Составлен ПСИ vN (……)»."""
+    async with __import__("database").get_sessionmaker()() as s:
+        return (
+            await s.execute(
+                sa.text(
+                    "SELECT message FROM chronicle c JOIN task t ON t.id=c.task_id "
+                    "WHERE t.code=:s AND c.event_type='psi' AND message LIKE :pat "
+                    "ORDER BY c.created_at DESC LIMIT 1"
+                ),
+                {"s": story, "pat": f"Составлен ПСИ v{version} (%"},
+            )
+        ).scalar_one()
+
+
 async def test_taskcode_and_carry_forward(client, _test_db):
     """ФТ-01/03: taskCode даёт linked_task_id; дельта-регистрация переносит
     нетронутые пункты (carried_from_version) и сбрасывает вердикты."""
@@ -315,3 +367,110 @@ async def test_doc_numbering_consistent_across_surfaces(client, _test_db):
     )
     assert r.status_code == 400, r.text
     assert "П.9" in r.json()["message"]
+
+
+async def test_delta_full_recoverage_no_phantom_headings(client, _test_db):
+    """AC-1/AH-307: дельта с payload'ом, покрывающим ВСЕ linked-коды действующих
+    пунктов (полная перерегистрация, как в AH-278), не тянет старые заголовки:
+    заголовки psi-чеклиста == секциям payload, пустых групп-фантомов нет;
+    пометка «перенесено N» в хронике не пишется при нулевом переносе."""
+    story, child1 = await _mk_story_with_child(client)
+    child2 = await _mk_child(client, story, "Ребёнок 2")
+
+    v1 = [
+        {
+            "heading": "Г1. Первая секция",
+            "items": [{"action": "Пункт про первого", "expected": "Ок", "taskCode": child1}],
+        },
+        {
+            "heading": "Г2. Вторая секция",
+            "items": [{"action": "Пункт про второго", "expected": "Ок", "taskCode": child2}],
+        },
+    ]
+    r = await client.post(f"/api/v1/stories/{story}/psi", json={"sections": v1})
+    assert r.status_code == 200, r.text
+
+    # payload покрывает ВСЕ linked-коды v1: до фикса оба старых заголовка
+    # переносились пустыми группами-фантомами (21 заголовок вместо 11 в AH-278)
+    v2 = [
+        {
+            "heading": "Г1 (новая редакция)",
+            "items": [{"action": "Пункт про первого v2", "expected": "Ок v2", "taskCode": child1}],
+        },
+        {
+            "heading": "Г2 (новая редакция)",
+            "items": [{"action": "Пункт про второго v2", "expected": "Ок v2", "taskCode": child2}],
+        },
+    ]
+    r = await client.post(f"/api/v1/stories/{story}/psi", json={"sections": v2})
+    assert r.status_code == 200, r.text
+
+    items = await _psi_items(client, story)
+    heads = [i["text"] for i in items if i["kind"] == "heading"]
+    assert heads == ["Г1 (новая редакция)", "Г2 (новая редакция)"], (
+        f"старые заголовки-фантомы в psi-чеклисте: {heads}"
+    )
+    _assert_no_empty_sections(items)
+    texts = [i["text"] for i in items if i["kind"] == "item"]
+    assert "Пункт про первого v2" in texts and "Пункт про второго v2" in texts
+
+    msg = await _psi_composed_message(story, 2)
+    assert "перенесено" not in msg, f"перенос нулевой, а хроника пишет пометку: {msg}"
+
+
+async def test_delta_drops_heading_of_fully_affected_section(client, _test_db):
+    """AC-2, AC-4/AH-307: дельта, вычищающая ВСЕ пункты секции, убирает её
+    заголовок целиком (фантома нет); секция с нетронутыми пунктами переносится
+    с заголовком, безкодовый пункт — с carried_from_version; пустых секций нет
+    ни в psi-чеклисте, ни в psi.md."""
+    story, child = await _mk_story_with_child(client)
+    v1 = [
+        {
+            "heading": "Г1. Секция с задачей",
+            "items": [{"action": "Пункт про ребёнка", "expected": "Ок", "taskCode": child}],
+        },
+        {
+            "heading": "Г2. Секция без задач",
+            "items": [{"action": "Общий пункт", "expected": "Ок"}],
+        },
+    ]
+    r = await client.post(f"/api/v1/stories/{story}/psi", json={"sections": v1})
+    assert r.status_code == 200, r.text
+
+    # дельта: затронут только ребёнок → все пункты Г1 заменяются, Г2 переносится
+    v2 = [
+        {
+            "heading": "Г1 (переработка)",
+            "items": [{"action": "Пункт про ребёнка v2", "expected": "Ок v2", "taskCode": child}],
+        },
+    ]
+    r = await client.post(f"/api/v1/stories/{story}/psi", json={"sections": v2})
+    assert r.status_code == 200, r.text
+
+    items = await _psi_items(client, story)
+    heads = [i["text"] for i in items if i["kind"] == "heading"]
+    assert "Г1 (переработка)" in heads
+    assert "Г2. Секция без задач" in heads, "переносимая секция теряет заголовок"
+    assert "Г1. Секция с задачей" not in heads, "заголовок-фантом опустевшей секции"
+    _assert_no_empty_sections(items)
+
+    texts = [i["text"] for i in items if i["kind"] == "item"]
+    assert "Пункт про ребёнка v2" in texts
+    assert "Общий пункт" in texts, "нетронутый безкодовый пункт должен переноситься"
+
+    async with __import__("database").get_sessionmaker()() as s:
+        carried = (
+            await s.execute(
+                sa.text(
+                    "SELECT ci.carried_from_version FROM checklist_item ci "
+                    "JOIN checklist c ON c.id=ci.checklist_id JOIN task t ON t.id=c.task_id "
+                    "WHERE t.code=:s AND c.kind='psi' AND ci.kind='item' "
+                    "AND ci.text='Общий пункт'"
+                ),
+                {"s": story},
+            )
+        ).scalar_one()
+    assert carried == 1, f"carried_from_version=1, стал {carried}"
+
+    msg = await _psi_composed_message(story, 2)
+    assert "перенесено 1" in msg, f"в хронике должна быть пометка переноса: {msg}"
