@@ -1,10 +1,13 @@
 """Внешние оракулы после прогона (0021): программные проверки из .harness/checks.json,
 проверка доказательств отчёта, реестр неизвестностей и детектор стагнации —
-сквозной путь демона на FakeRunner."""
+сквозной путь демона на FakeRunner. FNR-19: плейсхолдер {cwd} команды декларации,
+стоп-кран красных пачек (4.1.3), пере-использование зелёных (4.2.1)."""
 
 from __future__ import annotations
 
 import json
+import subprocess
+from pathlib import Path
 
 import sqlalchemy as sa
 from repository.models import (
@@ -330,3 +333,219 @@ async def test_report_is_applied_atomically(_test_db, monkeypatch):
 async def _cfg(maker) -> dict:
     async with maker() as s:
         return await load_daemon_settings(s)
+
+
+# --- FNR-19: плейсхолдер {cwd}, стоп-кран красных пачек, kept-checks ----------
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+
+async def _crank_run(maker, daemon, code, agent_id, cwd: str, cfg, checks: list[dict]):
+    """Один прогон с заданной декларацией: reserve → _after_run → release."""
+    from daemon.runner.reservation import release_reservation
+
+    (Path(cwd) / ".harness").mkdir(exist_ok=True)
+    (Path(cwd) / ".harness" / "checks.json").write_text(json.dumps({"checks": checks}), "utf-8")
+    async with maker() as s:
+        task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        agent = await s.get(User, agent_id)
+        run_id = await _reserve(s, task, agent_id)
+    await daemon._after_run(
+        task,
+        agent,
+        RunReport(status="success", summary_md="работа"),
+        run_id,
+        cwd,
+        "in_progress",
+        cfg,
+    )
+    async with maker() as s:
+        task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        await release_reservation(s, task.id, run_id)
+
+
+async def test_cwd_placeholder_in_check_command(_test_db, tmp_path):
+    """{cwd} в команде декларации подставляется каталогом работы задачи
+    (СТ FNR-19 4.1.1.2 п.6)."""
+    from daemon.checks import CheckDef, run_check
+
+    probe = await run_check(CheckDef(id="probe", title="Проба", cmd="echo {cwd}"), cwd=tmp_path)
+    assert probe.passed and str(tmp_path) in (probe.detail or "")
+
+
+async def test_stop_crank_sequence(_test_db, tmp_path):
+    """Три красные пачки подряд при пороге 3 — блокировка CHECK_FAIL с перечнем
+    упавших и уведомлением владельцу (AC-4.1.3.1); зелёная пачка обнуляет счёт
+    (AC-4.1.3.3); пачка из одних неизвестностей счётчик не двигает (AC-4.1.3.2)."""
+    agent_id, code = await _ready_task(_test_db, status="in_progress")
+    maker = _maker(_test_db)
+    daemon = _Daemon(maker)
+    cfg = await _cfg(maker)
+    cfg = {**cfg, "daemon.check_fail_limit": "3"}
+    async with maker() as s:
+        old = await _project_path(s, tmp_path)
+    try:
+
+        async def state():
+            async with maker() as s:
+                task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+                return task.status_key, task.blocked_rule, task.check_fail_streak
+
+        red = [{"id": "lint", "title": "Линт", "cmd": "echo boom >&2; exit 3"}]
+        green = [{"id": "lint", "title": "Линт", "cmd": "echo ok"}]
+        unknown = [{"id": "slow", "title": "Среда", "cmd": "sleep 5", "timeout_sec": 1}]
+
+        await _crank_run(maker, daemon, code, agent_id, str(tmp_path), cfg, red)
+        assert await state() == ("in_progress", None, 1)
+        await _crank_run(maker, daemon, code, agent_id, str(tmp_path), cfg, green)
+        assert await state() == ("in_progress", None, 0)
+        await _crank_run(maker, daemon, code, agent_id, str(tmp_path), cfg, red)
+        assert await state() == ("in_progress", None, 1)
+        await _crank_run(maker, daemon, code, agent_id, str(tmp_path), cfg, unknown)
+        assert await state() == ("in_progress", None, 1)
+        await _crank_run(maker, daemon, code, agent_id, str(tmp_path), cfg, red)
+        assert await state() == ("in_progress", None, 2)
+        await _crank_run(maker, daemon, code, agent_id, str(tmp_path), cfg, red)
+        status, rule, streak = await state()
+        assert (status, rule, streak) == ("blocked", "CHECK_FAIL", 3)
+        async with maker() as s:
+            task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+            assert "Линт" in (task.blocked_reason or "")
+            note = (
+                await s.execute(
+                    sa.text(
+                        "SELECT count(*) FROM notification WHERE code = :c "
+                        "AND event_key = 'check_fail_limit' AND resolved_at IS NULL"
+                    ),
+                    {"c": code},
+                )
+            ).scalar_one()
+            assert note == 1
+    finally:
+        async with maker() as s:
+            await _restore_project_path(s, old)
+
+
+async def test_stop_crank_unblock_resets(_test_db, tmp_path):
+    """Снятие блокировки человеком обнуляет счёт красных пачек (AC-4.1.3.5)."""
+    agent_id, code = await _ready_task(_test_db, status="in_progress")
+    maker = _maker(_test_db)
+    daemon = _Daemon(maker)
+    cfg = await _cfg(maker)
+    cfg = {**cfg, "daemon.check_fail_limit": "1"}
+    async with maker() as s:
+        old = await _project_path(s, tmp_path)
+    try:
+        red = [{"id": "lint", "title": "Линт", "cmd": "echo boom >&2; exit 3"}]
+        await _crank_run(maker, daemon, code, agent_id, str(tmp_path), cfg, red)
+        async with maker() as s:
+            task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+            assert (task.status_key, task.check_fail_streak) == ("blocked", 1)
+        from usecase.task.transition import apply_transition
+
+        async with maker() as s:
+            owner = (
+                await s.execute(sa.text("SELECT id FROM \"user\" WHERE name='Алексей' LIMIT 1"))
+            ).scalar_one()
+            task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+            await _closed_dev_checklist(s, task.id)
+            await apply_transition(s, await s.get(User, owner), code, "in_progress", commit=False)
+            await s.commit()
+        async with maker() as s:
+            task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+            assert (task.status_key, task.check_fail_streak, task.blocked_rule) == (
+                "in_progress",
+                0,
+                None,
+            )
+    finally:
+        async with maker() as s:
+            await _restore_project_path(s, old)
+
+
+async def test_kept_checks_reuse_and_rerun(_test_db, tmp_path):
+    """Зелёная пачка при неизменной дельте не перегоняется (AC-4.2.1.1),
+    продуктовый коммит — полный перегон (AC-4.2.1.2), docs-коммит пачка
+    сохраняет (NFR 4.2.1.2), красная последняя пачка — всегда полный перегон
+    (AC-4.2.1.4)."""
+    agent_id, code = await _ready_task(_test_db, status="in_progress")
+    maker = _maker(_test_db)
+    daemon = _Daemon(maker)
+    cfg = await _cfg(maker)
+    repo = tmp_path / "proj"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "t@t"], cwd=repo, check=True, capture_output=True
+    )
+    (repo / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    _write_checks(repo, [{"id": "lint", "title": "Линт", "cmd": "echo ok"}])
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "init")
+    _git(repo, "checkout", "-q", "-b", f"task/{code}")
+    async with maker() as s:
+        old = await _project_path(s, repo)
+    try:
+
+        async def batch_rows() -> int:
+            async with maker() as s:
+                task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+                return (
+                    await s.execute(
+                        sa.text("SELECT count(*) FROM task_check WHERE task_id = :t"),
+                        {"t": str(task.id)},
+                    )
+                ).scalar_one()
+
+        async def stamps() -> int:
+            async with maker() as s:
+                task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+                return (
+                    await s.execute(
+                        sa.text(
+                            "SELECT count(*) FROM task_stamp WHERE task_id = :t "
+                            "AND kind = 'checks' AND revoked_at IS NULL"
+                        ),
+                        {"t": str(task.id)},
+                    )
+                ).scalar_one()
+
+        green = [{"id": "lint", "title": "Линт", "cmd": "echo ok"}]
+
+        # прогон 1: зелёная пачка + печать checks
+        await _crank_run(maker, daemon, code, agent_id, str(repo), cfg, green)
+        rows1 = await batch_rows()
+        assert rows1 == 1 and await stamps() == 1
+
+        # прогон 2: дельта не менялась — пере-использование, новой пачки нет
+        await _crank_run(maker, daemon, code, agent_id, str(repo), cfg, green)
+        assert await batch_rows() == rows1
+
+        # продуктовый коммит — полный перегон, новая зелёная пачка + печать
+        (repo / "mod.py").write_text("x = 2\n", encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "product")
+        await _crank_run(maker, daemon, code, agent_id, str(repo), cfg, green)
+        rows3 = await batch_rows()
+        assert rows3 == rows1 + 1 and await stamps() == 1
+
+        # docs-коммит — пачка пере-используется (маска печатей)
+        (repo / "notes.md").write_text("заметка\n", encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "docs")
+        await _crank_run(maker, daemon, code, agent_id, str(repo), cfg, green)
+        assert await batch_rows() == rows3
+
+        # красная пачка — счёт 1; повторный прогон той же красной декларации —
+        # полный перегон (красная последняя пачка не пере-используется)
+        red = [{"id": "lint", "title": "Линт", "cmd": "echo boom >&2; exit 3"}]
+        await _crank_run(maker, daemon, code, agent_id, str(repo), cfg, red)
+        assert await batch_rows() == rows3 + 1
+        await _crank_run(maker, daemon, code, agent_id, str(repo), cfg, red)
+        assert await batch_rows() == rows3 + 2
+    finally:
+        async with maker() as s:
+            await _restore_project_path(s, old)

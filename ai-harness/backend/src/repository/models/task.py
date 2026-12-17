@@ -94,6 +94,10 @@ class Task(Base):
     # дозор циклов (концепт «печать» 13.12): подряд идущие возвраты с
     # верификации без продуктовой дельты; порог — daemon.loop_watchdog_cycles
     empty_cycles: Mapped[int] = mapped_column(SmallInteger, default=0, server_default="0")
+    # стоп-кран проверок (FNR_19 4.1.3): подряд красные пачки программных
+    # проверок с явным провалом; порог — daemon.check_fail_limit; зелёная
+    # пачка и снятие блокировки человеком обнуляют
+    check_fail_streak: Mapped[int] = mapped_column(SmallInteger, default=0, server_default="0")
 
 
 class Checklist(Base):

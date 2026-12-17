@@ -190,3 +190,66 @@ async def load_oracle_gate_data(
 
     samples = tuple(f"{unknown_id(h)}: {q[:150]}" for q, h in unknown_rows)
     return tuple(failed), int(mismatched or 0), int(open_unknowns or 0), samples
+
+
+async def latest_batch_verdict(
+    session: AsyncSession, task_id
+) -> tuple[str | None, tuple[str, ...]]:
+    """Вердикт последней пачки программных проверок (любой origin — гейт и
+    пере-использование читают одну и ту же): «green» — все строки пройдены
+    без неизвестностей; «red» — есть провал или неизвестность; None — пачек
+    нет (проект без декларации — гейты и быстрый путь не мешают).
+    Второе значение — идентификаторы проверок пачки (сравнение состава при
+    пере-использовании, СТ FNR-19 4.2.1)."""
+    from repository.models import TaskCheck
+
+    latest = (
+        await session.execute(
+            sa.select(TaskCheck.batch_id)
+            .where(TaskCheck.task_id == task_id)
+            .order_by(TaskCheck.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if latest is None:
+        return None, ()
+    rows = (
+        await session.execute(
+            sa.select(TaskCheck.check, TaskCheck.passed, TaskCheck.unknowns)
+            .where(TaskCheck.task_id == task_id, TaskCheck.batch_id == latest)
+            .order_by(TaskCheck.created_at)
+        )
+    ).all()
+    ids = tuple(check for check, _passed, _unknowns in rows)
+    green = all(passed and not (unknowns or []) for _check, passed, unknowns in rows)
+    return ("green" if green else "red"), ids
+
+
+async def latest_explicit_failures(session: AsyncSession, task_id) -> list[str]:
+    """Заголовки ЯВНЫХ провалов последней пачки (код выхода ≠ 0, без
+    неизвестностей) — причина блокировки стоп-крана (СТ FNR-19 4.1.3: пачка
+    из одних неизвестностей провалом не считается)."""
+    from repository.models import TaskCheck
+
+    latest = (
+        await session.execute(
+            sa.select(TaskCheck.batch_id)
+            .where(TaskCheck.task_id == task_id)
+            .order_by(TaskCheck.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if latest is None:
+        return []
+    rows = (
+        await session.execute(
+            sa.select(TaskCheck.title, TaskCheck.passed, TaskCheck.unknowns)
+            .where(TaskCheck.task_id == task_id, TaskCheck.batch_id == latest)
+            .order_by(TaskCheck.created_at)
+        )
+    ).all()
+    return [
+        title or "проверка"
+        for title, passed, unknowns in rows
+        if not passed and not (unknowns or [])
+    ]

@@ -26,6 +26,7 @@ from daemon.checks import (
     config_error_outcome,
     load_checks,
     run_checks,
+    select_checks,
     worktree_fingerprint,
 )
 from daemon.questions import open_question
@@ -318,10 +319,111 @@ class VerificationMixin:
         )
         return True
 
+    async def _maybe_check_crank(self, session, task, outcomes, cfg) -> None:
+        """Стоп-кран красных пачек (СТ FNR-19 4.1.3): N пачек подряд с явным
+        провалом — блокировка CHECK_FAIL с перечнем упавших проверок и
+        уведомление владельцу. Провал = код выхода ≠ 0; пачка из одних
+        неизвестностей счётчик не двигает (среда — не провал кода), зелёная
+        пачка обнуляет. Снятие блокировки человеком обнуляет счёт (transition)."""
+        all_green = all(o.passed and not o.unknowns for o in outcomes)
+        if all_green:
+            task.check_fail_streak = 0
+            return
+        explicit = [o.title for o in outcomes if not o.passed and not o.unknowns]
+        if not explicit:
+            return
+        task.check_fail_streak = (task.check_fail_streak or 0) + 1
+        limit_raw = str(cfg.get("daemon.check_fail_limit") or "3").strip().lower()
+        if limit_raw in ("0", "off"):
+            return
+        try:
+            limit = max(1, int(limit_raw))
+        except ValueError:
+            limit = 3
+        if (task.check_fail_streak or 0) < limit:
+            return
+        from usecase.journal.notifications import raise_event
+        from usecase.task.transition import apply_blocked
+
+        names = ", ".join(explicit[:5])
+        await apply_blocked(
+            session,
+            task,
+            None,
+            f"Стоп-кран проверок: {task.check_fail_streak} красных пачек подряд — "
+            f"не проходят: {names}. Разберитесь вручную и снимите блокировку "
+            "(снятие обнуляет счёт)",
+            subject_kind="auto",
+            rule_code="CHECK_FAIL",
+            commit=False,
+        )
+        await raise_event(
+            session,
+            task.code,
+            "check_fail_limit",
+            f"{task.code}: стоп-кран проверок — {task.check_fail_streak} красных пачек "
+            f"подряд ({names}). Требуется участие человека",
+            tech_detail="; ".join(explicit)[:500],
+        )
+
+    async def _mint_checks_stamp_if_green(self, session, task, cwd, outcomes) -> None:
+        """Зелёная пачка демона — печать «checks»: фиксирует дельту ветки для
+        пере-использования (СТ FNR-19 4.2.1). Нет worktree/git — печати нет,
+        пере-использование не включается (безопасный дефолт — полный перегон)."""
+        if not cwd or not outcomes:
+            return
+        if not all(o.passed and not o.unknowns for o in outcomes):
+            return
+        from usecase.task.verify_stamp import checks_stamp_fingerprint, mint_checks_stamp
+
+        parts = await checks_stamp_fingerprint(Path(cwd))
+        if parts is None:
+            return
+        await mint_checks_stamp(session, task, parts[0], parts[1])
+
+    async def _checks_reusable(
+        self, task, project_root, cwd, stamp, status_key, status_kind, has_gate, cfg
+    ) -> bool:
+        """Пере-использование зелёной пачки (СТ FNR-19 4.2.1): последняя пачка
+        (любой origin — её видит и гейт) зелёная, состав проверок совпадает с
+        текущим статусом, продуктовая дельта с зачёта не менялась (коммиты —
+        по маске печатей с учётом .harness, грязная часть — отпечатком
+        worktree). Красная пачка/с неизвестностями — всегда полный перегон."""
+        from usecase.task.gates import latest_batch_verdict
+        from usecase.task.verify_stamp import (
+            _checks_mask,
+            checks_stamp_fingerprint,
+            product_files_since,
+        )
+
+        try:
+            defs = load_checks(Path(project_root))
+        except CheckConfigError:
+            return False
+        if not defs:
+            return False
+        head_part, _, dirty_part = (stamp.head_commit or "").partition(":")
+        if not head_part or not dirty_part:
+            return False
+        timeout = int(cfg.get("daemon.check_timeout_seconds") or 600)
+        applicable = {
+            d.id for d, _t in select_checks(defs, status_key, status_kind, timeout, has_gate)
+        }
+        async with self._maker() as s:
+            verdict, batch_ids = await latest_batch_verdict(s, task.id)
+            committed = await product_files_since(s, task, head_part, mask=_checks_mask)
+        if verdict != "green" or set(batch_ids) != applicable:
+            return False
+        parts = await checks_stamp_fingerprint(Path(cwd))
+        if parts is None or parts[1] != dirty_part:
+            return False
+        return not committed
+
     async def _after_run(
         self, task, agent, report, run_id, cwd: str | None, status_key: str, cfg
     ) -> None:
-        """После раннера, до применения отчёта: проверки → доказательства →
+        """После раннера, до применения отчёта: проверки (с пере-использованием
+        зелёной пачки 4.2.1 и стоп-краном красных 4.1.3) → доказательства →
         неизвестности → стагнация. Короткая сессия, один коммит; сбой любой
         части пишется в хронику и не роняет применение отчёта."""
         maker = self._maker
@@ -329,9 +431,19 @@ class VerificationMixin:
             async with maker() as s:
                 project_root, _ = await self._task_cwd(s, task)
                 kind, has_gate = await _status_meta(s, task)
-            outcomes = await self._run_project_checks(
-                project_root, cwd, status_key, kind, cfg, has_gate
-            )
+                from usecase.task.verify_stamp import CHECKS_STAMP_KIND, active_stamp
+
+                stamp = await active_stamp(s, task.id, CHECKS_STAMP_KIND)
+            outcomes: list[CheckOutcome] = []
+            reused = False
+            if stamp is not None and project_root and cwd:
+                reused = await self._checks_reusable(
+                    task, project_root, cwd, stamp, status_key, kind, has_gate, cfg
+                )
+            if not reused:
+                outcomes = await self._run_project_checks(
+                    project_root, cwd, status_key, kind, cfg, has_gate
+                )
             fp = await worktree_fingerprint(Path(cwd) if cwd else None)
             async with maker() as s:
                 fresh = (
@@ -343,18 +455,32 @@ class VerificationMixin:
                 # (знание о пробелах постановки не привязано к статусу)
                 status_left = fresh.status_key != status_key
                 if not status_left:
-                    await self._record_checks(s, fresh.id, run_id, outcomes, origin="daemon")
-                    if outcomes:
-                        passed_n = sum(1 for o in outcomes if o.passed and not o.unknowns)
-                        failed = [o.title for o in outcomes if not (o.passed and not o.unknowns)]
-                        if failed:
-                            session_msg = (
-                                f"Проверки: пройдено {passed_n}/{len(outcomes)}; не пройдено: "
-                                + ", ".join(failed[:6])
+                    if reused:
+                        s.add(
+                            _chronicle(
+                                fresh.id,
+                                "agent",
+                                "Проверки: продуктовая дельта с зелёной пачки не менялась "
+                                "— пере-использованы без перегона (FNR-19 4.2.1)",
                             )
-                        else:
-                            session_msg = f"Проверки: пройдено {len(outcomes)}/{len(outcomes)}"
-                        s.add(_chronicle(fresh.id, "agent", session_msg))
+                        )
+                    else:
+                        await self._record_checks(s, fresh.id, run_id, outcomes, origin="daemon")
+                        if outcomes:
+                            passed_n = sum(1 for o in outcomes if o.passed and not o.unknowns)
+                            failed = [
+                                o.title for o in outcomes if not (o.passed and not o.unknowns)
+                            ]
+                            if failed:
+                                session_msg = (
+                                    f"Проверки: пройдено {passed_n}/{len(outcomes)}; не пройдено: "
+                                    + ", ".join(failed[:6])
+                                )
+                            else:
+                                session_msg = f"Проверки: пройдено {len(outcomes)}/{len(outcomes)}"
+                            s.add(_chronicle(fresh.id, "agent", session_msg))
+                        await self._maybe_check_crank(s, fresh, outcomes, cfg)
+                        await self._mint_checks_stamp_if_green(s, fresh, cwd, outcomes)
                     await self._record_claims(s, fresh, run_id, report, cwd)
                 await self._record_unknowns(s, fresh, run_id, report)
                 if not status_left:

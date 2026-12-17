@@ -7,11 +7,12 @@
 from __future__ import annotations
 
 import subprocess
+import uuid
 from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
-from repository.models import Assignment, Project, TaskType, User
+from repository.models import Assignment, Project, TaskCheck, TaskType, User
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from usecase.task.verify_stamp import is_infra_path, mint_stamp, stamp_valid
@@ -228,6 +229,55 @@ async def test_fast_path_review_to_qa_ready(_test_db, repo):
         moved = await daemon._tick_stamp_fast_path(s)
         refreshed = await _task_by_code(s, "AH-ST")
         assert moved == 0 and refreshed.status_key == "qa_ready"
+
+
+async def test_fast_path_requires_green_batch(_test_db, repo):
+    """Быстрое продвижение по печати требует зелёной последней пачки проверок
+    (СТ FNR-19 4.1.2): красная пачка путь закрывает (AC-4.1.2.2), зелёная
+    открывает (AC-4.1.2.1); проект без пачек не затронут (AC-4.1.2.3 —
+    остальные тесты файла идут без task_check)."""
+    _branch_commit(repo, "AH-ST", "feature.py", "x = 1", "work")
+    maker, task_id, _agent, _code = await _stamp_task(_test_db, repo, "in_review")
+    async with maker() as s:
+        task = await _task_by_code(s, "AH-ST")
+        await mint_stamp(s, task, "review")
+        s.add(
+            TaskCheck(
+                task_id=task.id,
+                batch_id=uuid.uuid4(),
+                origin="daemon",
+                check="style",
+                title="Стиль кода",
+                passed=False,
+                detail="exit 3",
+            )
+        )
+        await s.commit()
+    daemon = Daemon(maker, runner=None)
+    async with maker() as s:
+        moved = await daemon._tick_stamp_fast_path(s)
+        refreshed = await _task_by_code(s, "AH-ST")
+        assert moved == 0 and refreshed.status_key == "in_review"
+    # зелёная пачка последней — быстрый путь снова работает
+    async with maker() as s:
+        task = await _task_by_code(s, "AH-ST")
+        s.add(
+            TaskCheck(
+                task_id=task.id,
+                batch_id=uuid.uuid4(),
+                origin="agent",
+                check="style",
+                title="Стиль кода",
+                passed=True,
+            )
+        )
+        await s.commit()
+    async with maker() as s:
+        moved = await daemon._tick_stamp_fast_path(s)
+        await s.commit()
+        assert moved == 1
+        refreshed = await _task_by_code(s, "AH-ST")
+        assert refreshed.status_key == "qa_ready"
 
 
 async def test_merge_deferred_then_queue_applies_done(_test_db, repo):

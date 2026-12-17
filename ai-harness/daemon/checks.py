@@ -138,7 +138,10 @@ def select_checks(
 async def run_check(defn: CheckDef, cwd: Path, timeout_sec: int | None = None) -> CheckOutcome:
     """Запускает одну проверку в cwd (или defn.cwd под ним) с таймаутом.
     Код 0 — пройдено; иначе — не пройдено с хвостом вывода; таймаут/запуск
-    невозможен — неизвестность (не засчитывается ни как успех, ни как провал)."""
+    невозможен — неизвестность (не засчитывается ни как успех, ни как провал).
+    Плейсхолдер {cwd} в команде подставляется каталогом работы задачи
+    (СТ FNR-19 4.1.1.2 п.6): команда типа docker exec -w {cwd} … исполняется
+    в контейнере окружения над кодом ветки задачи."""
     import time
 
     limit = int(timeout_sec or defn.timeout_sec or 600)
@@ -152,7 +155,8 @@ async def run_check(defn: CheckDef, cwd: Path, timeout_sec: int | None = None) -
             passed=False,
             unknowns=[f"каталог проверки не существует: {workdir}"],
         )
-    shell = ["/bin/sh", "-c", defn.cmd] if sys.platform != "win32" else ["cmd", "/c", defn.cmd]
+    cmd = defn.cmd.replace("{cwd}", str(cwd))
+    shell = ["/bin/sh", "-c", cmd] if sys.platform != "win32" else ["cmd", "/c", cmd]
     started = time.monotonic()
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -244,23 +248,9 @@ async def _git(args: list[str], cwd: Path) -> tuple[int, str]:
     return proc.returncode or 0, out.decode("utf-8", errors="replace")
 
 
-async def worktree_fingerprint(cwd: Path | None) -> str | None:
-    """Отпечаток прогресса: HEAD + содержимое изменённых/неследимых файлов.
-    None — каталог не git-репозиторий (стагнация считается только по изменениям
-    состояния задачи)."""
-    if not cwd:
-        return None
-    root = Path(cwd)
-    if not root.is_dir():
-        return None
-    code, head = await _git(["rev-parse", "HEAD"], cwd=root)
-    code_s, status = await _git(["status", "--porcelain", "-z", "--untracked-files=all"], cwd=root)
-    if code_s != 0:
-        return None
-    h = hashlib.sha256()
-    h.update(head.strip().encode("utf-8", errors="replace"))
-    if code != 0:
-        h.update(b"no-commits")
+async def _hash_status_entries(h, root: Path, status: str, skip=None) -> None:
+    """Хэш содержимого изменённых/неследимых файлов (porcelain -z).
+    skip(путь) — файл исключается из отпечатка (маска дельты, СТ FNR-19 4.2.1)."""
     skip_next = False
     for entry in status.split("\0"):
         if skip_next:  # porcelain -z: за R/C-записью следует исходный путь
@@ -271,6 +261,8 @@ async def worktree_fingerprint(cwd: Path | None) -> str | None:
         xy, path_text = entry[:2], entry[3:]
         if xy[:1] in ("R", "C"):
             skip_next = True
+        if skip is not None and skip(path_text):
+            continue
         h.update(xy.encode("utf-8", errors="replace"))
         h.update(path_text.encode("utf-8", errors="replace"))
         target = root / path_text
@@ -281,4 +273,49 @@ async def worktree_fingerprint(cwd: Path | None) -> str | None:
                 h.update(hashlib.sha256(target.read_bytes()).digest())
         except OSError:
             continue
+
+
+async def _status_text(root: Path) -> str | None:
+    code_s, status = await _git(["status", "--porcelain", "-z", "--untracked-files=all"], cwd=root)
+    if code_s != 0:
+        return None
+    return status
+
+
+async def worktree_fingerprint(cwd: Path | None, skip=None) -> str | None:
+    """Отпечаток прогресса: HEAD + содержимое изменённых/неследимых файлов.
+    None — каталог не git-репозиторий (стагнация считается только по изменениям
+    состояния задачи). skip(путь) — маска: файл не входит в отпечаток."""
+    if not cwd:
+        return None
+    root = Path(cwd)
+    if not root.is_dir():
+        return None
+    code, head = await _git(["rev-parse", "HEAD"], cwd=root)
+    status = await _status_text(root)
+    if status is None:
+        return None
+    h = hashlib.sha256()
+    h.update(head.strip().encode("utf-8", errors="replace"))
+    if code != 0:
+        h.update(b"no-commits")
+    await _hash_status_entries(h, root, status, skip)
+    return h.hexdigest()
+
+
+async def dirty_fingerprint(cwd: Path | None, skip=None) -> str | None:
+    """Отпечаток НЕЗАКОММИЧЕННОГО состояния: только изменённые/неследимые файлы
+    (маскируемые — скип), без HEAD. Для пере-использования проверок (kept-checks,
+    СТ FNR-19 4.2.1): коммиты сравниваются отдельно по маске продуктовой дельты,
+    грязная часть — этим отпечатком. None — не git-репозиторий."""
+    if not cwd:
+        return None
+    root = Path(cwd)
+    if not root.is_dir():
+        return None
+    status = await _status_text(root)
+    if status is None:
+        return None
+    h = hashlib.sha256()
+    await _hash_status_entries(h, root, status, skip)
     return h.hexdigest()

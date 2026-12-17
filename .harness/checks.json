@@ -1,0 +1,12 @@
+{
+  "checks": [
+    {
+      "id": "style",
+      "title": "Стиль кода",
+      "cmd": "docker exec -i -w {cwd} ai-harness-backend ruff check .",
+      "cwd": ".",
+      "timeout_sec": 120,
+      "statuses": ["in_progress", "in_testing"]
+    }
+  ]
+}

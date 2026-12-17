@@ -52,6 +52,7 @@ SETTINGS_AUDIT_KEYS = (
     "daemon.protected_ports",
     "daemon.protected_dbs",
     "daemon.stop_grace_seconds",
+    "daemon.check_fail_limit",
 )
 
 

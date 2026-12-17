@@ -13,5 +13,8 @@ future-features.md
 node_modules/
 mongo_backup/
 *.egg-info/
-.harness
+# каталог конвейера игнорируется по содержимому; декларация проверок —
+# отслеживаемая (СТ FNR-19 4.1.1.2 п.3: файл живёт в ветках задач и слияниях)
+.harness/*
+!.harness/checks.json
 .claude/settings.local.json
