@@ -4,7 +4,7 @@
 // поведение строки — через App с моком api-клиента (тосты, поток, опрос).
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import type { ProjectRecord } from '../features/projects/projectRowModel'
 // readFileSync стилей: @types/node объявлен в devDependencies (AH-293, 1b8dd5b),
 // поэтому node:fs типопроводим независимо от types: vitest/globals + jest-dom
@@ -57,22 +57,31 @@ const { apiMock, state } = vi.hoisted(() => {
   const state: {
     records: Record<string, unknown>[]
     live: Record<string, unknown>[]
-    pauseCalls: { id: string; paused: boolean }[]
-    pauseImpl: ((id: string, paused: boolean) => Promise<unknown>) | null
+    pauseCalls: { id: string; paused: boolean; reason: string | null }[]
+    pauseImpl: ((id: string, paused: boolean, reason: string | null) => Promise<unknown>) | null
   } = { records: [], live: [], pauseCalls: [], pauseImpl: null }
   const apiMock = {
     projects: () => Promise.resolve(state.records),
     pipelineStatus: () =>
-      Promise.resolve({ warnings: [] as unknown[], paused: false, projects: state.live }),
+      Promise.resolve({
+        warnings: [] as unknown[],
+        paused: false,
+        stopGraceSeconds: 180,
+        daemonAlive: true,
+        activeRuns: 0,
+        stoppingRuns: 0,
+        pausedProjects: 0,
+        projects: state.live,
+      }),
     requestProviders: () => Promise.resolve([]),
     tasks: () => Promise.resolve({ total: 0, items: [] }),
     notifications: () => Promise.resolve({ items: [] }),
     // Board монтируется на виде «Доска» до применения hash — его загрузки глушим
     aliasColumns: () => Promise.resolve([]),
     task: () => Promise.resolve({ code: 'AH-1', title: 'Т', priority: 'medium', type: 'common_task', statusKey: 'todo' }),
-    projectPause: (id: string, paused: boolean) => {
-      state.pauseCalls.push({ id, paused })
-      if (state.pauseImpl) return state.pauseImpl(id, paused)
+    projectPause: (id: string, paused: boolean, reason: string | null = null) => {
+      state.pauseCalls.push({ id, paused, reason })
+      if (state.pauseImpl) return state.pauseImpl(id, paused, reason)
       // дефолт-успех: сервер переехал состояние — правит и список, и живой срез
       const meta = paused
         ? { isPaused: true, pausedAt: '2026-12-12T10:00:00+00:00', pausedBy: 'Алексей' }
@@ -197,26 +206,36 @@ describe('projectRowModel', () => {
 // ---------- поведение строки через App
 
 describe('project row via App', () => {
-  it('pause_toggle_one_click_calls_api', async () => {
-    const confirmSpy = vi.spyOn(window, 'confirm')
+  it('pause_toggle_asks_confirmation_with_reason', async () => {
     const { container } = await renderApp()
     fireEvent.click(pauseBtn(container))
-    // одно нажатие — один запрос, строка встала оптимистично
-    expect(state.pauseCalls).toEqual([{ id: 'p-1', paused: true }])
-    expect(row(container).className).toContain('paused')
-    await flush()
-    expect(state.pauseCalls).toHaveLength(1)
-    // фильтр доски переключателем паузы не меняется
-    expect(useApp.getState().project).toBeNull()
-    // повторное нажатие — снятие паузы
-    fireEvent.click(pauseBtn(container))
+    // СТ §5.2.1.2 п.3: подтверждение с текстом СТ и обязательной причиной;
+    // запроса паузы до подтверждения нет (фикс AH-352)
+    expect(await screen.findByText(/Поставить проект .* на паузу\?/)).toBeTruthy()
+    expect(state.pauseCalls).toEqual([])
+    const confirmBtn = screen.getByRole('button', { name: 'Поставить на паузу' }) as HTMLButtonElement
+    expect(confirmBtn.disabled).toBe(true) // причина обязательна
+    fireEvent.change(screen.getByPlaceholderText('Причина паузы…'), {
+      target: { value: 'Заморозка на релиз' },
+    })
+    fireEvent.click(confirmBtn)
     await flush()
     expect(state.pauseCalls).toEqual([
-      { id: 'p-1', paused: true },
-      { id: 'p-1', paused: false },
+      { id: 'p-1', paused: true, reason: 'Заморозка на релиз' },
+    ])
+    expect(row(container).className).toContain('paused')
+    // фильтр доски переключателем паузы не меняется
+    expect(useApp.getState().project).toBeNull()
+    // повторное нажатие — подтверждение возобновления, причина не нужна
+    fireEvent.click(pauseBtn(container))
+    expect(screen.getByText(/Возобновить проект/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Возобновить' }))
+    await flush()
+    expect(state.pauseCalls).toEqual([
+      { id: 'p-1', paused: true, reason: 'Заморозка на релиз' },
+      { id: 'p-1', paused: false, reason: null },
     ])
     expect(row(container).className).not.toContain('paused')
-    expect(confirmSpy).not.toHaveBeenCalled()
   })
 
   it('row_tooltip_names_time_author_reason', async () => {
@@ -280,6 +299,8 @@ describe('project row via App', () => {
     const before = currentToasts().length
     const { container } = await renderApp()
     fireEvent.click(pauseBtn(container))
+    fireEvent.change(screen.getByPlaceholderText('Причина паузы…'), { target: { value: 'техпауза' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Поставить на паузу' }))
     await flush()
     const added = currentToasts().slice(before)
     expect(added.some((t) => t.kind === 'ok' && t.text.includes('AH') && t.text.includes('3'))).toBe(true)
@@ -290,6 +311,8 @@ describe('project row via App', () => {
     const before = currentToasts().length
     const { container } = await renderApp()
     fireEvent.click(pauseBtn(container))
+    fireEvent.change(screen.getByPlaceholderText('Причина паузы…'), { target: { value: 'почему нет' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Поставить на паузу' }))
     expect(row(container).className).toContain('paused') // оптимистично встал
     await flush()
     expect(row(container).className).not.toContain('paused') // ошибка — строка откатилась

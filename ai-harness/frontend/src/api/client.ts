@@ -376,11 +376,11 @@ export const api = {
           : { confirm: body.confirm, acknowledgeCrossProject: body.acknowledgeCrossProject },
       ),
     }),
-  projectPause: (id: string, paused: boolean) =>
-    // пауза строки проекта — одно нажатие, причина не запрашивается (СТ FNR_17 §5.2.1);
-    // stopRequested — число агентов к остановке для тоста (AH-284)
+  projectPause: (id: string, paused: boolean, reason: string | null = null) =>
+    // пауза строки проекта — с подтверждением и причиной (СТ FNR_17 §5.2.1.2 п.3,
+    // AH-352); stopRequested — число агентов к остановке для тоста (AH-284)
     request<{ ok: boolean; paused: boolean; stopRequested: number }>(
-      `/api/v1/projects/${id}/pause`, { method: 'POST', body: JSON.stringify({ paused, reason: null }) },
+      `/api/v1/projects/${id}/pause`, { method: 'POST', body: JSON.stringify({ paused, reason }) },
     ),
   flow: (typeKey: string) =>
     request<{ version: number; isPublished: boolean; statuses: { key: string; label: string; aliasColumnId: string; gate?: string; stageDesc?: string; entry: boolean; terminal: boolean; blocking: boolean }[]; transitions: { from: string; to: string; runner: string; display: string; rule?: string }[] }>(
