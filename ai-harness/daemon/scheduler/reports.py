@@ -216,31 +216,42 @@ class ReportMixin:
             )
             return True
 
-        if (
-            report.status == "success"
-            and report.psi_verdict is not None
-            and await has_behavior(session, task, NAIVE_REVIEW)
-        ):
+        if report.status == "success" and await has_behavior(session, task, NAIVE_REVIEW):
             # Фикс AH-278 (16.12): вердикт ПСИ-ревизии доставляется отчётом
             # прогона, а не POST-ом агента в живой контур — дважды упирались
             # в согласие-хук (AH-185, AH-278). Флаг psi_manager_approved/
             # rejected открывает авто-рёбра M3b/M3c — их применяет автозеркало.
             # Поведение статуса (naive_review), не литеральный ключ (ФНР-16).
-            from domain.model.validators import DomainError
-            from usecase.story.psi import set_manager_review
+            psi_verdict, psi_note = report.psi_verdict, report.psi_note or ""
+            if psi_verdict is None:
+                # Надёжная доставка (AH-278, 17.12): resumed-сессии ревизора
+                # теряли JSON-поле psi_verdict, оставляя вердикт только в
+                # тексте артефакта/сводки — «Вердикт: false» ревизор пишет
+                # стабильно, читаем его оттуда.
+                import re
 
-            try:
-                await set_manager_review(
-                    session, task.code, agent, report.psi_verdict, report.psi_note or ""
+                text = "\n".join(t for t in (report.artifact_md, report.summary_md) if t)
+                matched = re.search(
+                    r"[Вв]ердикт\s*[:—-]\s*(true|false)|\bverdict\b\s*[:=]\s*(true|false)",
+                    text,
                 )
-            except DomainError as err:
-                session.add(
-                    _chronicle(
-                        task.id,
-                        "agent",
-                        f"Вердикт ревизии ПСИ не применён: {err.message}",
+                if matched:
+                    psi_verdict = (matched.group(1) or matched.group(2)) == "true"
+                    psi_note = psi_note or report.summary_md[:2000]
+            if psi_verdict is not None:
+                from domain.model.validators import DomainError
+                from usecase.story.psi import set_manager_review
+
+                try:
+                    await set_manager_review(session, task.code, agent, psi_verdict, psi_note)
+                except DomainError as err:
+                    session.add(
+                        _chronicle(
+                            task.id,
+                            "agent",
+                            f"Вердикт ревизии ПСИ не применён: {err.message}",
+                        )
                     )
-                )
 
         if report.status == "success" and not report.proposed_transition:
             # агент не предложил переход — задача остаётся на статусе; повтор

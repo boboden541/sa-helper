@@ -573,6 +573,10 @@ table.tasks{border-radius:var(--r-l)}
   background:color-mix(in srgb, var(--bc) 13%, var(--surface));
   border-radius:5px; padding:1.5px 6px; flex:none; margin-top:2px;
 }
+.badge.expired{
+  color:var(--danger); text-transform:none;
+  background:var(--danger-weak);
+}
 .cl-add{display:flex; gap:8px; margin-top:10px}
 .cl-add input{
   flex:1; border:1px solid var(--border); border-radius:var(--r-m); padding:7px 11px;
