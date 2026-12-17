@@ -123,6 +123,10 @@ async def apply_transition(
         if task.blocked_rule == "LOOP_WATCHDOG":
             # дозор циклов: человек разобрался — счётчик пустых кругов с нуля
             task.empty_cycles = 0
+        elif task.blocked_rule == "CHECK_FAIL":
+            # стоп-кран проверок (FNR-19 4.1.3): человек разобрался — счёт
+            # красных пачек с нуля (AC-4.1.3.5)
+            task.check_fail_streak = 0
         task.blocked_reason = None
         task.blocked_rule = None
         task.runs_reset_at = task.updated_at

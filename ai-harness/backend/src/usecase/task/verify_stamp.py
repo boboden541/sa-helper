@@ -27,6 +27,10 @@ INFRA_PREFIXES = ("sa_documentation/", ".harness/")
 INFRA_SUFFIXES = (".md",)
 INFRA_NAMES = {"changelog.md", "license", ".gitignore"}
 
+# вид печати «checks» — пере-использование зелёных пачек (СТ FNR-19 4.2.1):
+# head_commit = «<HEAD ветки>:<отпечаток грязной продуктовой части>»
+CHECKS_STAMP_KIND = "checks"
+
 
 def is_infra_path(path: str) -> bool:
     p = (path or "").strip().lower().lstrip("./")
@@ -37,6 +41,14 @@ def is_infra_path(path: str) -> bool:
     if p.endswith(INFRA_SUFFIXES):
         return True
     return p.rsplit("/", 1)[-1] in INFRA_NAMES
+
+
+def _checks_mask(path: str) -> bool:
+    """Маска дельты проверок: документация не перезапускает проверки, а правка
+    декларации (.harness/checks.json) — продукт (новый состав проверок)."""
+    if (path or "").strip().lower().lstrip("./").startswith(".harness/"):
+        return False
+    return is_infra_path(path)
 
 
 async def _branch_root(session: AsyncSession, task) -> str | None:
@@ -96,9 +108,13 @@ async def active_stamp(session: AsyncSession, task_id: uuid.UUID, kind: str) -> 
     ).scalar_one_or_none()
 
 
-async def product_files_since(session: AsyncSession, task, head_commit: str) -> list[str]:
+async def product_files_since(
+    session: AsyncSession, task, head_commit: str, mask=None
+) -> list[str]:
     """Продуктовые файлы, изменённые на ветке с момента зачёта. Merge-коммиты
-    (догон main) исключаются — печать сжигает только СВОЯ продуктовая работа."""
+    (догон main) исключаются — печать сжигает только СВОЯ продуктовая работа.
+    mask(путь)→True — файл не считается продуктом (маска проверок _checks_mask:
+    документация не перезапускает проверки, СТ FNR-19 4.2.1)."""
     root = await _branch_root(session, task)
     if root is None:
         return ["<нет репозитория>"]
@@ -122,7 +138,53 @@ async def product_files_since(session: AsyncSession, task, head_commit: str) -> 
     except GitError:
         # ветку переписали/удалили — зачёту доверять нельзя
         return ["<ветка недоступна>"]
-    return sorted({f.strip() for f in out.splitlines() if f.strip() and not is_infra_path(f)})
+    skip = mask or is_infra_path
+    return sorted({f.strip() for f in out.splitlines() if f.strip() and not skip(f)})
+
+
+async def checks_stamp_fingerprint(cwd) -> tuple[str, str] | None:
+    """(HEAD ветки в cwd, отпечаток грязной продуктовой части) для печати
+    «checks». None — каталог не git-репозиторий или git недоступен. Документация
+    (маска печатей) не входит; .harness/ входит — правка декларации = новый
+    состав проверок."""
+    from pathlib import Path
+
+    from daemon.checks import dirty_fingerprint
+
+    root = Path(cwd) if cwd else None
+    if root is None or not root.is_dir():
+        return None
+    try:
+        head = await _git(["rev-parse", "HEAD"], cwd=root)
+    except GitError:
+        return None
+    dirty = await dirty_fingerprint(root, skip=_checks_mask)
+    if dirty is None:
+        return None
+    return (head or "").strip()[:12], dirty[:16]
+
+
+async def mint_checks_stamp(session: AsyncSession, task, head: str, dirty: str) -> None:
+    """Зелёная пачка демона: фиксирует дельту ветки для пере-использования.
+    Прежняя печать «checks» снимается — активна одна (частичный UNIQUE)."""
+    now = dt.datetime.now(dt.timezone.utc)
+    await session.execute(
+        sa.update(TaskStamp)
+        .where(
+            TaskStamp.task_id == task.id,
+            TaskStamp.kind == CHECKS_STAMP_KIND,
+            TaskStamp.revoked_at.is_(None),
+        )
+        .values(revoked_at=now)
+    )
+    session.add(
+        TaskStamp(
+            task_id=task.id,
+            kind=CHECKS_STAMP_KIND,
+            head_commit=f"{head}:{dirty}",
+            report_version=None,
+        )
+    )
 
 
 async def stamp_valid(session: AsyncSession, task, kind: str) -> TaskStamp | None:

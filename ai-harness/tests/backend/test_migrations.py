@@ -173,7 +173,7 @@ async def test_upgrade_downgrade_reupgrade():
     # AC-4.1.1.4: после подъёма столбцы состояния и новые ограничения на месте
     state = await _conveyor_state()
     # голова цепочки — 0030 (дозор циклов)
-    assert state.version == "0030", state.version
+    assert state.version == "0031", state.version
     assert state.missing_columns == [], state.missing_columns
     assert state.pause_state_def, "ck_project_pause_state не поднят"
     assert state.stop_state_def, "ck_task_run_stop_state не поднят"
@@ -219,7 +219,7 @@ async def test_upgrade_downgrade_reupgrade():
     assert up3.returncode == 0, up3.stderr
     state = await _conveyor_state()
     # голова цепочки — 0030 (дозор циклов)
-    assert state.version == "0030" and state.missing_columns == []
+    assert state.version == "0031" and state.missing_columns == []
     actions = await _fk_deletion_actions()
     assert all(actions[name] == "c" for name in CASCADE_FKS), actions
     assert all(actions[name] == "n" for name in SET_NULL_FKS), actions

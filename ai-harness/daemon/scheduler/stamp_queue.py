@@ -48,6 +48,14 @@ class StampQueueMixin:
         moved = 0
         for task in rows:
             kind, to = self._STAMP_NEXT[task.status_key]
+            # зелёная пачка обязательна для быстрого пути (СТ FNR-19 4.1.2):
+            # красная механика не проходит «по печати старой дельты». Проекты
+            # без декларации (пачек нет) не затронуты — путь работает как прежде
+            from usecase.task.gates import latest_batch_verdict
+
+            verdict, _ids = await latest_batch_verdict(session, task.id)
+            if verdict == "red":
+                continue
             stamp = await stamp_valid(session, task, kind)
             if stamp is None:
                 continue
