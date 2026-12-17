@@ -22,7 +22,12 @@ export function QuestionsBlock({ code, questions, allowedCommands, reload }: {
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [busy, setBusy] = useState<string | null>(null)
   const open = questions.filter((q) => q.status === 'open')
-  const history = questions.filter((q) => q.status !== 'open')
+  // история — свежие сверху: владелец первым делом видит последние вопросы
+  const history = questions
+    .filter((q) => q.status !== 'open')
+    .slice()
+    .sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? ''))
+  const expiredCount = history.filter((q) => q.status === 'expired').length
   const answer = async (q: TaskQuestion, text: string, extra?: { allow?: boolean | null; always?: boolean }) => {
     if (!text.trim()) return
     setBusy(q.id)
@@ -77,18 +82,43 @@ export function QuestionsBlock({ code, questions, allowedCommands, reload }: {
       ))}
       {(history.length > 0 || allowedCommands.length > 0) && (
         <Collapsible id="questions" taskId={code} title="Вопросы агента и согласия"
-          badge={history.length ? <span className="badge">{history.length}</span> : undefined}>
+          badge={
+            <span style={{ display: 'inline-flex', gap: 6 }}>
+              {history.length > 0 && <span className="badge">{history.length}</span>}
+              {expiredCount > 0 && (
+                <span className="badge expired" title="Вопросы, на которые не ответили до истечения окна">
+                  истёкших: {expiredCount}
+                </span>
+              )}
+            </span>
+          }>
           {history.map((q) => (
             <div key={q.id} className="cmt">
               <span className="ava">{(q.answeredBy ?? 'А').slice(0, 1)}</span>
               <div className="b">
-                <div className="h"><b>Агент</b> · {q.createdAt.slice(0, 16).replace('T', ' ')}</div>
+                <div className="h">
+                  <b>Агент</b> · {q.createdAt.slice(0, 16).replace('T', ' ')}
+                  {q.status === 'expired' && (
+                    <span className="badge expired" title="Окно ожидания истекло — агент продолжил с лучшим предположением">
+                      истёк без ответа
+                    </span>
+                  )}
+                  {q.status === 'cancelled' && (
+                    <span className="badge" title="Прогон завершился — открытые вопросы отменены">
+                      прогон завершён
+                    </span>
+                  )}
+                </div>
                 <div className="tx">{q.question}</div>
                 {q.answer
                   ? <div className="tx" style={{ marginTop: 4 }}>
                       <b>{q.answeredBy ?? 'Человек'}</b>{q.kind === 'command' ? (q.allow ? ' разрешил' : ' запретил') : ' ответил'}: {q.answer}
                     </div>
-                  : <div className="muted" style={{ marginTop: 4 }}>Без ответа — агент продолжил с предположением</div>}
+                  : <div className="muted" style={{ marginTop: 4 }}>
+                      {q.status === 'expired'
+                        ? 'Без ответа — истекло окно ожидания, агент продолжил с предположением'
+                        : 'Без ответа — агент продолжил с предположением'}
+                    </div>}
               </div>
             </div>
           ))}

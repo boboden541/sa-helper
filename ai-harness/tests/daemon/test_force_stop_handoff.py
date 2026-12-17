@@ -203,14 +203,18 @@ async def test_force_stop_second_stop_makes_v2_and_overwrites_file(_test_db, tmp
         assert doc_path.read_text(encoding="utf-8") == body_2, "файл перезаписан текстом v2"
         async with _maker(eng)() as s:
             versions = (
-                await s.execute(
-                    sa.text(
-                        "SELECT version FROM task_artifact WHERE task_id = :t "
-                        "AND kind = 'handoff' ORDER BY version"
-                    ),
-                    {"t": uuid.UUID(task_id_2)},
+                (
+                    await s.execute(
+                        sa.text(
+                            "SELECT version FROM task_artifact WHERE task_id = :t "
+                            "AND kind = 'handoff' ORDER BY version"
+                        ),
+                        {"t": uuid.UUID(task_id_2)},
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
         assert versions == [1, 2], f"обе записи хранятся: {versions}"
     finally:
         await _finish(eng, daemon, _maker(_test_db))

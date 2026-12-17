@@ -359,3 +359,58 @@ async def test_report_comments_reach_card(_test_db):
             "х" * 2000,
         ], "пустая строка отфильтрована, длинная обрезана до 2000"
         assert all(str(c.author_id) == str(agent_id) for c in comments), "автор — агент прогона"
+
+
+async def test_psi_verdict_fallback_from_artifact_text(_test_db):
+    """Фикс AH-278 (17.12): resumed-сессии ревизора теряют JSON-поле
+    psi_verdict — вердикт читается из текста артефакта («Вердикт: false»),
+    который ревизор пишет стабильно. Без поля и без текста — не применяется."""
+    from repository.models import Checklist, PsiDocument
+
+    agent_id, code = await _ready_story(_test_db, status="psi_review")
+    async with _maker(_test_db)() as s:
+        story = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        s.add(Checklist(task_id=story.id, kind="psi"))
+        s.add(PsiDocument(story_id=story.id, version=1, author_id=agent_id))
+        await s.commit()
+
+    maker = _maker(_test_db)
+    async with maker() as s:
+        story = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        agent = await s.get(User, agent_id)
+        artifact = (
+            "## 1. Вердикт\n\n"
+            "**Вердикт: false** — один невоспроизводимый пункт: "
+            "П.5 — скрипт не приведён"
+        )
+        report = ar.RunReport(
+            status="success",
+            summary_md="Ревизия ПСИ v1 завершена",
+            artifact_md=artifact,
+        )
+        await _daemon(maker)._apply_report(s, story, agent, report, {})
+
+    async with _maker(_test_db)() as s:
+        story = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        chk = (
+            await s.execute(
+                sa.select(Checklist).where(Checklist.task_id == story.id, Checklist.kind == "psi")
+            )
+        ).scalar_one()
+        assert chk.manager_review_state == "rejected", "вердикт из текста артефакта применён"
+
+    # без поля и без текста вердикта — не применяется (честное отсутствие)
+    async with _maker(_test_db)() as s:
+        story = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        agent = await s.get(User, agent_id)
+        report = ar.RunReport(status="success", summary_md="ревизия продолжается")
+        await _daemon(maker)._apply_report(s, story, agent, report, {})
+
+    async with _maker(_test_db)() as s:
+        story = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        chk = (
+            await s.execute(
+                sa.select(Checklist).where(Checklist.task_id == story.id, Checklist.kind == "psi")
+            )
+        ).scalar_one()
+        assert chk.manager_review_state == "rejected", "прошлая пачка не перекрыта пустым отчётом"
