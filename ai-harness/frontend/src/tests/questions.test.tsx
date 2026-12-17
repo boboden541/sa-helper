@@ -89,6 +89,21 @@ describe('QuestionsBlock: вопрос агента виден и отвечае
     expect(consentOf('Разрешить всегда (эта команда)')).toEqual({ allow: true, always: true })
     expect(consentOf('Запретить')).toEqual({ allow: false, always: false })
   })
+
+  it('истёкший вопрос — метка «истёк без ответа» и счётчик истёкших в заголовке блока', () => {
+    const expired = {
+      id: 'q3', kind: 'command', question: 'DELETE тестового проекта PSIL с отметкой связей',
+      choices: ['Разрешить', 'Разрешить всегда (эта команда)', 'Запретить'],
+      status: 'expired', answer: null, allow: null, always: null,
+      createdAt: '2026-12-17T08:33:00+00:00',
+    }
+    render(<QuestionsBlock code="AH-278" questions={[expired]} allowedCommands={[]} reload={() => {}} />)
+    expect(screen.getByText('истёк без ответа')).toBeTruthy()
+    expect(screen.getByText('истёкших: 1')).toBeTruthy()
+    expect(screen.getByText(/Без ответа — истекло окно ожидания/)).toBeTruthy()
+    // свежие сверху: единственный вопрос в истории — самый новый
+    expect(screen.getByText(/DELETE тестового проекта PSIL/)).toBeTruthy()
+  })
 })
 
 describe('ChecksBlock: проверки, доказательства, неизвестности', () => {
