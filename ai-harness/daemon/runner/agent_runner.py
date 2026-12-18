@@ -180,8 +180,13 @@ def _sdk_env(provider: dict | None) -> dict[str, str]:
 
     if provider.get("protocol") == "openai":
         model = provider.get("bridge_model") or provider.get("model") or ""
+        # узел протокола моста (СТ FNR-19 4.2.2): SDK ходит через прокси
+        # backend'а /v1/* — тот же ключ, тот же сайдкар за ним, но хвост
+        # каждого стрима пополняет учёт расхода прогона до его завершения
+        # (обрывы больше не обнуляют учёт); прямой путь — LITELLM_URL
+        base = os.getenv("BRIDGE_PROXY_URL", "http://backend:8000")
         return {
-            "ANTHROPIC_BASE_URL": os.getenv("LITELLM_URL", "http://litellm:4000"),
+            "ANTHROPIC_BASE_URL": base,
             "ANTHROPIC_AUTH_TOKEN": os.getenv("LITELLM_MASTER_KEY", "sk-harness-bridge"),
             "ANTHROPIC_MODEL": model,
             "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,

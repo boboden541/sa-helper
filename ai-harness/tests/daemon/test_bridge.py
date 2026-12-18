@@ -30,10 +30,13 @@ def test_render_config_lists_openai_routes():
 
 
 def test_sdk_env_openai_routes_via_bridge(monkeypatch):
+    # СТ FNR-19 4.2.2: SDK мостовых подключений ходит через узел протокола
+    # на backend (BRIDGE_PROXY_URL) — хвост стрима пополняет учёт расхода
+    monkeypatch.setenv("BRIDGE_PROXY_URL", "http://proxy:8000")
     monkeypatch.setenv("LITELLM_URL", "http://bridge:4000")
     monkeypatch.setenv("LITELLM_MASTER_KEY", "sk-test")
     env = _sdk_env({"protocol": "openai", "bridge_model": "har-abc12345"})
-    assert env["ANTHROPIC_BASE_URL"] == "http://bridge:4000"
+    assert env["ANTHROPIC_BASE_URL"] == "http://proxy:8000"
     assert env["ANTHROPIC_AUTH_TOKEN"] == "sk-test"
     assert env["ANTHROPIC_MODEL"] == "har-abc12345"
     assert "ANTHROPIC_DEFAULT_HAIKU_MODEL" in env

@@ -44,7 +44,7 @@ def create_app() -> FastAPI:
     )
     app.add_exception_handler(ApiError, api_error_handler)
     app.add_exception_handler(DomainError, domain_error_handler)
-    from api.controllers import auth, journal, settings, tasks, transitions
+    from api.controllers import auth, bridge, journal, settings, tasks, transitions
 
     @app.get("/api/v1/healthz", include_in_schema=False)
     async def healthz():
@@ -56,6 +56,9 @@ def create_app() -> FastAPI:
     app.include_router(auth.router)
     app.include_router(settings.router)
     app.include_router(journal.router)
+    # узел протокола моста (СТ FNR-19 4.2.2): SDK-трафик /v1/* → LiteLLM с
+    # тапом расхода; регистрируется без префикса — CLI ходит на корневой /v1
+    app.include_router(bridge.router)
     return app
 
 

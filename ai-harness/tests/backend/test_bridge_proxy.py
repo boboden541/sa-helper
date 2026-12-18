@@ -1,0 +1,165 @@
+"""Узел протокола моста (СТ FNR-19 4.2.2): извлечение session из metadata,
+SSE-тап usage финального message_delta, срез prompt_cache_key, накопление
+дельты на task_run по session_id (незакрытые только)."""
+
+from __future__ import annotations
+
+import json
+
+import sqlalchemy as sa
+from api.controllers.bridge import (
+    _accumulate,
+    _event_usage,
+    _session_from_body,
+    _SSETail,
+    _strip_prompt_cache_key,
+)
+from repository.models import TaskRun
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
+_USER_ID_JSON = json.dumps(
+    {
+        "device_id": "x",
+        "account_uuid": "",
+        "session_id": "11111111-2222-3333-4444-555555555555",
+        "cc_entrypoint": "sdk-py",
+    }
+)
+
+
+def _body(**overrides) -> bytes:
+    data = {
+        "model": "har-x",
+        "messages": [{"role": "user", "content": "привет"}],
+        "metadata": {"user_id": _USER_ID_JSON},
+    }
+    data.update(overrides)
+    return json.dumps(data).encode()
+
+
+async def test_session_from_live_metadata_shape():
+    assert _session_from_body(_body()) == "11111111-2222-3333-4444-555555555555"
+
+
+async def test_session_legacy_and_plain_and_missing():
+    legacy = json.dumps({"metadata": {"user_id": "user_abc_session_deadbeef"}}).encode()
+    assert _session_from_body(legacy) == "deadbeef"
+    plain = json.dumps({"metadata": {"user_id": "person", "session_id": "s-1"}}).encode()
+    assert _session_from_body(plain) == "s-1"
+    assert _session_from_body(b'{"model": "m"}') is None
+    assert _session_from_body(b"not json") is None
+
+
+def test_event_usage_and_tail_chunk_boundaries():
+    event = (
+        b"event: message_delta\n"
+        b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},'
+        b'"usage":{"input_tokens":19,"output_tokens":69}}\n\n'
+    )
+    found = _event_usage(event)
+    assert found == {
+        "input_tokens": 19,
+        "output_tokens": 69,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+    }
+    assert _event_usage(b'data: {"type":"message_stop"}\n\n') is None
+
+    # событие разрезано границей чанка пополам — тап собирает из буфера
+    tail = _SSETail()
+    acc: dict[str, int] = {}
+    cut = event.index(b'"input_tokens"')
+    tail.feed(event[:cut], acc)
+    assert not acc
+    tail.feed(event[cut:], acc)
+    assert acc["input_tokens"] == 19 and acc["output_tokens"] == 69
+
+    # кумулятивные дельты — берём максимум
+    tail.feed(
+        b'data: {"type":"message_delta","delta":{},'
+        b'"usage":{"input_tokens":20,"output_tokens":5}}\n\n',
+        acc,
+    )
+    assert acc["input_tokens"] == 20 and acc["output_tokens"] == 69
+
+
+def test_strip_prompt_cache_key():
+    stripped = _strip_prompt_cache_key(_body(prompt_cache_key="kill-me"))
+    assert stripped is not None and b"prompt_cache_key" not in stripped
+    assert json.loads(stripped)["model"] == "har-x"
+    assert _strip_prompt_cache_key(_body()) is None
+    assert _strip_prompt_cache_key(b"not json") is None
+
+
+async def test_accumulate_adds_delta_to_open_run(_test_db):
+    maker = async_sessionmaker(_test_db, expire_on_commit=False)
+    async with maker() as s:
+        task_row = (
+            await s.execute(
+                sa.text(
+                    "INSERT INTO task (id, project_id, code, task_type_id, title, description_md, "
+                    "status_key, flow_version_id, priority, author_id) "
+                    "SELECT gen_random_uuid(), p.id, 'AH-BR', t.id, 'Т', '', 'todo', fv.id, "
+                    "'medium', u.id FROM project p, task_type t, flow_version fv, \"user\" u "
+                    "WHERE p.mnemonic='AH' AND t.key='common_task' AND fv.task_type_id = t.id "
+                    "AND fv.is_current AND u.name='Алексей' LIMIT 1 RETURNING id"
+                )
+            )
+        ).scalar_one()
+        agent = (
+            await s.execute(sa.text("SELECT id FROM \"user\" WHERE name='Алексей' LIMIT 1"))
+        ).scalar_one()
+        run = TaskRun(
+            task_id=task_row, agent_id=agent, status_key="executing", session_id="br-tap-1"
+        )
+        s.add(run)
+        other = (
+            await s.execute(sa.text("SELECT id FROM \"user\" WHERE name <> 'Алексей' LIMIT 1"))
+        ).scalar_one()
+        closed = TaskRun(
+            task_id=task_row,
+            agent_id=other,
+            status_key="failed",
+            session_id="br-tap-2",
+            finished_at=run.started_at,
+        )
+        s.add(closed)
+        await s.commit()
+    await _accumulate(
+        "br-tap-1",
+        {
+            "input_tokens": 10,
+            "output_tokens": 7,
+            "cache_read_input_tokens": 3,
+            "cache_creation_input_tokens": 2,
+        },
+    )
+    await _accumulate(
+        "br-tap-2",
+        {
+            "input_tokens": 99,
+            "output_tokens": 99,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+        },
+    )
+    async with maker() as s:
+        rows = {
+            r.session_id: (r.input_tokens, r.output_tokens, r.cache_tokens)
+            for r in (
+                await s.execute(
+                    sa.select(TaskRun).where(TaskRun.session_id.in_(("br-tap-1", "br-tap-2")))
+                )
+            ).scalars()
+        }
+        assert rows["br-tap-1"] == (10, 7, 5)
+        assert rows["br-tap-2"] == (0, 0, 0)  # закрытый прогон не догоняется
+
+
+async def test_bridge_route_requires_master_key(client):
+    wrong = await client.post(
+        "/v1/messages", json={"model": "m", "messages": []}, headers={"x-api-key": "nope"}
+    )
+    assert wrong.status_code == 401
+    missing = await client.post("/v1/messages", json={"model": "m"})
+    assert missing.status_code == 401

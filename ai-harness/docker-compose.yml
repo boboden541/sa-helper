@@ -41,6 +41,10 @@ services:
       SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-12}
       HARNESS_HOST_HOME: ${HOME}
       HARNESS_CONTAINER_HOME: /app/host-home
+      # узел протокола моста (СТ FNR-19 4.2.2): /v1/* проверяет ключ SDK тем
+      # же мастер-ключом, каким SDK авторизуется в сайдкаре, и ходит в сайдкар
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-harness-bridge}
+      LITELLM_URL: http://litellm:4000
     # DNS контейнера: в корпоративных сетях Docker-резолвер (8.8.8.8) часто
     # заблокирован — задайте CONTAINER_DNS в .env (DNS своей сети); Eve и
     # агенты ходят наружу через этот канал
