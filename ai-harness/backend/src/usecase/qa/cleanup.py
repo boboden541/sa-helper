@@ -17,6 +17,7 @@ demo_data автоматом не удаляются — тоже пропуск
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import re
 import uuid
 
@@ -32,6 +33,135 @@ _LIVE_NAMES = {"daemon", "backend", "frontend", "postgres", "litellm", "adminer"
 # имя базы — только безопасный алфавит (ref приходит из реестра, а реестр
 # пишут агенты; экранирования идентификатора мало, алфавит — надёжнее)
 _DB_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
+
+# клон-нода историй о конвейере (FNR-20): конвенция имён — проект клона
+# «harness-<КОД>-clone», том данных — «<проект>_pgdata». Дозор не удаляет
+# их сам: незарегистрированные старше порога — вопрос владельцу (СТ FNR-20
+# 4.2.1; автоудаление сомнительного запрещено)
+_CLONE_VOLUME_RE = re.compile(r"^harness-[a-z0-9_.-]+-clone", re.IGNORECASE)
+_CLONE_NOTIFY_CODE = "DAEMON"
+_CLONE_NOTIFY_EVENT = "orphan_clone_resources"
+_CLONE_VOLUME_SUFFIX = "_pgdata"
+
+
+async def list_clone_volumes() -> list[str]:
+    """Имена томов по конвенции клон-нод (docker volume ls); docker недоступен —
+    пусто (шаг пропускается, как и контейнерный шаг дозора). Отдельная функция —
+    тесты подменяют её."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "docker",
+            "volume",
+            "ls",
+            "--format",
+            "{{.Name}}",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), 30)
+    except Exception:  # noqa: BLE001 — docker недоступен: клон-шаг пропускается
+        return []
+    names = [n.strip() for n in out.decode().splitlines() if n.strip()]
+    return [n for n in names if _CLONE_VOLUME_RE.match(n)]
+
+
+async def volume_created_at(name: str) -> dt.datetime | None:
+    """Момент создания тома (docker volume inspect); не удалось — None
+    (сомнительное: вопрос без возраста не формируется)."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "docker",
+            "volume",
+            "inspect",
+            "-f",
+            "{{.CreatedAt}}",
+            name,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), 30)
+    except Exception:  # noqa: BLE001
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        return dt.datetime.fromisoformat(out.decode().strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+async def check_unregistered_clones(session: AsyncSession) -> dict:
+    """Клон-шаг дозора (СТ FNR-20 4.2.1): тома по конвенции клон-нод без записи
+    реестра старше порога qa.clone_orphan_grace_days (суток, по умолчанию 7) —
+    уведомление владельцу (идемпотентное, снимается на чистом обходе).
+    Автоудалений нет. «off»/«0»/«false» — проверка спит; защищённые имена —
+    общий список дозора qa.orphan_protected_names."""
+    grace_raw = (
+        await session.execute(
+            sa.text("SELECT value FROM app_setting WHERE key = 'qa.clone_orphan_grace_days'")
+        )
+    ).scalar_one_or_none()
+    grace_text = (grace_raw or "7").strip().lower()
+    if grace_text in ("off", "0", "false"):
+        return {"clone_orphans": [], "clone_skipped": [], "disabled": True}
+    try:
+        grace_days = int(grace_text)
+    except ValueError:
+        grace_days = 7
+    protected_raw = (
+        await session.execute(
+            sa.text("SELECT value FROM app_setting WHERE key = 'qa.orphan_protected_names'")
+        )
+    ).scalar_one_or_none()
+    protected = [p.strip().lower() for p in (protected_raw or "fnr8,uatdb").split(",") if p.strip()]
+    volumes = await list_clone_volumes()
+    now = dt.datetime.now(dt.timezone.utc)
+    orphans: list[dict] = []
+    skipped: list[str] = []
+    for vol in volumes:
+        low = vol.lower()
+        if any(p in low for p in protected):
+            skipped.append(vol)
+            continue
+        project = vol[: -len(_CLONE_VOLUME_SUFFIX)] if low.endswith(_CLONE_VOLUME_SUFFIX) else vol
+        registered = (
+            await session.execute(
+                sa.text("SELECT 1 FROM qa_resource WHERE ref = :a OR ref = :b LIMIT 1"),
+                {"a": vol, "b": project},
+            )
+        ).scalar_one_or_none()
+        if registered is not None:
+            skipped.append(vol)
+            continue
+        created = await volume_created_at(vol)
+        if created is None:
+            skipped.append(vol)
+            continue
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=dt.timezone.utc)
+        age_days = int((now - created).total_seconds() // 86400)
+        if age_days > grace_days:
+            orphans.append({"ref": vol, "project": project, "age_days": age_days})
+        else:
+            skipped.append(vol)
+    if orphans:
+        listing = ", ".join(f"{o['ref']} ({o['age_days']} сут)" for o in orphans)
+        from usecase.journal.notifications import raise_event
+
+        await raise_event(
+            session,
+            _CLONE_NOTIFY_CODE,
+            _CLONE_NOTIFY_EVENT,
+            "Дозор: незарегистрированные клон-ресурсы — "
+            f"{listing}. Зарегистрируйте в реестре или снесите; автоматически не удаляются.",
+            tech_detail=f"порог {grace_days} сут; тома: {', '.join(o['ref'] for o in orphans)}",
+        )
+    else:
+        from usecase.journal.notifications import resolve
+
+        await resolve(session, _CLONE_NOTIFY_CODE, [_CLONE_NOTIFY_EVENT])
+    await session.commit()
+    return {"clone_orphans": orphans, "clone_skipped": skipped}
 
 
 def is_live_contour(ref: str) -> bool:
@@ -255,6 +385,17 @@ async def nightly_orphan_sweep(session: AsyncSession) -> dict:
             result["containers"].append(name)
         except Exception as err:  # noqa: BLE001
             result["failed"].append(f"{name}: {str(err)[:80]}")
+
+    # 3) клон-шаг (СТ FNR-20 4.2.1): тома клон-нод без записи реестра старше
+    # порога — уведомление владельцу; автоудалений нет, сомнительное — пропуск
+    try:
+        clone_step = await check_unregistered_clones(session)
+        result["clone_orphans"] = clone_step.get("clone_orphans", [])
+        result["clone_skipped"] = clone_step.get("clone_skipped", [])
+        if clone_step.get("disabled"):
+            result["clone_disabled"] = True
+    except Exception:  # noqa: BLE001 — клон-шаг не топит дозор
+        result["clone_orphans"] = "error"
 
     await session.execute(
         sa.text(
