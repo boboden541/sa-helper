@@ -4,7 +4,19 @@
 
 import { expect, test } from '@playwright/test'
 
+import { cancelTask } from './sandbox'
+
 const BASE = process.env.PLAYWRIGHT_BASE_URL ?? 'http://localhost:8088'
+
+// Гигиена (AH-328/337): свои карточки в живом AH гасятся после теста —
+// afterEach гасит и при падении теста
+const ahCards: string[] = []
+
+test.afterEach(async ({ request }) => {
+  for (const code of ahCards.splice(0)) {
+    await cancelTask(request, code, 'карточка e2e-пробы сценариев, уборка за собой')
+  }
+})
 
 // мутации — только в СВОЕЙ песочнице: раньше «редактирование описания»
 // брало первую карточку живой доски и затирало описание боевой истории
@@ -17,7 +29,9 @@ async function api(path: string, init?: RequestInit): Promise<Record<string, unk
 async function sandboxTask(): Promise<string> {
   const r = await api('/api/v1/tasks', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
     projectId: 'AH', type: 'common_task', title: 'E2E песочница сценариев', priority: 'low', authorTag: 'by_human' }) })
-  return String(r.code)
+  const code = String(r.code)
+  ahCards.push(code)
+  return code
 }
 
 test.beforeEach(async ({ page }) => {

@@ -2,13 +2,24 @@
 // Каждая ошибка сети (4xx/5xx) и каждый упавший чек фиксируются отчётом.
 
 import { expect, test } from '@playwright/test'
-import { archiveProject, createSandboxProject, createTask, type Sandbox } from './sandbox'
+import { archiveProject, cancelTask, createSandboxProject, createTask, type Sandbox } from './sandbox'
 
 // Адрес стека — как в playwright.config.ts (baseURL): по умолчанию DOCKER :8088,
 // USE_PREVIEW=1 переключает на preview :4173.
 const BASE = process.env.PLAYWRIGHT_BASE_URL ?? 'http://localhost:8088'
 
 const badResponses: { url: string; status: number }[] = []
+
+// Гигиена (AH-328/337): карточки, созданные в живом AH, гасятся после теста —
+// afterEach гасит и при падении теста; иначе «форс»-тест уводит фантомы в
+// blocked боевого проекта, дроп ставит их в очередь демона
+const ahCards: string[] = []
+
+test.afterEach(async ({ request }) => {
+  for (const code of ahCards.splice(0)) {
+    await cancelTask(request, code, 'карточка e2e-пробы full-sweep, уборка за собой')
+  }
+})
 
 // Свои данные для сценариев карточки (AH-304): спек больше не ищет
 // «Личный кабинет»/«Экспорт отчёта»/«Профиль пользователя» из seed_demo —
@@ -122,6 +133,7 @@ test('06 Карточка: правка описания через markdown →
     projectId: 'AH', type: 'common_task', title: 'E2E правка описания',
     priority: 'low', authorTag: 'by_human' }) })
   const code = String(r.code)
+  ahCards.push(code)
   await page.goto(`/#${code}`)
   await page.waitForSelector('.drawer.show .tcode')
   await page.locator('.drawer.show .blk-h .pencil.show').first().click()
@@ -156,6 +168,7 @@ test('08 Карточка: форс-переход без причины нев�
       priority: 'medium', authorTag: 'by_human' }) })
   // опечатка (created.code ?? created.code): TaskOut отвечает только полем code
   const code = created.code as string
+  ahCards.push(code)
   await page.goto(`/#${code}`)
   await page.waitForSelector('.drawer.show .force')
   await page.locator('.drawer.show .force summary').click()
@@ -171,7 +184,13 @@ test('09 Диалог создания: создание задачи → pendin
   await page.locator('.modal-card input').first().fill('AH')
   await page.locator('.modal-card input').nth(1).fill('E2E созданная задача')
   await page.locator('.modal-card select').nth(1).selectOption('high')
+  // код созданной карточки ловим из ответа API — для уборки afterEach
+  const created09 = page.waitForResponse(
+    (r) => r.url().includes('/api/v1/tasks') && r.request().method() === 'POST' && r.ok(),
+  )
   await page.locator('.modal-card button', { hasText: 'Создать' }).click()
+  const code09 = ((await (await created09).json()) as { code: string }).code
+  ahCards.push(code09)
   await expect(page.locator('.modal-card')).toBeHidden()
   await page.locator('.icon-btn[aria-label="Уведомления"]').click()
   await expect(page.locator('.notif', { hasText: 'модерации' }).first()).toBeVisible()
@@ -387,7 +406,9 @@ async function sandboxTask(): Promise<string> {
       priority: 'low', authorTag: 'by_human',
     }),
   })
-  return String(r.code)
+  const code = String(r.code)
+  ahCards.push(code)
+  return code
 }
 
 async function api(path: string, init?: RequestInit): Promise<Record<string, unknown>> {
