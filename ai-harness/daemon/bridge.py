@@ -44,7 +44,13 @@ def render_config(rows: list[tuple[str, str, str, str]]) -> str:
     api_base без хвостового слэша; use_chat_completions_url_for_anthropic_
     messages — переводчик /v1/messages этой версии LiteLLM по умолчанию уходит
     в OpenAI Responses API (/responses), которого у Google AI Studio нет (404):
-    флаг возвращает путь на chat/completions (живой разбор 09.11.2026)."""
+    флаг возвращает путь на chat/completions (живой разбор 09.11.2026).
+    additional_drop_params в litellm_params КАЖДОЙ модели: адаптер /v1/messages
+    этой версии выводит prompt_cache_key из metadata.user_id и жёстко
+    подставляет его в chat/completions (transformation.py:1034, мимо
+    drop_params) — провайдеры вида Google AI Studio отвечают 400 «Unknown
+    name prompt_cache_key»; срез работает только на уровне модели (глобальный
+    ключ не действует — живой разбор 18.12, СТ FNR-19 4.2.2)."""
     doc = {
         "model_list": [
             {
@@ -53,6 +59,7 @@ def render_config(rows: list[tuple[str, str, str, str]]) -> str:
                     "model": f"openai/{model}",
                     "api_base": (url or "").rstrip("/"),
                     "api_key": token,
+                    "additional_drop_params": ["prompt_cache_key"],
                 },
             }
             for cid, url, model, token in rows
