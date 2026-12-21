@@ -55,9 +55,7 @@ async def revert_last_transition(
     """Откат последнего перехода задачи к прежнему статусу. Отказы правил —
     applied=False с человекочитаемой причиной; актор не человек → 403."""
     task = (
-        await session.execute(
-            sa.select(Task).where(Task.code == code.upper()).with_for_update()
-        )
+        await session.execute(sa.select(Task).where(Task.code == code.upper()).with_for_update())
     ).scalar_one_or_none()
     if task is None:
         raise DomainError(f"Задача {code} не найдена", tech="task not found")
@@ -125,8 +123,7 @@ async def revert_last_transition(
     matched = _MESSAGE_RE.match(last.message or "")
     if matched is None:
         return _refuse(
-            "Не удалось определить прежний статус: "
-            "сообщение последнего перехода не распознано"
+            "Не удалось определить прежний статус: сообщение последнего перехода не распознано"
         )
     prev_label, to_label = matched.group(2), matched.group(3)
     if current is None or to_label != current.label:
@@ -139,9 +136,7 @@ async def revert_last_transition(
         by_label.setdefault(status_def.label, []).append(status_def.key)
     candidates = by_label.get(prev_label, [])
     if len(candidates) > 1:
-        return _refuse(
-            f"Не удалось определить прежний статус: неоднозначное имя «{prev_label}»"
-        )
+        return _refuse(f"Не удалось определить прежний статус: неоднозначное имя «{prev_label}»")
     if not candidates:
         return _refuse(
             "Не удалось определить прежний статус: статус "

@@ -124,8 +124,10 @@ class RunRequest:
             return
         try:
             await self.on_event(kind, text=text, data=data)
-        except Exception:  # noqa: BLE001 — лог не должен ронять прогон
-            pass
+        except Exception as err:  # noqa: BLE001 — лог не должен ронять прогон
+            import logging
+
+            logging.getLogger("daemon").warning("on_event failed (%s): %r", kind, err)
 
 
 def _build_prompt(req: RunRequest) -> str:

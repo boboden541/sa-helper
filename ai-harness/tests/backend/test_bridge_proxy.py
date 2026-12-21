@@ -282,3 +282,54 @@ async def test_anthropic_proxy_auth_and_not_found(client):
         headers={"x-api-key": "sk-harness-bridge"},
     )
     assert not_found.status_code == 404
+
+
+async def test_accumulate_clamps_context_to_cap(_test_db):
+    """Кумулятивный usage от провайдера (инцидент 21.12.2026): ctx 4.2M при
+    окне 200000 — колонка держит потолок окна, а не сумму расхода."""
+    from daemon.checks import run_check  # noqa: F401 — маркер окружения тестов
+
+    maker = async_sessionmaker(_test_db, expire_on_commit=False)
+    async with maker() as s:
+        task_row = (
+            await s.execute(
+                sa.text(
+                    "INSERT INTO task (id, project_id, code, task_type_id, title, description_md, "
+                    "status_key, flow_version_id, priority, author_id) "
+                    "SELECT gen_random_uuid(), p.id, 'AH-CAP', t.id, 'Т', '', 'todo', fv.id, "
+                    "'medium', u.id FROM project p, task_type t, flow_version fv, \"user\" u "
+                    "WHERE p.mnemonic='AH' AND t.key='common_task' AND fv.task_type_id = t.id "
+                    "AND fv.is_current AND u.name='Алексей' LIMIT 1 RETURNING id"
+                )
+            )
+        ).scalar_one()
+        agent = (
+            await s.execute(sa.text("SELECT id FROM \"user\" WHERE name='Алексей' LIMIT 1"))
+        ).scalar_one()
+        run = TaskRun(task_id=task_row, agent_id=agent, status_key="executing", session_id="cap-1")
+        s.add(run)
+        await s.commit()
+        rid = str(run.id)
+
+    await _accumulate(
+        None,
+        {"input_tokens": 103000, "cache_read_input_tokens": 4070000},
+        run_id=rid,
+        ctx_cap=200000,
+    )
+    await _accumulate(
+        None, {"input_tokens": 5000, "cache_read_input_tokens": 90000}, run_id=rid, ctx_cap=200000
+    )
+    async with maker() as s:
+        row = (
+            await s.execute(
+                sa.text(
+                    "SELECT input_tokens, cache_tokens, last_context_tokens "
+                    "FROM task_run WHERE id = :r"
+                ),
+                {"r": rid},
+            )
+        ).first()
+    inp, cache, ctx = row
+    assert ctx == 200000  # кумулятивные 4.17M зажаты окном
+    assert inp == 108000 and cache == 4160000  # расход копится как был
