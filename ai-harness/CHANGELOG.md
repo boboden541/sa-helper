@@ -2,6 +2,38 @@
 
 ## Незаголовленное
 
+### Откат последнего перехода: POST /api/v1/tasks/{code}/revert-transition (AH-375, 21.12.2026)
+
+История AH-374 (undo после DnD на доске), развилка «служебный доменный откат
+мимо рёбер графа»: обратные рёбра в пресетах отсутствуют для частых случаев
+(у common_task у in_progress нет ребра к todo; blocked→in_review — runner
+auto_or_agent), поэтому undo выполняется не движком, а прямой записью
+status_key (usecase `backend/src/usecase/task/revert.py`, контроллер
+`backend/src/api/controllers/transitions.py`).
+
+- **Ответ** `{applied, reason, status — восстановленный ключ}`; 404 — задача не
+  найдена; 403 — актор не человек; все отказы правил — HTTP 200 applied=false
+  с русской причиной (не 500).
+- **Откатывается строго последний переход** (событие хроники
+  `event_type IN (transition, force)`, ORDER BY created_at DESC, id DESC).
+  Отказы: переходов нет; автор не human; последний переход — уже REVERT;
+  текущий статус терминальный (is_terminal по графу текущей flow-версии);
+  после перехода был прогон (`task_run.started_at >= created_at`) или отчёт
+  (`task_artifact.created_at >= created_at`, любой вид).
+- **Прежний статус — из сообщения хроники** «Перевод: «X» → «Y»»/«Форс: …»:
+  Y обязан совпадать с label текущего статуса, X отображается в ключ по графу
+  `load_graph(session, task_flow_version_id)`; не парсится/неоднозначно —
+  отказ «не удалось определить прежний статус».
+- **Механика**: меняется только status_key (+updated_at) — счётчики,
+  blocked_*, reserved_* не трогаются; хроника `event_type=transition`,
+  `rule_code=REVERT`, «Откат: «X» → «Y» (undo)»; вызываются on_transition и
+  notify_daemon; loop_watchdog и каскад терминальных не вызываются; коммит —
+  на вызывающем (как у apply_transition).
+- **Тесты**: `tests/backend/test_revert_transition.py` — 12 сценариев
+  (happy path human pending→todo, откат после форса, отказы прогон/отчёт/
+  не-последний-переход/терминальный/повторный undo/нет переходов/не парсится/
+  автор-автомат, 404, 403 агенту).
+
 ### E2E-спеки гасят свои карточки в живом AH: уборка afterEach + детерминированный dnd-жест (18.12.2026)
 
 Постановка из gap-отчётов AH-328/337 (решение владельца 18.12: «задачи должны
