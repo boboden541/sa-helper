@@ -96,18 +96,14 @@ async def test_revert_happy_path(client, session):
 
     revert_row = (
         await session.execute(
-            sa.select(Chronicle).where(
-                Chronicle.task_id == tid, Chronicle.rule_code == "REVERT"
-            )
+            sa.select(Chronicle).where(Chronicle.task_id == tid, Chronicle.rule_code == "REVERT")
         )
     ).scalar_one()
     assert revert_row.event_type == "transition"
     assert revert_row.author_kind == "human"
     assert revert_row.message == "Откат: «К работе» → «На рассмотрении» (undo)"
 
-    row = (
-        await session.execute(sa.select(Task).where(Task.code == code))
-    ).scalar_one()
+    row = (await session.execute(sa.select(Task).where(Task.code == code))).scalar_one()
     assert row.status_key == "pending"
     assert row.reserved_by is not None  # reserved_* не трогаем
     assert row.retry_count == 2  # счётчики не сбрасываем
@@ -192,9 +188,7 @@ async def test_refuse_not_last_transition(client, session):
     code = await _mk_task(client)
     await _human_transition(client, code, "todo")
     # статус изменили мимо хроники: «К работе» в сообщении ≠ текущий «В работе»
-    await session.execute(
-        sa.update(Task).where(Task.code == code).values(status_key="in_progress")
-    )
+    await session.execute(sa.update(Task).where(Task.code == code).values(status_key="in_progress"))
     await session.commit()
 
     r = await _revert(client, code)
@@ -292,9 +286,7 @@ async def test_agent_forbidden_403(client, session):
     await _human_transition(client, code, "todo")
 
     agent_id = (
-        await session.execute(
-            sa.text("SELECT id FROM \"user\" WHERE user_type='agent' LIMIT 1")
-        )
+        await session.execute(sa.text("SELECT id FROM \"user\" WHERE user_type='agent' LIMIT 1"))
     ).scalar_one()
     token = secrets.token_urlsafe(32)
     session.add(
@@ -351,9 +343,7 @@ async def test_refuse_author_not_human(client, session):
             created_at=ts + dt.timedelta(seconds=1),
         )
     )
-    await session.execute(
-        sa.update(Task).where(Task.code == code).values(status_key="in_progress")
-    )
+    await session.execute(sa.update(Task).where(Task.code == code).values(status_key="in_progress"))
     await session.commit()
 
     r = await _revert(client, code)
