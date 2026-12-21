@@ -231,9 +231,8 @@ def test_blocked_reason_field_parsing():
     """AH-379 (инцидент AH-377): blocked_reason разбирается строгим парсером —
     связная причина «что мешает и что нужно»; обрезка только у перебора 500."""
     reason = "Нет доступа к БД стенда: нужен пароль от postgres и разблокировка порта 5433."
-    report = parse_report(
-        json.dumps({"status": "blocked", "summary_md": "работа остановлена", "blocked_reason": reason})
-    )
+    raw = {"status": "blocked", "summary_md": "работа остановлена", "blocked_reason": reason}
+    report = parse_report(json.dumps(raw))
     assert report.blocked_reason == reason
 
     # перебор лимита — хвост обрезан, НАЧАЛО причины цело (не повтор AH-377,
@@ -264,8 +263,20 @@ def test_lenient_parser_extracts_blocked_reason():
 
 
 def test_report_contract_documents_blocked_reason_rule():
-    """Канон harness-contract: blocked = причина в blocked_reason (AH-379)."""
-    from daemon.runner.agent_runner import REPORT_CONTRACT
+    """Канон harness-contract: blocked = причина в blocked_reason (AH-379).
 
-    assert "blocked_reason" in REPORT_CONTRACT
-    assert "Канон блокировки" in REPORT_CONTRACT
+    Опираемся на зеркало скилла (коммитится вместе с кодом). Workspace-копия
+    .claude/skills/harness-contract/SKILL.md — симлинк общего чекаута, она
+    синхронизируется при слиянии ветки, поэтому на её содержимое тест
+    завязываться не должен (иначе падает в средах со старой копией).
+    """
+    from pathlib import Path
+
+    import daemon.runner.report_contract as report_contract
+
+    mirror = Path(report_contract.__file__).parent / "harness_contract_skill.md"
+    skill = mirror.read_text(encoding="utf-8")
+    assert "blocked_reason" in skill
+    assert "Канон блокировки" in skill
+    # краткая памятка REPORT_CONTRACT_BRIEF видна агенту всегда — правило и в ней
+    assert "blocked_reason" in report_contract.REPORT_CONTRACT_BRIEF
