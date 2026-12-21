@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from daemon.runner.harness_tools import COMMAND_POLICY_NOTE, attach_harness, harness_tools_note
+from daemon.runner.migration_tools import apply_migration_outcome
 from daemon.runner.tools_link import (
     _link_agent_dir,
     link_tools_for_cwd,
@@ -616,24 +617,6 @@ class ClaudeCodeRunner:
                 collected.append(text)
                 await req.emit("thinking", text=text)
         return assistant_turn
-
-
-def apply_migration_outcome(report, migration_activated: bool) -> bool:
-    """FNR-21 FR-6.2: перекодировка исхода прогона, ушедшего в миграцию
-    контекста — плановая смена сессии, не провал и не блок. True — исход
-    перекодирован. Инцидент AH-380: агент в миграции честно сдал
-    status=blocked («код не написан») — без конвертации гейт оформлял блок
-    задачи, хотя капсула собрана и свежая сессия продолжит по ней."""
-    if not migration_activated:
-        return False
-    if report.status == "blocked":
-        report.status = "failed"
-        report.outcome_code = "context_migration"
-        return True
-    if report.outcome_code == "no_report":
-        report.outcome_code = "context_migration"
-        return True
-    return False
 
 
 def _is_assistant_message(message) -> bool:
