@@ -38,9 +38,7 @@ def validate_description(description_md: str) -> str:
     return description_md
 
 
-def validate_tags(
-    author_tag: str, extra_tags: list[str] | None, max_total: int = 5
-) -> list[str]:
+def validate_tags(author_tag: str, extra_tags: list[str] | None, max_total: int = 5) -> list[str]:
     """Авторский тег обязателен (by_human/by_ai), всего от 1 до max_total,
     без дублей (ФТ-ah-6: дефолт 5, включая авторский). Лимит параметризован
     (AH-378): путь декомпозиции передаёт 9 = 8 меток Планировщика + by_ai;

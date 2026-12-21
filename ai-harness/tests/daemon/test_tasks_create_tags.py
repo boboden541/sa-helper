@@ -53,9 +53,7 @@ async def _child_titles(_test_db, story_code) -> list[str]:
         return (
             (
                 await s.execute(
-                    sa.select(Task.title)
-                    .where(Task.story_id == story.id)
-                    .order_by(Task.code)
+                    sa.select(Task.title).where(Task.story_id == story.id).order_by(Task.code)
                 )
             )
             .scalars()
@@ -155,14 +153,12 @@ async def test_report_tags_limit_8(_test_db):
         "отказ до создания — номер проекта не сгорает: «Хороший ребёнок» получил AH-3"
     )
     failures = [m for m in await _story_chronicle(_test_db, code) if "Не созданы подзадачи" in m]
-    assert any(
-        "Девять меток" in m and "Максимум 8 тегов" in m for m in failures
-    ), "причина отказа элемента — в хронике истории"
+    assert any("Девять меток" in m and "Максимум 8 тегов" in m for m in failures), (
+        "причина отказа элемента — в хронике истории"
+    )
 
     # дубли схлопываются до лимита: 16 записей → 8 уникальных — элемент проходит
-    await _apply(
-        _test_db, code, agent_id, [{"title": "Раздутый до лимита", "tags": eight + eight}]
-    )
+    await _apply(_test_db, code, agent_id, [{"title": "Раздутый до лимита", "tags": eight + eight}])
     labels = await _labels_by_code(_test_db, code)
     assert labels["AH-4"] == sorted(["by_ai"] + eight), (
         "дубли схлопнулись до лимита — элемент создан"
