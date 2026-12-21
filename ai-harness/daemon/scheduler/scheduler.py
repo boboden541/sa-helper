@@ -27,6 +27,7 @@ from daemon.scheduler.helpers import (
 )
 from daemon.scheduler.launch import LaunchMixin
 from daemon.scheduler.oracle_records import OracleRecordsMixin
+from daemon.scheduler.qa_lifecycle import QaLifecycleMixin
 from daemon.scheduler.reports import ReportMixin
 from daemon.scheduler.run import RunMixin
 from daemon.scheduler.stack_ops import StackOpsMixin
@@ -59,6 +60,7 @@ class Daemon(
     VerificationMixin,
     UsageMixin,
     OracleRecordsMixin,
+    QaLifecycleMixin,
     HandoffMixin,
     StopsMixin,
 ):

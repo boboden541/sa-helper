@@ -231,6 +231,17 @@ class RunMixin:
                         base_ctx += (
                             "\n\n## Текущий дифф ветки задачи (git diff --stat)\n" + diff_stat
                         )
+                # FNR-21 FR-5.3: пробная среда (клон/песок) поднимается демоном
+                # до прогона тестировщика; секция адресов — в контекст
+                qa_section = await self._ensure_qa_environment(
+                    session,
+                    task,
+                    str(run_id) if run_id else None,
+                    cfg,
+                    str(worktree) if worktree else (host_to_container(root) if root else None),
+                )
+                if qa_section:
+                    base_ctx += "\n\n" + qa_section
                 denied_block: str | None = None
                 if last_denied is not None:
                     open_items: list[dict] = []
