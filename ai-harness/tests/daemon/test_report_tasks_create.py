@@ -361,6 +361,55 @@ async def test_report_comments_reach_card(_test_db):
         assert all(str(c.author_id) == str(agent_id) for c in comments), "автор — агент прогона"
 
 
+async def test_empty_comments_get_auto_summary_comment(_test_db):
+    """AH-380: страховка демона — отчёт применился, а комментариев нет (пустой
+    массив или одни пробельные): демон сам публикует [итог прогона] из
+    summary_md от имени агента — молчаливых переходов больше нет."""
+    from repository.models import TaskComment
+
+    agent_id, code = await _ready_story(_test_db, status="in_progress")
+    maker = _maker(_test_db)
+    async with maker() as s:
+        story = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        agent = await s.get(User, agent_id)
+        daemon = _daemon(maker)
+        await daemon._apply_report(
+            s,
+            story,
+            agent,
+            ar.RunReport(status="success", summary_md="Этап закрыт: гейт и страховка зелёные"),
+            {},
+        )
+        await daemon._apply_report(
+            s,
+            story,
+            agent,
+            ar.RunReport(
+                status="blocked", summary_md="Упёрся: стенд недоступен", comments=["   "]
+            ),
+            {},
+        )
+
+    async with _maker(_test_db)() as s:
+        story = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        comments = (
+            (
+                await s.execute(
+                    sa.select(TaskComment)
+                    .where(TaskComment.task_id == story.id)
+                    .order_by(TaskComment.created_at)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(comments) == 2, "ровно один авто-комментарий на отчёт, без дублей"
+        assert all(str(c.author_id) == str(agent_id) for c in comments), "автор — агент прогона"
+        assert all(c.body.startswith("[итог прогона]") for c in comments)
+        assert "Этап закрыт" in comments[0].body, "итог — выжимка summary_md отчёта"
+        assert "стенд недоступен" in comments[1].body, "blocked тоже не молчит"
+
+
 async def test_psi_verdict_fallback_from_artifact_text(_test_db):
     """Фикс AH-278 (17.12): resumed-сессии ревизора теряют JSON-поле
     psi_verdict — вердикт читается из текста артефакта («Вердикт: false»),
