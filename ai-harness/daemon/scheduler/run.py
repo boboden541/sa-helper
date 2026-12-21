@@ -90,8 +90,11 @@ class RunMixin:
                     if kind == "usage" and data:
                         # накопительные значения за прогон: GREATEST защищает от
                         # перетирания данных прокси /v1/* частичными данными SDK
-                        # (FNR-21 FR-6.1)
+                        # (FNR-21 FR-6.1); контекст клампится окном подключения —
+                        # кумулятивные отчёты провайдера (инцидент 21.12.2026:
+                        # 4M вместо ~100K, watermark слеп)
                         ctx = int(data.get("last_context", 0) or 0)
+                        ctx_cap = int((provider or {}).get("context_window_tokens") or 200000)
                         async with self._maker() as su:
                             await su.execute(
                                 sa.text(
@@ -99,8 +102,8 @@ class RunMixin:
                                     "input_tokens = GREATEST(input_tokens, :i), "
                                     "output_tokens = GREATEST(output_tokens, :o), "
                                     "cache_tokens = GREATEST(cache_tokens, :c), "
-                                    "last_context_tokens = CASE WHEN :ctx > 0 THEN :ctx "
-                                    "ELSE last_context_tokens END "
+                                    "last_context_tokens = GREATEST("
+                                    "COALESCE(last_context_tokens, 0), LEAST(CAST(:ctx AS integer), CAST(:cap AS integer))) "
                                     "WHERE id = :r"
                                 ),
                                 {
@@ -108,6 +111,7 @@ class RunMixin:
                                     "o": int(data.get("output", 0)),
                                     "c": int(data.get("cache", 0)),
                                     "ctx": ctx,
+                                    "cap": ctx_cap,
                                     "r": str(run_id),
                                 },
                             )
@@ -451,6 +455,7 @@ class RunMixin:
                     req.stop_requested = self._stop_requested_factory(run_id)
                     req.stop_facts = self._stop_facts_factory(task, run_id, worktree)
         except Exception as err:  # noqa: BLE001 — демон не должен падать
+            log.exception("prep failed: %s — %r", task_code, err)
             log.exception("run failed: %s", task_code)
             from domain.model.validators import DomainError
             from infrastructure.git.worktree import GitError

@@ -17,7 +17,7 @@ from pathlib import Path
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
-_LIFECYCLE_TAG = "needs_e2e"
+_LIFECYCLE_TAGS = ("needs_e2e", "e2e")  # канон стенда — «e2e»
 _ENV_KEYS = ("COMPOSE_PROJECT_NAME", "POSTGRES_DB", "AH_BACKEND_PORT", "AH_FRONTEND_PORT")
 _HOSTS = ("host.docker.internal", "127.0.0.1")
 
@@ -124,9 +124,9 @@ class QaLifecycleMixin:
             await session.execute(
                 sa.text(
                     "SELECT count(*) FROM task_tag tt JOIN tag tg ON tg.id = tt.tag_id "
-                    "WHERE tt.task_id = :t AND tg.label = :lbl"
+                    "WHERE tt.task_id = :t AND tg.label = ANY(:lbl)"
                 ),
-                {"t": str(task.id), "lbl": _LIFECYCLE_TAG},
+                {"t": str(task.id), "lbl": list(_LIFECYCLE_TAGS)},
             )
         ).scalar_one()
         if tagged:
