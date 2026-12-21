@@ -38,8 +38,11 @@ def validate_description(description_md: str) -> str:
     return description_md
 
 
-def validate_tags(author_tag: str, extra_tags: list[str] | None) -> list[str]:
-    """Авторский тег обязателен (by_human/by_ai), всего от 1 до 5, без дублей (ФТ-ah-6)."""
+def validate_tags(author_tag: str, extra_tags: list[str] | None, max_total: int = 5) -> list[str]:
+    """Авторский тег обязателен (by_human/by_ai), всего от 1 до max_total,
+    без дублей (ФТ-ah-6: дефолт 5, включая авторский). Лимит параметризован
+    (AH-378): путь декомпозиции передаёт 9 = 8 меток Планировщика + by_ai;
+    API/PATCH/Eve дефолт не трогают."""
     if author_tag not in AUTHOR_TAGS:
         raise DomainError(
             f"Авторский тег обязателен: {author_tag!r} — допустимо by_human или by_ai",
@@ -57,9 +60,9 @@ def validate_tags(author_tag: str, extra_tags: list[str] | None) -> list[str]:
             raise DomainError("Тег — до 64 символов", field="tags")
         if label not in tags:
             tags.append(label)
-    if len(tags) > 5:
+    if len(tags) > max_total:
         raise DomainError(
-            "Максимум 5 тегов на задаче (включая авторский)",
+            f"Максимум {max_total} тегов на задаче (включая авторский)",
             tech=f"tags={tags!r}",
             field="tags",
         )

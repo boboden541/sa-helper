@@ -99,16 +99,20 @@ def watermark_hook(req: RunRequest):
             directive = (
                 "AI-Harness: ОКНО КОНТЕКСТА ПЕРЕПОЛНЕНО — новые чтения, правки и "
                 "команды запрещены. Немедленно завершай: 1) git add -A && git commit WIP; "
-                "2) mcp__harness__save_handoff (если ещё не собирал); "
-                "3) mcp__harness__submit_report. Дальнейшая работа — в свежей сессии."
+                "2) mcp__harness__save_handoff (если ещё не собирал); 3) mcp__harness__"
+                "submit_report со status=success, ЕСЛИ этап фактически завершён; если нет — "
+                "собери капсулу и просто заверши сессию БЕЗ отчёта. status=blocked НЕ ставь: "
+                "миграция — не блокировка, свежая сессия продолжит по капсуле автоматически."
             )
         else:
             directive = (
                 f"AI-Harness: РЕЖИМ МИГРАЦИИ КОНТЕКСТА (окно {lc} ток.). Прекрати новые "
                 "исследования и правки: 1) закрой выполненные пункты (checklist_sync); "
                 "2) git add -A && git commit WIP; 3) mcp__harness__save_handoff — капсула "
-                "≤6000 симв.; 4) mcp__harness__submit_report. Завершённая работа применится "
-                "обычным порядком; незавершённая — уедет капсулой в свежую сессию."
+                "≤6000 симв.; 4) mcp__harness__submit_report со status=success, ЕСЛИ этап "
+                "фактически завершён. Завершённая работа применится обычным порядком; "
+                "незавершённая — уедет капсулой в свежую сессию. status=blocked НЕ ставь: "
+                "миграция — не блокировка."
             )
         await req.emit("system", text=directive[:500])
         return {
@@ -120,3 +124,21 @@ def watermark_hook(req: RunRequest):
         }
 
     return hook
+
+
+def apply_migration_outcome(report, migration_activated: bool) -> bool:
+    """FNR-21 FR-6.2: перекодировка исхода прогона, ушедшего в миграцию
+    контекста — плановая смена сессии, не провал и не блок. True — исход
+    перекодирован. Инцидент AH-380: агент в миграции честно сдал
+    status=blocked («код не написан») — без конвертации гейт оформлял блок
+    задачи, хотя капсула собрана и свежая сессия продолжит по ней."""
+    if not migration_activated:
+        return False
+    if report.status == "blocked":
+        report.status = "failed"
+        report.outcome_code = "context_migration"
+        return True
+    if report.outcome_code == "no_report":
+        report.outcome_code = "context_migration"
+        return True
+    return False

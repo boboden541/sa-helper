@@ -68,8 +68,11 @@ def harness_tools_note(req: RunRequest) -> str:
     if req.create_tasks is not None:
         lines.append(
             "- mcp__harness__create_tasks — создать подзадачи истории по ходу работы "
-            "(список {title, description_md, priority, type_key}); демон вернёт коды — "
-            "используй их для relations_updates."
+            "(список {title, description_md, priority, type_key, tags}); демон вернёт "
+            "коды — используй их для relations_updates. Теги — до 8 меток на "
+            "подзадачу по правилу Планировщика (needs_e2e — в AC ребёнка есть "
+            "e2e/смок/прогон в среде; ui/backend/db — по затронутому контуру), "
+            "другие лейблы не выдумывай."
         )
     lines.append(
         "- mcp__harness__verify_claims — ПРОВЕРЬ доказательства (claims) этим "
@@ -152,7 +155,7 @@ def create_tasks_impl(req: RunRequest):
                     {
                         "type": "text",
                         "text": "tasks обязателен: непустой список "
-                        "{title, description_md, priority, type_key}",
+                        "{title, description_md, priority, type_key, tags}",
                     }
                 ]
             }
@@ -503,7 +506,8 @@ def harness_server(sdk, req: RunRequest):
             tool(
                 "create_tasks",
                 "Создать подзадачи истории по ходу работы (список {title, description_md, "
-                "priority, type_key}); возвращает коды созданных задач",
+                "priority, type_key, tags}); теги — до 8 меток по правилу Планировщика "
+                "(needs_e2e, ui/backend/db); возвращает коды созданных задач",
                 {"tasks": list},
             )(create_tasks_impl(req))
         )

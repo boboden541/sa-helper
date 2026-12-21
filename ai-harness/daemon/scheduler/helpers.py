@@ -54,6 +54,42 @@ def fit_child_title(title: str, description_md: str = "") -> tuple[str, str]:
     return fitted, f"{note}\n\n{description_md}" if description_md else note
 
 
+CHILD_TAGS_LIMIT = 8
+# лимит домена (validate_tags max_total): метки Планировщика + авторский by_ai
+CHILD_TAGS_TOTAL_LIMIT = CHILD_TAGS_LIMIT + 1
+
+
+def normalize_child_tags(raw) -> list[str]:
+    """tags[] подзадачи декомпозиции (AH-378), общий для обеих дорог создания
+    детей — блок tasks_create отчёта (AH-195) и MCP create_tasks (AH-196).
+
+    Список строк: не-строки — мусор (фильтр), голая строка разворачивается
+    в один тег (молчаливая потеря needs_e2e хуже снисходительности), «#» и
+    пробелы срезаются, дубли схлопываются с сохранением порядка. Больше
+    CHILD_TAGS_LIMIT уникальных — DomainError: применяющая сторона кладёт
+    элемент в хронику/failed с причиной, остальные дети не страдают."""
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for t in raw:
+        if not isinstance(t, str):
+            continue
+        label = t.strip().lstrip("#").strip()
+        if label and label not in out:
+            out.append(label)
+    if len(out) > CHILD_TAGS_LIMIT:
+        from domain.model.validators import DomainError
+
+        raise DomainError(
+            f"Максимум {CHILD_TAGS_LIMIT} тегов на подзадаче (передано {len(out)})",
+            tech=f"tags={out!r}",
+            field="tags",
+        )
+    return out
+
+
 async def active_child_titles(session: AsyncSession, story_id) -> set[str]:
     """Нормализованные title действующих (не терминальных) детей истории —
     общий хелпер сверки идемпотентности по title для обеих дорог создания

@@ -144,6 +144,27 @@ def test_parse_report_tasks_create_filters_garbage():
     assert broken.tasks_create == []
 
 
+def test_parse_report_tasks_create_tags():
+    """AH-378: tags[] подзадачи — парсер сохраняет форму (список или голая
+    строка), чужие типы отбрасывает; нормализацию (строки, дедуп, лимит 8)
+    делает применяющая сторона — по образцу priority/type_key (AH-195)."""
+    raw = {
+        "status": "success",
+        "summary_md": "декомпозиция готова",
+        "tasks_create": [
+            {"title": "Со списком", "tags": ["needs_e2e", "ui"]},
+            {"title": "С голой строкой", "tags": "backend"},
+            {"title": "С мусором", "tags": {"x": 1}},
+            {"title": "Без тегов"},
+        ],
+    }
+    report = parse_report(json.dumps(raw))
+    assert report.tasks_create[0]["tags"] == ["needs_e2e", "ui"]
+    assert report.tasks_create[1]["tags"] == "backend", "голая строка сохраняется формой"
+    assert "tags" not in report.tasks_create[2], "tags не список и не строка — поле отброшено"
+    assert "tags" not in report.tasks_create[3], "нет tags — ключ не появляется"
+
+
 def test_report_contract_forbids_auto_edge_proposals():
     """Контракт описывает tasks_create и запрещает предлагать переход по ребру
     с исполнителем auto — его выполняет автозеркало (AH-194, AC-T1-2)."""
