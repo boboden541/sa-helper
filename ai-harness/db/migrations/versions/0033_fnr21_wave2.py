@@ -104,7 +104,8 @@ def _simplify_type_flow(conn, type_key: str, todo_col_id: str) -> None:
             sa.text(
                 "SELECT status_key, label, stage_desc, checklist_gate, is_entry, "
                 "is_terminal, is_blocking, alias_column_id, kind, behaviors, position "
-                "FROM flow_status WHERE flow_version_id = :fv ORDER BY position NULLS LAST, status_key"
+                "FROM flow_status WHERE flow_version_id = :fv "
+                "ORDER BY position NULLS LAST, status_key"
             ),
             {"fv": old_fv_id},
         )
