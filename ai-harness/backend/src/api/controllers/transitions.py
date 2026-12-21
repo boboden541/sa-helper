@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel, ConfigDict
 from repository.models import Task, User
 from sqlalchemy.ext.asyncio import AsyncSession
+from usecase.task.revert import revert_last_transition
 from usecase.task.transition import TransitionDenied, apply_force, apply_transition
 
 from api.deps import get_actor, get_session
@@ -33,6 +34,13 @@ class ForceIn(BaseModel):
 class TransitionResult(BaseModel):
     applied: bool
     reason: str | None = None
+
+
+class RevertResult(BaseModel):
+    applied: bool
+    reason: str | None = None
+    # восстановленный ключ статуса (только при applied=true)
+    status: str | None = None
 
 
 async def _load_task_or_404(session: AsyncSession, code: str) -> Task:
@@ -84,6 +92,30 @@ async def force_view(
     except TransitionDenied as denied:
         raise ApiError(denied.status_code, denied.reason)
     return TransitionResult(applied=True)
+
+
+@router.post("/{code}/revert-transition", response_model=RevertResult)
+async def revert_transition_view(
+    code: str,
+    session: AsyncSession = Depends(get_session),
+    actor: User = Depends(get_actor),
+):
+    """Откат последнего перехода (AH-375): служебный undo мимо рёбер графа.
+    404 — задача не найдена; 403 — актор не человек; отказы правил — 200
+    applied=false с русской причиной. Логика — usecase/task/revert.py."""
+    task = await _load_task_or_404(session, code)
+    try:
+        outcome = await revert_last_transition(session, actor, task.code)
+    except TransitionDenied as denied:
+        if denied.status_code == 403:
+            raise ApiError(403, denied.reason)
+        return RevertResult(applied=False, reason=denied.reason)
+    except DomainError as err:
+        # гонка «задача удалена после предзагрузки»: usecase не нашёл задачу
+        # под with_for_update → контрактные 404 (как в golden card_view),
+        # а не 400 глобальным обработчиком (ревью AH-375, A2)
+        raise ApiError(404, err.message) from err
+    return RevertResult(applied=outcome.applied, reason=outcome.reason, status=outcome.status)
 
 
 @router.get("/{code}", response_model=TaskCardOut)

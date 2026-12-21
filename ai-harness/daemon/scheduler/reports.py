@@ -13,12 +13,14 @@ from repository.models import Project, Task
 
 from daemon.runner.reservation import release_reservation
 from daemon.scheduler.helpers import (
+    CHILD_TAGS_TOTAL_LIMIT,
     _chronicle,
     active_child_titles,
     blocked_reason_from_summary,
     fit_child_title,
     log,
     norm_task_title,
+    normalize_child_tags,
 )
 
 
@@ -657,6 +659,10 @@ class ReportMixin:
                             title=title,
                             priority=priority,
                             author_tag="by_ai",
+                            # AH-378: теги ребёнка из отчёта; DomainError лимита
+                            # ловится общим обработчиком — элемент в хронику
+                            tags=normalize_child_tags(item.get("tags")),
+                            max_tags=CHILD_TAGS_TOTAL_LIMIT,
                             description_md=desc,
                             story_code=story_code,
                         ),

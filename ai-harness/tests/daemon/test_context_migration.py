@@ -137,6 +137,36 @@ async def test_red_threshold_hard_immediately():
     assert req.turn_state.get("hard_migration") is True
 
 
+def test_blocked_report_in_migration_becomes_migration():
+    """Инцидент AH-380: агент в режиме миграции сдал status=blocked («код не
+    написан») — миграция не должна оформлять блок: плановая смена сессии."""
+    from daemon.runner.agent_runner import apply_migration_outcome
+    from daemon.runner.report_contract import RunReport
+
+    report = RunReport(status="blocked", summary_md="приостановлен миграцией")
+    assert apply_migration_outcome(report, migration_activated=True) is True
+    assert report.status == "failed"
+    assert report.outcome_code == "context_migration"
+
+
+def test_migration_outcome_untouched_without_activation():
+    from daemon.runner.agent_runner import apply_migration_outcome
+    from daemon.runner.report_contract import RunReport
+
+    report = RunReport(status="blocked", summary_md="честный блок вне миграции")
+    assert apply_migration_outcome(report, migration_activated=False) is False
+    assert report.status == "blocked"
+
+
+def test_no_report_in_migration_becomes_migration():
+    from daemon.runner.agent_runner import apply_migration_outcome
+    from daemon.runner.report_contract import RunReport
+
+    report = RunReport(status="failed", summary_md="", outcome_code="no_report")
+    assert apply_migration_outcome(report, migration_activated=True) is True
+    assert report.outcome_code == "context_migration"
+
+
 async def test_snapshot_failure_fail_open():
     req = RunRequest(task_code="AH-MIG", context_md="")
     req.watermark = {"handoff": 1000, "hard": 1500, "grace": 2}

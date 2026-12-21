@@ -281,6 +281,12 @@ export const api = {
     request<{ applied: boolean; reason?: string }>(`/api/v1/tasks/${code}/transitions`, {
       method: 'POST', body: JSON.stringify({ to, comment }),
     }),
+  // откат последнего перехода (AH-376, контракт задачи T1 / AH-374): бэкенд сам
+  // находит предыдущий статус по журналу и применяет правила REVERT
+  revertTransition: (code: string) =>
+    request<{ applied: boolean; reason?: string; status?: string }>(
+      `/api/v1/tasks/${code}/revert-transition`, { method: 'POST' },
+    ),
   force: (code: string, to: string, reason: string) =>
     request<{ applied: boolean }>(`/api/v1/tasks/${code}/force`, {
       method: 'POST', body: JSON.stringify({ to, reason }),
