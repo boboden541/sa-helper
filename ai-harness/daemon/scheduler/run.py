@@ -104,7 +104,7 @@ class RunMixin:
                                     "cache_tokens = GREATEST(cache_tokens, :c), "
                                     "last_context_tokens = GREATEST("
                                     "COALESCE(last_context_tokens, 0), "
-                                    "LEAST(CAST(:ctx AS integer), CAST(:cap AS integer))) "
+                                    "LEAST(CAST(:ctx AS integer), "
                                     "CAST(:cap AS integer))) "
                                     "WHERE id = :r"
                                 ),
