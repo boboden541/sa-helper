@@ -51,6 +51,13 @@ class RunReport:
     # psi_manager_approved/rejected открывает авто-рёбра M3b/M3c
     psi_verdict: bool | None = None
     psi_note: str | None = None
+    # причина блокировки (AH-379, инцидент AH-377): короткая человеческая причина
+    # «что мешает и что нужно от человека». Обязательна при status=blocked
+    # (валидация внутри submit_report); гейт blocked берёт её на карточку
+    # НАПРЯМУЮ — выжимка из хвоста summary осталась fallback-ом легаси-отчётов
+    # без поля (JSON последней строкой, старые раннеры), у которых начало
+    # причины обрывалось («…очнице (одна цепочка…»)
+    blocked_reason: str | None = None
 
 
 from pathlib import Path
@@ -70,7 +77,8 @@ REPORT_CONTRACT_BRIEF = (
     "3. Заверши этап вызовом **`mcp__harness__submit_report`** (`status`, `summary_md`, "
     "`proposed_transition`, `comments`, при необходимости `artifact_kind` + "
     "`artifact_md`/`artifact_file`, `claims`, `unknowns`). Инструмент проверяет "
-    "переход сразу внутри сессии.\n"
+    "переход сразу внутри сессии. При `status=\"blocked\"` заполни `blocked_reason` "
+    "(≤500 знаков) — короткая причина «что мешает и что нужно».\n"
     "4. Не предлагай переход по `runner=auto` («Автоматически») — его выполняет "
     "автозеркало. Для редких полей (`tasks_create`, `psi_verdict`, `handoff_md`, "
     "`stack_op`) вызови скилл `/harness-contract`.\n"
@@ -246,6 +254,9 @@ def _parse_report_lenient(text: str) -> RunReport | None:
         comments=comment_list[:5],
         raw=text[-4000:],
         dossier_path=_dossier(field("dossier_path")),
+        # простая строка — извлекаем и из битого JSON, как dossier_path: потерять
+        # причину блокировки значит повторить инцидент AH-377 (карточка без сути)
+        blocked_reason=_blocked_reason(field("blocked_reason")),
         # битый JSON: утверждения с доказательствами, неизвестности,
         # tasks_create и handoff_md НЕ извлекаем — тот же принцип, что для
         # claims/unknowns: непроверенное лучше не терять, а выдуманное при
@@ -261,6 +272,16 @@ def _dossier(raw) -> str | None:
         return None
     value = raw.strip()
     return value[:500] or None
+
+
+def _blocked_reason(raw) -> str | None:
+    """blocked_reason из отчёта (AH-379): непустая строка ≤500 знаков — короткая
+    человеческая причина блокировки «что мешает и что нужно». Едет на карточку
+    как есть (гейт blocked, reports.py); обрезка только у перебора лимита, у
+    связной причины начало («что мешает») информативнее хвоста."""
+    if not isinstance(raw, str):
+        return None
+    return raw.strip()[:500] or None
 
 
 def _handoff(raw) -> str | None:
@@ -417,6 +438,7 @@ def _report_from(raw: dict, text: str) -> RunReport:
         stack_op=_stack_op(raw.get("stack_op")),
         psi_verdict=psi_verdict,
         psi_note=psi_note,
+        blocked_reason=_blocked_reason(raw.get("blocked_reason")),
     )
 
 

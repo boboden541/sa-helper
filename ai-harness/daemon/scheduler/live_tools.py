@@ -52,6 +52,24 @@ def validate_report_factory(maker, task_id, agent_id, status_key: str):
         if not summary:
             return {"ok": False, "error": "summary_md обязателен (опиши итог работы)"}
 
+        # AH-379 (инцидент AH-377): blocked = причина в blocked_reason, а не выжимка
+        # из хвоста summary — на карточке она начиналась с оборванного полуслова.
+        # Отказ сразу в сессии: агент дополняет поле за 1 ход, прогон не горит.
+        if status == "blocked":
+            br = payload.get("blocked_reason")
+            reason = br.strip() if isinstance(br, str) else ""
+            if not reason:
+                return {
+                    "ok": False,
+                    "error": (
+                        "status=blocked требует blocked_reason — короткая человеческая "
+                        "причина «что мешает и что нужно от человека» (≤500 знаков, "
+                        "одна связная фраза). Выжимка из хвоста summary осталась только "
+                        "fallback-ом легаси-отчётов. Заполни blocked_reason и вызови "
+                        "submit_report снова."
+                    ),
+                }
+
         pt = payload.get("proposed_transition")
         if pt is None or status != "success":
             return {"ok": True}
