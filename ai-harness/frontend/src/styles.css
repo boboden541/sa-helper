@@ -783,6 +783,14 @@ summary.icon-btn::-webkit-details-marker{display:none}
 .toast b{font-weight:650}
 .toast.out{opacity:0; transform:translateY(4px); transition:opacity 180ms ease-in, transform 180ms ease-in}
 @keyframes tin{from{opacity:0; transform:translateY(6px)}to{opacity:1; transform:none}}
+/* кнопка действия внутри тоста («Вернуть» после DnD, AH-376) — в стилистике
+   .btn.small, прижата вправо, по центру строки тоста */
+.toast-act{
+  margin-left:auto; flex:none; align-self:center; cursor:pointer;
+  padding:3px 10px; border-radius:var(--r-s); font-size:12px; font-weight:550;
+  border:1px solid var(--border2); background:var(--surface); color:var(--text);
+}
+.toast-act:hover{border-color:var(--accent); color:var(--accent-text)}
 
 /* Мелочи */
 .flex{display:flex; align-items:center; gap:8px}

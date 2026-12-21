@@ -11,7 +11,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { applyDrop, Board, type DropEnv } from '../features/board/Board'
 import { Toasts } from '../shared/toasts'
 import { undoLast } from '../shared/undo'
-import { closeToast, currentToasts } from '../shared/toast'
+import { currentToasts } from '../shared/toast'
 import type { TaskCard } from '../api/client'
 
 const { apiMock, cols, idx, types } = vi.hoisted(() => {
@@ -97,10 +97,13 @@ beforeEach(async () => {
   cleanup()
   vi.useRealTimers()
   // тосты и undo-стек — глобальные модули: дренируем прошлое, чтобы тесты
-  // не зависели от порядка (drain дёргает mock-и — ниже они пересоздаются)
+  // не зависели от порядка. Порядок важен: undoLast исполняет revertDrop,
+  // который создаёт тост «Возвращено», — срез тостов должен идти ПОСЛЕ
+  // дрена стека. Срез length=0 вместо closeToast в цикле: splice по живому
+  // массиву внутри for..of пропускает соседей
   await act(async () => {
-    for (const t of currentToasts()) closeToast(t.id)
     while (await undoLast() !== null) { /* стек undo доски */ }
+    currentToasts().length = 0
   })
   vi.clearAllMocks()
   apiMock.aliasColumns.mockResolvedValue(cols)
@@ -113,7 +116,7 @@ describe('undo-тост после DnD (AH-376)', () => {
   it('test_ac1_toast_appears_and_closes_by_5s_timer: тост «Задача переведена…» + кнопка «Вернуть», ttl 5 c (не 4200)', async () => {
     vi.useFakeTimers()
     renderToasts()
-    await applyDrop('AH-500', 'col-progress', 'В работе', dropEnv())
+    await act(async () => { await applyDrop('AH-500', 'col-progress', 'В работе', dropEnv()) })
     expect(toastText()).toContain('Задача переведена в «В работе»')
     expect(screen.getByRole('button', { name: 'Вернуть' })).toBeTruthy()
     // 4900 мс — тост ещё жив (дефолт 4200 уже бы убил его)
@@ -127,7 +130,7 @@ describe('undo-тост после DnD (AH-376)', () => {
   it('test_ac2_revert_click: клик «Вернуть» зовёт api.revertTransition и после успеха показывает «Возвращено…» + reload', async () => {
     const env = dropEnv()
     renderToasts()
-    await applyDrop('AH-500', 'col-progress', 'В работе', env)
+    await act(async () => { await applyDrop('AH-500', 'col-progress', 'В работе', env) })
     fireEvent.click(screen.getByRole('button', { name: 'Вернуть' }))
     await screen.findByText('Возвращено в «К работе»')
     expect(apiMock.revertTransition).toHaveBeenCalledTimes(1)
@@ -141,7 +144,7 @@ describe('undo-тост после DnD (AH-376)', () => {
     apiMock.revertTransition.mockResolvedValue(
       { applied: false, reason: 'Повторный откат запрещён (REVERT)' })
     renderToasts()
-    await applyDrop('AH-500', 'col-progress', 'В работе', dropEnv())
+    await act(async () => { await applyDrop('AH-500', 'col-progress', 'В работе', dropEnv()) })
     fireEvent.click(screen.getByRole('button', { name: 'Вернуть' }))
     await screen.findByText('Откат не применён: Повторный откат запрещён (REVERT)')
     expect(toastText()).not.toContain('Возвращено')
@@ -150,7 +153,7 @@ describe('undo-тост после DnD (AH-376)', () => {
   it('revert сетевая ошибка — bad-тост с сообщением ошибки', async () => {
     apiMock.revertTransition.mockRejectedValue(new Error('сеть недоступна'))
     renderToasts()
-    await applyDrop('AH-500', 'col-progress', 'В работе', dropEnv())
+    await act(async () => { await applyDrop('AH-500', 'col-progress', 'В работе', dropEnv()) })
     fireEvent.click(screen.getByRole('button', { name: 'Вернуть' }))
     await screen.findByText('Откат не применён: сеть недоступна')
   })
@@ -158,7 +161,7 @@ describe('undo-тост после DnD (AH-376)', () => {
   it('test_ac4_ctrl_z_same_mechanism: Ctrl+Z (undoLast) — тот же revert-эндпоинт, тост закрыт, «Возвращено…» показано', async () => {
     const env = dropEnv()
     renderToasts()
-    await applyDrop('AH-500', 'col-progress', 'В работе', env)
+    await act(async () => { await applyDrop('AH-500', 'col-progress', 'В работе', env) })
     await act(async () => { await undoLast() })
     expect(apiMock.revertTransition).toHaveBeenCalledTimes(1)
     expect(apiMock.revertTransition).toHaveBeenCalledWith('AH-500')
@@ -169,10 +172,10 @@ describe('undo-тост после DnD (AH-376)', () => {
 
   it('новый DnD заменяет прежний тост отката (один активный)', async () => {
     renderToasts()
-    await applyDrop('AH-500', 'col-progress', 'В работе', dropEnv())
+    await act(async () => { await applyDrop('AH-500', 'col-progress', 'В работе', dropEnv()) })
     apiMock.task.mockResolvedValue(
       { ...card, code: 'AH-501', statusKey: 'todo', gate: { allowed: ['in_progress'], denied: [] } })
-    await applyDrop('AH-501', 'col-progress', 'В работе', dropEnv())
+    await act(async () => { await applyDrop('AH-501', 'col-progress', 'В работе', dropEnv()) })
     expect(toastText()).not.toContain('AH-500')
     expect(toastText()).toContain('AH-501')
     expect(currentToasts().filter((t) => t.text.includes('Задача переведена')).length).toBe(1)
@@ -196,7 +199,7 @@ describe('undo-тост после DnD (AH-376)', () => {
   it('test_ac3_failed_dnd: applied=false — bad-тост, тоста «Вернуть» нет, revert не зовётся', async () => {
     apiMock.transition.mockResolvedValue({ applied: false, reason: 'переход не по правилу' })
     renderToasts()
-    await applyDrop('AH-500', 'col-progress', 'В работе', dropEnv())
+    await act(async () => { await applyDrop('AH-500', 'col-progress', 'В работе', dropEnv()) })
     expect(toastText()).toContain('Переход не применён: переход не по правилу')
     expect(screen.queryByRole('button', { name: 'Вернуть' })).toBeNull()
     expect(toastText()).not.toContain('Задача переведена')
@@ -207,7 +210,7 @@ describe('undo-тост после DnD (AH-376)', () => {
     apiMock.task.mockResolvedValue(
       { ...card, gate: { allowed: ['done'], denied: [{ to: 'in_progress', reason: 'нет ребра' }] } })
     renderToasts()
-    await applyDrop('AH-500', 'col-progress', 'В работе', dropEnv())
+    await act(async () => { await applyDrop('AH-500', 'col-progress', 'В работе', dropEnv()) })
     expect(toastText()).toContain('Переход запрещён')
     expect(screen.queryByRole('button', { name: 'Вернуть' })).toBeNull()
     expect(apiMock.revertTransition).not.toHaveBeenCalled()
@@ -215,7 +218,7 @@ describe('undo-тост после DnD (AH-376)', () => {
 
   it('переход в терминальный статус («Готово») — тоста «Вернуть» нет', async () => {
     renderToasts()
-    await applyDrop('AH-500', 'col-done', 'Готово', dropEnv())
+    await act(async () => { await applyDrop('AH-500', 'col-done', 'Готово', dropEnv()) })
     // обратная связь остаётся (plain-тост перевода), кнопки отката нет
     expect(toastText()).toContain('перевод в «Готово»')
     expect(screen.queryByRole('button', { name: 'Вернуть' })).toBeNull()

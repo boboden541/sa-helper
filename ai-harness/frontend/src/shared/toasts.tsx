@@ -3,7 +3,7 @@
 // DnD), не поднимая всё приложение. Данные и подписка — shared/toast.ts.
 
 import { useEffect, useState } from 'react'
-import { currentToasts, subscribeToasts, type Toast } from './toast'
+import { currentToasts, subscribeToasts } from './toast'
 
 export function Toasts() {
   const [, force] = useState(0)

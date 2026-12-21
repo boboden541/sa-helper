@@ -19,9 +19,9 @@ import { currentLive, subscribeLive } from '../../shared/live'
 import type { LiveTask } from '../../shared/live'
 import { ALIAS_OF } from '../../shared/refs'
 import { PrioBadge, StChip, XIcon } from '../../shared/chips'
-import { pushUndo } from '../../shared/undo'
 import { toast } from '../../shared/toast'
 import { reloadStatuses, statusId, useStatusIndex } from '../../shared/statusRegistry'
+import { showUndoToast } from './undoToast'
 import { ColmapPanel } from './ColmapPanel'
 import { TaskCardView } from './TaskCard'
 import { STATUS_COLORS } from './dndColors'
@@ -361,7 +361,12 @@ export function Board({ tasks, reload, boardEdit, typeFilters = [], canceled = [
     const d = e.over?.data.current as { colId?: string; label?: string } | undefined
     endDrag()
     if (!d?.colId) return
-    void applyDrop(code, d.colId, d.label ?? '', colIdOfStatus, reload)
+    void applyDrop(code, d.colId, d.label ?? '', {
+      colOf: colIdOfStatus,
+      columnLabelOf: (cid) => columns.find((c) => c.id === cid)?.label ?? cid,
+      isTerminalStatus: (type, statusKey) => Boolean(idx[statusId(type, statusKey)]?.terminal),
+      reload,
+    })
   }
 
   // сброс заголовка колонки (AH-189): перестановка в shown, каждой
@@ -686,8 +691,24 @@ export function Board({ tasks, reload, boardEdit, typeFilters = [], canceled = [
   }
 }
 
-async function applyDrop(code: string, colId: string, columnLabel: string,
-  colOf: (type: string, statusKey: string) => string, reload: () => void) {
+// Среда дропа — то, что доска собирает из своего состояния (AH-376): карта
+// «тип|статус → колонка», подписи колонок, терминальность по реестру статусов
+// и перечитывание доски. Вынесено в параметр, чтобы юнит-тесты звали applyDrop
+// с изолированными заглушками (tests/undoToast.test.ts)
+export interface DropEnv {
+  colOf: (type: string, statusKey: string) => string
+  columnLabelOf: (cid: string) => string
+  isTerminalStatus: (type: string, statusKey: string) => boolean
+  reload: () => void
+}
+
+// перенос карточки в колонку (ручной DnD доски): выбор ребра из gate, при
+// отказе «нужен комментарий» — запрос комментария и повтор. После успеха —
+// тост «Вернуть» с ttl 5 c (undoToast, AH-376); он же кладёт запись в
+// undo-стек: Ctrl+Z откатывает тот же переход через revert-эндпоинт (AC-4)
+export async function applyDrop(code: string, colId: string, columnLabel: string,
+  env: DropEnv): Promise<void> {
+  const { colOf, reload } = env
   const card = await api.task(code)
   const candidate = card.gate?.allowed.find((to) => colOf(card.type, to) === colId)
   if (!candidate) {
@@ -706,16 +727,21 @@ async function applyDrop(code: string, colId: string, columnLabel: string,
       return api.transition(code, candidate, comment)
     },
   )
-  if (!result.applied) toast(`Переход не применён: ${result.reason}`, 'bad')
-  else {
-    // тост — структурированными данными: code из API больше не вклеивается в html
+  if (!result.applied) {
+    // отказ перехода (applied=false) уже отчитался bad-тостом — тоста «Вернуть» нет
+    toast(`Переход не применён: ${result.reason}`, 'bad')
+  } else if (env.isTerminalStatus(card.type, candidate)) {
+    // терминальный статус («Готово»): отката revert-эндпоинтом не предусмотрено —
+    // прежний plain-тост без кнопки «Вернуть» и без записи в undo
     toast({ code, text: `: перевод в «${columnLabel}»` }, 'ok')
-    pushUndo({
-      label: `Перевод ${code}`,
-      undo: async () => {
-        await api.force(code, card.statusKey, 'отмена правки (undo)').catch(() => {})
-        reload()
-      },
+  } else {
+    // прежний статус известен до дропа (card.statusKey) — им тост отвечает
+    // «Возвращено в „…"» без повторного чтения карточки
+    showUndoToast({
+      code,
+      columnLabel,
+      fromColumnLabel: env.columnLabelOf(colOf(card.type, card.statusKey)),
+      reload,
     })
   }
   reload()
