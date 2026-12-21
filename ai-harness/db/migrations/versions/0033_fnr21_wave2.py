@@ -97,7 +97,7 @@ def _simplify_type_flow(conn, type_key: str, todo_col_id: str) -> None:
     ).first()
     if fv is None:
         return
-    old_fv_id, old_ver, created_by = str(fv[0]), int(fv[1]), fv[2]
+    old_fv_id, created_by = str(fv[0]), fv[2]
 
     statuses = (
         conn.execute(
@@ -143,6 +143,12 @@ def _simplify_type_flow(conn, type_key: str, todo_col_id: str) -> None:
         else ({"qa_ready"} if type_key == "bug" else set())
     )
     new_fv_id = str(uuid.uuid4())
+    # Новая версия = max по ВСЕМ версиям типа + 1: неопубликованные черновики
+    # (is_published=false) тоже занимают номер по uq_flow_version.
+    next_ver = conn.execute(
+        sa.text("SELECT coalesce(max(version), 0) + 1 FROM flow_version WHERE task_type_id = :t"),
+        {"t": tt_id},
+    ).scalar_one()
     conn.execute(
         sa.text(
             "UPDATE flow_version SET is_current = false "
@@ -156,7 +162,7 @@ def _simplify_type_flow(conn, type_key: str, todo_col_id: str) -> None:
             "is_published, created_by) "
             "VALUES (:id, :t, :v, true, true, :cb)"
         ),
-        {"id": new_fv_id, "t": tt_id, "v": old_ver + 1, "cb": created_by},
+        {"id": new_fv_id, "t": tt_id, "v": next_ver, "cb": created_by},
     )
 
     pos = 0
