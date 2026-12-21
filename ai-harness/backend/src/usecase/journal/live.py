@@ -150,3 +150,36 @@ async def log_after(session: AsyncSession, run_id, after_seq: int) -> list[dict]
         .all()
     )
     return [{"seq": r.seq, "kind": r.kind, "text": r.text} for r in rows]
+
+
+async def checklists_snapshot(session: AsyncSession, task_id) -> dict[str, list[dict]]:
+    """Снапшот всех чеклистов задачи для SSE-стрима карточки (FNR-21 FR-1.3)."""
+    from repository.models import Checklist, ChecklistItem
+
+    rows = (
+        await session.execute(
+            sa.select(
+                Checklist.kind,
+                ChecklistItem.position,
+                ChecklistItem.kind,
+                ChecklistItem.text,
+                ChecklistItem.status,
+                ChecklistItem.level,
+            )
+            .join(ChecklistItem, ChecklistItem.checklist_id == Checklist.id)
+            .where(Checklist.task_id == task_id)
+            .order_by(Checklist.kind, ChecklistItem.position)
+        )
+    ).all()
+    out: dict[str, list[dict]] = {}
+    for c_kind, pos, i_kind, text, status, level in rows:
+        out.setdefault(c_kind, []).append(
+            {
+                "position": pos,
+                "kind": i_kind,
+                "text": text,
+                "status": status,
+                "level": level,
+            }
+        )
+    return out

@@ -10,7 +10,7 @@ import { FLOW_TYPES } from '../shared'
 export function AgentsAndMatrix() {
   const [agents, setAgents] = useState<{ id: string; name: string; role: string; connectionId: string; isPreset: boolean; model: string; allowedTools: string[]; mcpServers: Record<string, unknown> | null; agentDir: string; skills: string[] }[]>([])
   const [users, setUsers] = useState<{ id: string; name: string; userType: string }[]>([])
-  const [editor, setEditor] = useState<{ id?: string; name: string; conn: string; tools: string; mcpJson: string; agentDir: string; skills: string[] } | null>(null)
+  const [editor, setEditor] = useState<{ id?: string; name: string; conn: string; model: string; tools: string; mcpJson: string; agentDir: string; skills: string[] } | null>(null)
   // инструменты реестра — скиллы и команды: этап конвейера (/fnr-*) — команда,
   // она вызывается в начале прогона так же, как скилл
   const [regSkills, setRegSkills] = useState<{ name: string; status: string; kind: string }[]>([])
@@ -48,6 +48,7 @@ export function AgentsAndMatrix() {
     }
     const payload = { name: editor.name,
       connectionId: editor.conn,
+      model: editor.model.trim(),
       allowedTools: editor.tools.split(/[\s,]+/).filter(Boolean),
       mcpServers: mcp, agentDir: editor.agentDir.trim(), skills: editor.skills }
     const res = editor.id
@@ -67,7 +68,7 @@ export function AgentsAndMatrix() {
         <div className="q-sec" style={{ margin: 0 }}>Пользователи-агенты</div>
         <span className="sp" />
         <button className="btn primary small" onClick={() => setEditor({
-          name: '', conn: '',
+          name: '', conn: '', model: '',
           tools: '', mcpJson: '', agentDir: '', skills: [] })}>＋ Агент</button>
       </div>
       <div className="agents-grid">
@@ -78,7 +79,7 @@ export function AgentsAndMatrix() {
               <b>{a.name}</b>
               {a.isPreset && <span className="mini-chip">предустановленный</span>}
               <span className="sp" />
-              <button className="link" style={{ fontSize: 12 }} onClick={() => setEditor({ id: a.id, name: a.name, conn: a.connectionId ?? '', tools: (a.allowedTools ?? []).join(', '), mcpJson: a.mcpServers ? JSON.stringify(a.mcpServers, null, 2) : '', agentDir: a.agentDir ?? '', skills: a.skills ?? [] })}>править</button>
+              <button className="link" style={{ fontSize: 12 }} onClick={() => setEditor({ id: a.id, name: a.name, conn: a.connectionId ?? '', model: a.model ?? '', tools: (a.allowedTools ?? []).join(', '), mcpJson: a.mcpServers ? JSON.stringify(a.mcpServers, null, 2) : '', agentDir: a.agentDir ?? '', skills: a.skills ?? [] })}>править</button>
               <span className="muted">·</span>
               <button className="link" style={{ fontSize: 12 }} onClick={() => void clone(a.id)}>клонировать</button>
               <span className="muted">·</span>
@@ -102,13 +103,17 @@ export function AgentsAndMatrix() {
           <div className="ag-fields">
             <div className="f-field"><label>Название</label>
               <input value={editor.name} onChange={(e) => setEditor({ ...editor, name: e.target.value })} /></div>
-            <div className="f-field"><label>Модель прогона (из подключения — нередактируемо)</label>
-              <input disabled value={(conns.find((c) => c.id === editor.conn) ?? conns.find((c) => c.isActive))?.model ?? ''} placeholder="выберите подключение" /></div>
+            <div className="f-field"><label>Модель прогона (переопределение поверх подключения; пусто — модель подключения)</label>
+              <input
+                value={editor.model}
+                placeholder={`по умолчанию: ${(conns.find((c) => c.id === editor.conn) ?? conns.find((c) => c.isActive))?.model ?? 'из подключения'}`}
+                onChange={(e) => setEditor({ ...editor, model: e.target.value })}
+              /></div>
             <div className="f-field"><label>Подключение (провайдер) — чей токен и адрес использует агент; пусто — глобальное активное</label>
-              <select value={editor.conn} onChange={(e) => setEditor({ ...editor, conn: e.target.value })}>
+              <select value={editor.conn} onChange={(e) => setEditor({ ...editor, conn: e.target.value, model: '' })}>
                 <option value="">Глобальное активное</option>
                 {conns.map((c) => (
-                  <option key={c.id} value={c.id}>{c.name} · {c.protocol}{c.isActive ? ' · активное' : ''}</option>
+                  <option key={c.id} value={c.id}>{c.name} · {c.protocol} · {c.model}{c.isActive ? ' · активное' : ''}</option>
                 ))}
               </select></div>
             <div className="f-field"><label>Инструменты через запятую (пусто — стандартный набор: Read, Grep, Glob, Edit, Write, Bash)</label>

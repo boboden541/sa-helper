@@ -7,9 +7,22 @@ from repository.models import AppSetting
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _DEFAULTS = {
-    "daemon.tick_seconds": "30",
+    # FNR-21 FR-9: быстрый тик (5 с вместо 30 с) снижает паразитные простои между этапами
+    "daemon.tick_seconds": "5",
     "daemon.timeout_start_seconds": "300",
     "daemon.timeout_work_seconds": "1800",
+    # FNR-21 FR-6.4: idle-таймаут тишины модели между сообщениями после init
+    "daemon.timeout_turn_idle_seconds": "240",
+    # FNR-21 FR-4.2: потолок длительности одной Bash-команды (мс → BASH_*_TIMEOUT_MS)
+    "daemon.command_timeout_seconds": "300",
+    # FNR-21 FR-2: параметры умного --resume (TTL часов, макс. повторов одной сессии,
+    # порог контекста в токенах, выше которого стартуем свежую сессию)
+    "daemon.resume_ttl_hours": "24",
+    "daemon.max_resumes_per_session": "3",
+    "daemon.resume_max_context_tokens": "90000",
+    # FNR-21 FR-3.3: строгость гейта claims (strict | auto | warn | off;
+    # auto = strict для analyse_task, warn для остальных типов)
+    "daemon.claims_policy": "strict",
     "daemon.max_attempts": "3",
     "daemon.retry_pauses_minutes": "1,5,15",
     # лимит ходов SDK на прогон (замысел 5867e2a; до 30.10.2026 ключ

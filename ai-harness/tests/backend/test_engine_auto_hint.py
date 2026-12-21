@@ -130,16 +130,16 @@ async def test_runner_agent_refusal_unchanged_for_agent_edge(_test_db):
         assert d.reason == "Переход недоступен агенту: исполнитель ребра — human"
         assert "автозеркало" not in d.reason
 
-        # (б) common_task todo→in_progress — runner=agent (common_task.yaml:53):
-        # отказ больше не runner_agent — гейт чеклиста разработчика
+        # (б) common_task in_progress→in_review — runner=agent (FNR-21 FR-1):
+        # отказ не runner_agent, а гейт чеклиста разработчика
         task = await create_task(session, actor, _inp(type_key="common_task", title="Задача"))
-        await _to_status(session, task.code, "todo")
+        await _to_status(session, task.code, "in_progress")
         task_graph = await _graph_for(session, task)
         d = check_edge(
             task_graph,
-            "todo",
             "in_progress",
-            Subject(kind="agent", assigned_statuses=frozenset({"todo"})),
+            "in_review",
+            Subject(kind="agent", assigned_statuses=frozenset({"in_progress"})),
             GateData(),
         )
         assert not d.allowed

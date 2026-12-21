@@ -38,6 +38,24 @@ class ProjectInput:
     path: str
     base_branch: str = "main"
     description: str | None = None
+    command_policy_mode: str | None = None
+
+
+_VALID_POLICY_MODES = {"auto", "interactive", "enforce", "off"}
+
+
+def _clean_policy_mode(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    val = str(raw).strip().lower()
+    if not val:
+        return None
+    if val not in _VALID_POLICY_MODES:
+        raise DomainError(
+            "Режим политики команд: auto, interactive, enforce, off или пусто (глобальный)",
+            field="commandPolicyMode",
+        )
+    return val
 
 
 def prepare_path(path: str) -> str:
@@ -126,6 +144,7 @@ async def create_project(session: AsyncSession, data: ProjectInput) -> Project:
         path=data.path,
         base_branch=data.base_branch or "main",
         description=data.description,
+        command_policy_mode=_clean_policy_mode(data.command_policy_mode),
     )
     session.add(project)
     await session.commit()
@@ -153,6 +172,8 @@ async def update_project(session: AsyncSession, project_id: uuid.UUID, fields: d
         project.description = fields["description"]
     if "baseBranch" in fields and fields["baseBranch"]:
         project.base_branch = fields["baseBranch"]
+    if "commandPolicyMode" in fields:
+        project.command_policy_mode = _clean_policy_mode(fields["commandPolicyMode"])
     await session.commit()
     return project
 
@@ -223,6 +244,9 @@ async def set_paused(
                 )
             )
         ).scalar_one()
+    from infrastructure.wakeup import notify_daemon
+
+    await notify_daemon(session, f"project_pause:{project.mnemonic}:{paused}")
     await record_and_commit(
         session,
         actor_id,

@@ -43,10 +43,10 @@ async def test_transition_unknown_edge_400(client):
 async def test_transition_gate_denial_200_applied_false(client, session):
     """Гейт не пускает: HTTP 200, applied=false, человекочитаемая причина."""
     code = await _mk_task(client)
-    await _status(session, code, "todo")
+    await _status(session, code, "in_progress")
     r = await client.post(
         f"/api/v1/tasks/{code}/transitions",
-        json={"to": "in_progress", "comment": "тестовый переход"},
+        json={"to": "in_review", "comment": "тестовый переход"},
     )
     assert r.status_code == 200
     body = r.json()

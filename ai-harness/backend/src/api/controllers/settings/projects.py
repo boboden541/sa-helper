@@ -25,6 +25,7 @@ class ProjectIn(BaseModel):
     path: str | None = None
     baseBranch: str | None = None
     description: str | None = None
+    commandPolicyMode: str | None = None
     model_config = ConfigDict(extra="forbid")
 
 
@@ -85,6 +86,7 @@ async def projects_list(
             "pauseReason": p.pause_reason,
             "pathStatus": p.path_status,
             "pathDetail": p.path_detail,
+            "commandPolicyMode": getattr(p, "command_policy_mode", None) or "",
         }
         for p, author_name in rows
     ]
@@ -105,6 +107,7 @@ async def projects_create(
                 path=payload.path or "",
                 base_branch=payload.baseBranch or "main",
                 description=payload.description,
+                command_policy_mode=payload.commandPolicyMode,
             ),
         )
     except DomainError as err:
@@ -122,7 +125,7 @@ async def projects_update(
 
     try:
         await projects_uc.update_project(
-            session, uuid_or_400(project_id), payload.model_dump(exclude_none=True)
+            session, uuid_or_400(project_id), payload.model_dump(exclude_unset=True)
         )
     except DomainError as err:
         raise ApiError(400, err.message)

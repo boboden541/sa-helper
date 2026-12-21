@@ -64,6 +64,7 @@ class GateData:
     # утверждения последнего отчёта с битыми ссылками, открытые неизвестности
     failed_checks: tuple[tuple[str, str], ...] = ()  # (check, title)
     mismatched_claims: int = 0
+    claims_enforced: bool = True  # FNR-21 FR-3.3: strict vs warn-режим claims
     open_unknowns: int = 0
     # образцы открытых неизвестностей «id: текст» — в причине отказа агенту
     # (число без записей нельзя было закрыть: полный текст для хэша агент
@@ -198,7 +199,7 @@ def check_edge(
                 f"{names} — исправь и запусти harness_check перед переходом",
                 code=CHECK_FAILED,
             )
-        if gates.mismatched_claims:
+        if gates.mismatched_claims and gates.claims_enforced:
             plural = "утверждения" if gates.mismatched_claims % 10 in (2, 3, 4) else "утверждений"
             return Decision(
                 False,
@@ -306,7 +307,13 @@ def _check_gates(
                 False, _reason_checklist_not_created(dst.checklist_gate), code=CHECKLIST_NOT_CREATED
             )
 
-    if forward and edge.runner != "auto" and dst.key == "in_review" and dst.checklist_gate:
+    if (
+        forward
+        and edge.runner != "auto"
+        and dst.key == "in_review"
+        and dst.checklist_gate
+        and graph.status("review_ready") is not None
+    ):
         state = state_of(dst.checklist_gate)
         if not state.exists or state.total == 0:
             return Decision(

@@ -25,6 +25,8 @@ export function renderMarkdown(md: string): string {
   let inList: 'ul' | 'ol' | null = null
   let inQuote = false
   let inCode = false
+  let codeLang = ''
+  let codeLines: string[] = []
   let tableBuffer: string[] = []
 
   const inline = (s: string): string => s
@@ -42,6 +44,17 @@ export function renderMarkdown(md: string): string {
       const u = safeUrl(raw)
       return u ? `<a href="${u}">${text}</a>` : text
     })
+
+  const flushCode = () => {
+    const safeLang = codeLang.replace(/[^a-zA-Z0-9_+-]/g, '').slice(0, 24)
+    const label = safeLang || 'code'
+    out.push(
+      `<div class="md-codeblock"><div class="md-code-head"><span>${label}</span></div>`
+      + `<pre><code class="lang-${label}">${codeLines.join('\n')}</code></pre></div>`,
+    )
+    codeLines = []
+    codeLang = ''
+  }
 
   const flushTable = () => {
     if (!tableBuffer.length) return
@@ -61,13 +74,20 @@ export function renderMarkdown(md: string): string {
   }
 
   for (const line of lines) {
-    if (line.trim().startsWith('```')) {
+    const trimmed = line.trim()
+    if (trimmed.startsWith('```')) {
       flushTable(); closeLists()
-      out.push(inCode ? '</code></pre>' : '<pre><code>')
-      inCode = !inCode
+      if (inCode) {
+        flushCode()
+        inCode = false
+      } else {
+        codeLang = trimmed.slice(3).trim()
+        codeLines = []
+        inCode = true
+      }
       continue
     }
-    if (inCode) { out.push(line); continue }
+    if (inCode) { codeLines.push(line); continue }
     if (/^\s*\|.+\|\s*$/.test(line)) { tableBuffer.push(line.trim().slice(1, -1)); continue }
     flushTable()
     const heading = line.match(/^(#{1,5})\s+(.*)$/)
@@ -91,9 +111,9 @@ export function renderMarkdown(md: string): string {
       continue
     }
     closeLists()
-    if (line.trim()) out.push(`<p>${inline(line)}</p>`)
+    if (trimmed) out.push(`<p>${inline(line)}</p>`)
   }
   flushTable(); closeLists()
-  if (inCode) out.push('</code></pre>')
+  if (inCode) flushCode()
   return out.join('\n')
 }

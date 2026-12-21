@@ -119,7 +119,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-harness}:${POSTGRES_PASSWORD:-harness}@postgres:5432/${POSTGRES_DB:-ai_harness}
-      DAEMON_TICK_SECONDS: ${DAEMON_TICK_SECONDS:-30}
+      DAEMON_TICK_SECONDS: ${DAEMON_TICK_SECONDS:-5}
       # профиль песка (FNR_18 4.3.2): fake-агенты — переменная из env песка
       DAEMON_FAKE_RUNNER: ${DAEMON_FAKE_RUNNER:-}
       AI_HARNESS_TOKEN_KEY: ${AI_HARNESS_TOKEN_KEY:-}

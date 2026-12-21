@@ -117,22 +117,16 @@ DEFAULT_MATRIX = {
         ("in_testing", "Тестировщик", "parallel"),
     ],
     "common_task": [
-        ("todo", "Планировщик", "replacement"),
         ("in_progress", "Разработчик", "replacement"),
-        ("review_ready", "Ревьюер-подготовщик", "replacement"),
         ("in_review", "Ревьюер", "parallel"),
         ("in_review", "Ревьюер-критик", "parallel"),
-        ("qa_ready", "Тестировщик-подготовщик", "replacement"),
         ("in_testing", "Тестировщик", "replacement"),
     ],
     "qa_task": [
-        ("todo", "Тестировщик-подготовщик", "replacement"),
         ("in_testing", "Тестировщик", "replacement"),
     ],
     "bug": [
-        ("todo", "Планировщик", "replacement"),
         ("in_progress", "Разработчик", "replacement"),
-        ("qa_ready", "Тестировщик-подготовщик", "replacement"),
         ("in_testing", "Тестировщик", "replacement"),
     ],
     # FNR Pipeline: каждый этап — свой агент; на approve агентов нет —
@@ -278,7 +272,7 @@ async def seed() -> None:
 
         # Настройки автомата по умолчанию (ФТ-ah-33…36, ФТ-ah-44)
         defaults = {
-            "daemon.tick_seconds": "30",
+            "daemon.tick_seconds": "5",
             "daemon.timeout_start_seconds": "300",
             "daemon.timeout_work_seconds": "1800",
             "daemon.max_attempts": "3",

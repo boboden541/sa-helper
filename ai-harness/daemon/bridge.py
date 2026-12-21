@@ -35,26 +35,40 @@ BRIDGE_CONTAINER = os.getenv("BRIDGE_CONTAINER", "ai-harness-litellm")
 LIVE_DB = os.getenv("DAEMON_LIVE_DB", "ai_harness")
 
 
-def render_config(rows: list[tuple[str, str, str, str]]) -> str:
+def bridge_model_name(conn_id: str, model: str, *, is_default: bool = True) -> str:
+    """Имя маршрута в LiteLLM: для базовой модели подключения — `har-<id8>`,
+    для дополнительных моделей (fast_model или override в профиле агента) —
+    `har-<id8>-<sha256[:6]>` (FNR-21 FR-7)."""
+    base = f"{MODEL_PREFIX}{str(conn_id)[:8]}"
+    if is_default or not model:
+        return base
+    suffix = hashlib.sha256(model.encode("utf-8")).hexdigest()[:6]
+    return f"{base}-{suffix}"
+
+
+def render_config(rows: list[tuple]) -> str:
     """config.yaml сайдкара. JSON — валидный YAML (без зависимости pyyaml).
 
-    model_name = har-<id8> — точное имя, SDK присылает его в ANTHROPIC_MODEL;
-    openai/<model> — целевая модель; drop_params не роняет запрос на
-    антропик-специфичных параметрах SDK (thinking и пр.).
+    Принимает 4-кортежи `(cid, url, model, token)` (маршрут `har-<id8>`) или
+    5-кортежи `(cid, url, model, token, route_name)` для дополнительных моделей
+    (fast_model / ролевой override модели, FNR-21 FR-7).
     api_base без хвостового слэша; use_chat_completions_url_for_anthropic_
-    messages — переводчик /v1/messages этой версии LiteLLM по умолчанию уходит
-    в OpenAI Responses API (/responses), которого у Google AI Studio нет (404):
-    флаг возвращает путь на chat/completions (живой разбор 09.11.2026).
-    additional_drop_params в litellm_params КАЖДОЙ модели: адаптер /v1/messages
-    этой версии выводит prompt_cache_key из metadata.user_id и жёстко
-    подставляет его в chat/completions (transformation.py:1034, мимо
-    drop_params) — провайдеры вида Google AI Studio отвечают 400 «Unknown
-    name prompt_cache_key»; срез работает только на уровне модели (глобальный
-    ключ не действует — живой разбор 18.12, СТ FNR-19 4.2.2)."""
-    doc = {
-        "model_list": [
+    messages возвращает путь на chat/completions; additional_drop_params режет
+    prompt_cache_key на уровне модели (СТ FNR-19 4.2.2)."""
+    model_list = []
+    seen_names: set[str] = set()
+    for row in rows:
+        if len(row) == 5:
+            cid, url, model, token, route_name = row
+        else:
+            cid, url, model, token = row
+            route_name = bridge_model_name(cid, model, is_default=True)
+        if route_name in seen_names:
+            continue
+        seen_names.add(route_name)
+        model_list.append(
             {
-                "model_name": f"{MODEL_PREFIX}{cid[:8]}",
+                "model_name": route_name,
                 "litellm_params": {
                     "model": f"openai/{model}",
                     "api_base": (url or "").rstrip("/"),
@@ -62,8 +76,9 @@ def render_config(rows: list[tuple[str, str, str, str]]) -> str:
                     "additional_drop_params": ["prompt_cache_key"],
                 },
             }
-            for cid, url, model, token in rows
-        ],
+        )
+    doc = {
+        "model_list": model_list,
         "litellm_settings": {
             "drop_params": True,
             "use_chat_completions_url_for_anthropic_messages": True,
@@ -73,18 +88,11 @@ def render_config(rows: list[tuple[str, str, str, str]]) -> str:
 
 
 async def sync_bridge(session: AsyncSession) -> str | None:
-    """Рендер config.yaml по openai-подключениям; при изменении — рестарт
-    сайдкара. Возвращает 'rendered', если конфиг перезаписан, иначе None.
+    """Рендер config.yaml по openai-подключениям (включая fast_model и
+    переопределения моделей в профилях агентов, FNR-21 FR-7); при изменении —
+    рестарт сайдкара. Возвращает 'rendered', если конфиг перезаписан, иначе None.
 
-    Хэш в app_setting обновляется ТОЛЬКО после успешного рестарта: упавший
-    рестарт оставит хэш старым — следующий тик повторит (сайдкар жив, конфиг
-    свежий на диске, но процесс не перечитал).
-
-    ТОЛЬКО ЖИВАЯ БАЗА (FNR_18, инцидент 13.12: веточный/песочный демон —
-    python-процесс с env песка или наследованным env тестировщика — своим
-    bridge-тиком рестартовал ЖИВОЙ сайдкар ai-harness-litellm, гася сессии
-    живого конвейера). Веточные и песочные демоны (их БД != ai_harness)
-    синхронизацию моста не выполняют вовсе."""
+    ТОЛЬКО ЖИВАЯ БАЗА (FNR_18)."""
     dbname = (await session.execute(sa.text("SELECT current_database()"))).scalar_one()
     if dbname != LIVE_DB:
         return None
@@ -93,16 +101,49 @@ async def sync_bridge(session: AsyncSession) -> str | None:
         .scalars()
         .all()
     )
+    from repository.models import AgentProfile
     from usecase.settings.connections import get_decrypted_token
 
-    rows = []
+    active_conn = (
+        await session.execute(sa.select(Connection).where(Connection.is_active.is_(True)).limit(1))
+    ).scalar_one_or_none()
+    active_id = str(active_conn.id) if active_conn else None
+
+    # собираем ролевые override-модели агентов, ссылающихся на openai-подключения
+    extra_by_conn: dict[str, set[str]] = {}
+    profiles = (
+        await session.execute(
+            sa.select(AgentProfile.connection_id, AgentProfile.model).where(
+                AgentProfile.model.is_not(None)
+            )
+        )
+    ).all()
+    for p_cid, p_model in profiles:
+        m = (p_model or "").strip()
+        if not m:
+            continue
+        target_cid = str(p_cid) if p_cid else active_id
+        if target_cid:
+            extra_by_conn.setdefault(target_cid, set()).add(m)
+
+    rows: list[tuple] = []
     for c in conns:
         try:
             token = await get_decrypted_token(session, c)
         except Exception as err:  # noqa: BLE001 — один битый токен не роняет мост
             log.warning("мост LiteLLM: нечитаемый токен подключения %s (%s)", c.name, err)
             continue
-        rows.append((str(c.id), c.url or "", c.model or "", token))
+        cid = str(c.id)
+        base_model = (c.model or "").strip()
+        rows.append((cid, c.url or "", base_model, token, bridge_model_name(cid, base_model)))
+        extras = set(extra_by_conn.get(cid, set()))
+        fast = (getattr(c, "fast_model", None) or "").strip()
+        if fast and fast != base_model:
+            extras.add(fast)
+        for m in sorted(extras):
+            if m and m != base_model:
+                route = bridge_model_name(cid, m, is_default=False)
+                rows.append((cid, c.url or "", m, token, route))
     rendered = render_config(rows)
     digest = hashlib.sha256(rendered.encode()).hexdigest()
     stored = (

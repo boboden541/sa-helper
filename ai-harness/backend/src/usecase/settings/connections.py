@@ -26,6 +26,24 @@ from repository.models import Connection, ProviderPreset
 REQUIRED = ("name", "url", "model", "token")
 
 
+def _clean_context_window(raw) -> int:
+    if raw is None or raw == "":
+        return 200000
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        raise DomainError(
+            "Окно контекста: целое число токенов (4096–2000000)",
+            field="contextWindowTokens",
+        )
+    if not (4096 <= val <= 2_000_000):
+        raise DomainError(
+            "Окно контекста: допустимый диапазон 4096–2000000 токенов",
+            field="contextWindowTokens",
+        )
+    return val
+
+
 async def create_connection(session: AsyncSession, data: dict) -> Connection:
     for field in REQUIRED:
         if not data.get(field):
@@ -41,11 +59,16 @@ async def create_connection(session: AsyncSession, data: dict) -> Connection:
     ).scalar_one():
         raise DomainError(f"Подключение с именем {data['name']!r} уже есть", field="name")
 
+    fast_model = (data.get("fast_model") or "").strip()[:128] or None
+    ctx_window = _clean_context_window(data.get("context_window_tokens"))
+
     conn = Connection(
         name=data["name"],
         protocol=data["protocol"],
         url=data["url"],
         model=data["model"],
+        fast_model=fast_model,
+        context_window_tokens=ctx_window,
         token_encrypted=encrypt_token(_crypto_key(), data["token"]),
         token_tail=token_mask(data["token"]),
         check_status="unchecked",
@@ -64,6 +87,10 @@ async def update_connection(
     for field in ("name", "url", "model", "protocol"):
         if field in fields and fields[field]:
             setattr(conn, field, fields[field])
+    if "fast_model" in fields:
+        conn.fast_model = (fields["fast_model"] or "").strip()[:128] or None
+    if "context_window_tokens" in fields and fields["context_window_tokens"] is not None:
+        conn.context_window_tokens = _clean_context_window(fields["context_window_tokens"])
     if fields.get("token"):
         conn.token_encrypted = encrypt_token(_crypto_key(), fields["token"])
         conn.token_tail = token_mask(fields["token"])

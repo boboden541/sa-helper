@@ -144,6 +144,9 @@ async def pause(session: AsyncSession, actor: User, *, paused: bool, reason: str
                 .where(TaskRun.finished_at.is_(None), User.is_chat_bot.is_(False))
             )
         ).scalar_one()
+    from infrastructure.wakeup import notify_daemon
+
+    await notify_daemon(session, f"pipeline_pause:{val}")
     await record_and_commit(
         session,
         actor.id,

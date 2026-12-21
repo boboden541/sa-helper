@@ -1,21 +1,16 @@
-"""Узел протокола моста: стриминг-прокси SDK → LiteLLM с учётом расхода
-(СТ FNR-19 4.2.2, «ветка собственного протокола моста»).
+"""Узел протокола моста: стриминг-прокси SDK → LiteLLM / Anthropic с учётом расхода
+(СТ FNR-19 4.2.2 + FNR-21 FR-6.1).
 
-SDK-процесс прогона (claude-code CLI) ходит в LiteLLM-сайдкар напрямую, и
-расход доходит до учёта только в ResultMessage при штатном завершении:
-провайдеры через chat/completions отдают usage в финальном чанке стрима,
-LiteLLM переносит его в финальный message_delta SSE, но claude-agent-sdk в
-промежуточных сообщениях несёт заглушку с нулями — обрыв прогона остаётся с
-нулевым расходом (38% прогонов живой базы невидимы по токенам, замер
-15.12.2026). Хуки колбэков LiteLLM на gateway-маршруте /v1/messages не
-вызываются (проверено живым прогоном 17.12 против 1.108.0) — поэтому узел
-протокола наш: прокси принимает трафик SDK на /v1/*, передаёт сайдкару
-без изменений и в хвосте стрима /v1/messages снимает usage финального
-message_delta, сразу наращивая task_run по session_id прогона. Учёт
-переживает обрыв сессии; провайдер не сообщил расход — отчёта нет
-(неизвестность учёта, а не ноль, СТ 4.2.2.2 п.4). Рестарт backend рвёт
-in-flight стримы — та же плановая цена, что у рестарта сайдкара (docstring
-daemon/bridge.py).
+Прокси принимает трафик SDK на:
+- `/v1/{path}` (OpenAI-подключения через LiteLLM-сайдкар),
+- `/v1/anthropic/{conn_id}/{path}` (Anthropic-подключения напрямую к upstream-URL
+  подключения, без раскрытия API-ключа провайдера процессу SDK).
+
+На каждом запросе `/messages` снимается usage как из `message_start` (нативный
+Anthropic-стрим несёт input/cache именно там), так и из `message_delta` (и из
+обычного JSON-ответа без стриминга), сразу пополняя `task_run` (`input_tokens`,
+`output_tokens`, `cache_tokens` и `last_context_tokens` последнего хода) по
+`session_id` (или `X-Harness-Run-Id`). Учёт переживает любой обрыв сессии.
 """
 
 from __future__ import annotations
@@ -23,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import uuid
 
 import httpx
 import sqlalchemy as sa
@@ -40,7 +36,14 @@ _USAGE_KEYS = (
     "cache_read_input_tokens",
     "cache_creation_input_tokens",
 )
-_FORWARDED_HEADERS = ("authorization", "x-api-key", "content-type", "accept", "anthropic-version")
+_FORWARDED_HEADERS = (
+    "authorization",
+    "x-api-key",
+    "content-type",
+    "accept",
+    "anthropic-version",
+    "anthropic-beta",
+)
 
 
 def _master_key() -> str:
@@ -105,103 +108,178 @@ def _strip_prompt_cache_key(body: bytes) -> bytes | None:
     return None
 
 
+def _extract_usage_dict(usage: object) -> dict[str, int] | None:
+    if not isinstance(usage, dict):
+        return None
+    found = {key: int(usage.get(key) or 0) for key in _USAGE_KEYS}
+    if any(found.values()):
+        return found
+    return None
+
+
 class _SSETail:
-    """Разбор SSE на лету: usage последнего полного message_delta в буфере
-    (литермовские дельты кумулятивны — берём максимум по ключам)."""
+    """Разбор SSE на лету (message_start + message_delta) и фолбэк на JSON-тело:
+    берём максимум по каждому ключу usage внутри одного запроса."""
 
     def __init__(self) -> None:
         self._buf = b""
+        self._raw = bytearray()
+        self._saw_sse = False
 
     def feed(self, chunk: bytes, acc: dict[str, int]) -> None:
         self._buf += chunk
-        while b"\n\n" in self._buf:
-            event, self._buf = self._buf.split(b"\n\n", 1)
+        if not self._saw_sse and len(self._raw) < 262_144:
+            self._raw.extend(chunk[: 262_144 - len(self._raw)])
+        while b"\n\n" in self._buf or b"\r\n\r\n" in self._buf:
+            sep = b"\r\n\r\n" if b"\r\n\r\n" in self._buf and (
+                b"\n\n" not in self._buf or self._buf.index(b"\r\n\r\n") < self._buf.index(b"\n\n")
+            ) else b"\n\n"
+            event, self._buf = self._buf.split(sep, 1)
+            self._saw_sse = True
             found = _event_usage(event)
             if found:
                 for key in _USAGE_KEYS:
                     acc[key] = max(acc.get(key, 0), found.get(key, 0))
 
+    def finalize(self, acc: dict[str, int]) -> None:
+        """Разбор остатка буфера или не-стримингового JSON-ответа."""
+        if self._buf.strip():
+            found = _event_usage(self._buf)
+            if found:
+                for key in _USAGE_KEYS:
+                    acc[key] = max(acc.get(key, 0), found.get(key, 0))
+        if not self._saw_sse and not any(acc.values()) and self._raw:
+            try:
+                payload = json.loads(self._raw)
+            except ValueError:
+                return
+            if isinstance(payload, dict):
+                found = _extract_usage_dict(payload.get("usage"))
+                if found:
+                    for key in _USAGE_KEYS:
+                        acc[key] = max(acc.get(key, 0), found.get(key, 0))
+
 
 def _event_usage(event: bytes) -> dict[str, int] | None:
+    """Извлекает usage из SSE-события: message_start (Anthropic input/cache)
+    или message_delta (output и кумулятивный usage LiteLLM)."""
+    best: dict[str, int] | None = None
     for line in event.split(b"\n"):
+        line = line.rstrip(b"\r")
         if not line.startswith(b"data:"):
             continue
         try:
             payload = json.loads(line[5:].strip())
         except ValueError:
             continue
-        if not isinstance(payload, dict) or payload.get("type") != "message_delta":
+        if not isinstance(payload, dict):
             continue
-        usage = payload.get("usage")
-        if isinstance(usage, dict) and (usage.get("input_tokens") or usage.get("output_tokens")):
-            return {key: int(usage.get(key) or 0) for key in _USAGE_KEYS}
-    return None
+        etype = payload.get("type")
+        found = None
+        if etype == "message_delta":
+            found = _extract_usage_dict(payload.get("usage"))
+        elif etype == "message_start":
+            msg = payload.get("message")
+            if isinstance(msg, dict):
+                found = _extract_usage_dict(msg.get("usage"))
+        if found:
+            if best is None:
+                best = dict(found)
+            else:
+                for key in _USAGE_KEYS:
+                    best[key] = max(best[key], found[key])
+    return best
 
 
-async def _accumulate(session_id: str, usage: dict[str, int]) -> None:
-    """Дельта хода — на task_run прогона по session_id (незакрытые только)."""
+async def _accumulate(
+    session_id: str | None, usage: dict[str, int], run_id: str | None = None
+) -> None:
+    """Дельта хода — на task_run (незакрытые только): накопительно input/output/cache
+    + заполненность контекста последнего хода (last_context_tokens)."""
     from database import get_sessionmaker
 
+    inp = usage.get("input_tokens") or 0
+    out = usage.get("output_tokens") or 0
     cache = (usage.get("cache_read_input_tokens") or 0) + (
         usage.get("cache_creation_input_tokens") or 0
     )
+    ctx_tokens = inp + cache
+    if not (inp or out or cache):
+        return
     async with get_sessionmaker()() as session:
-        await session.execute(
-            sa.text(
-                "UPDATE task_run SET input_tokens = input_tokens + :i, "
-                "output_tokens = output_tokens + :o, cache_tokens = cache_tokens + :c "
-                "WHERE session_id = :s AND finished_at IS NULL"
-            ),
-            {
-                "i": usage.get("input_tokens") or 0,
-                "o": usage.get("output_tokens") or 0,
-                "c": cache,
-                "s": session_id,
-            },
-        )
+        updated = 0
+        if run_id:
+            try:
+                rid = uuid.UUID(str(run_id))
+            except ValueError:
+                rid = None
+            if rid is not None:
+                res = await session.execute(
+                    sa.text(
+                        "UPDATE task_run SET input_tokens = input_tokens + :i, "
+                        "output_tokens = output_tokens + :o, cache_tokens = cache_tokens + :c, "
+                        "last_context_tokens = "
+                        "CASE WHEN :ctx > 0 THEN :ctx ELSE last_context_tokens END "
+                        "WHERE id = :r AND finished_at IS NULL"
+                    ),
+                    {"i": inp, "o": out, "c": cache, "ctx": ctx_tokens, "r": rid},
+                )
+                updated = res.rowcount or 0
+        if not updated and session_id:
+            await session.execute(
+                sa.text(
+                    "UPDATE task_run SET input_tokens = input_tokens + :i, "
+                    "output_tokens = output_tokens + :o, cache_tokens = cache_tokens + :c, "
+                    "last_context_tokens = "
+                    "CASE WHEN :ctx > 0 THEN :ctx ELSE last_context_tokens END "
+                    "WHERE session_id = :s AND finished_at IS NULL"
+                ),
+                {"i": inp, "o": out, "c": cache, "ctx": ctx_tokens, "s": session_id},
+            )
         await session.commit()
 
 
-@router.api_route("/v1/{path:path}", methods=["POST", "GET"], include_in_schema=False)
-async def bridge_proxy(request: Request, path: str):
-    """Прозрачный проход SDK → LiteLLM; хвост стрима /v1/messages пополняет
-    учёт расхода прогона (СТ FNR-19 4.2.2)."""
-    if _client_key(request) != _master_key():
-        return JSONResponse(
-            {"error": {"type": "authentication_error", "message": "bridge: неверный ключ"}},
-            status_code=401,
-        )
-    body = await request.body()
-    tap = path == _TAP_PATH
-    session_id = _session_from_body(body) if tap else None
-    if tap:
-        # prompt_cache_key от claude-code CLI адаптер LiteLLM копирует в
-        # chat/completions жёстко (handler.py:674, мимо drop_params) —
-        # провайдеры Google/OpenAI-совместимые его не знают и дают 400;
-        # мостовые подключения — только chat/completions, ключ им не нужен
-        stripped = _strip_prompt_cache_key(body)
-        if stripped is not None:
-            body = stripped
-    headers = {k: v for k, v in request.headers.items() if k.lower() in _FORWARDED_HEADERS}
-    url = f"{_litellm_url().rstrip('/')}/v1/{path}"
+async def _resolve_anthropic_upstream(conn_id: str) -> tuple[str, str] | None:
+    """Возвращает (url, decrypted_token) для anthropic-подключения или None."""
+    from database import get_sessionmaker
+    from repository.models import Connection
+    from usecase.settings.connections import get_decrypted_token
+
+    try:
+        cid = uuid.UUID(conn_id)
+    except ValueError:
+        return None
+    async with get_sessionmaker()() as session:
+        conn = await session.get(Connection, cid)
+        if conn is None or conn.protocol != "anthropic" or not conn.url:
+            return None
+        token = await get_decrypted_token(session, conn)
+        return conn.url.rstrip("/"), token
+
+
+async def _stream_forward(
+    request: Request,
+    upstream_url: str,
+    headers: dict[str, str],
+    body: bytes,
+    tap: bool,
+    session_id: str | None,
+    run_id: str | None,
+):
     client = httpx.AsyncClient(timeout=httpx.Timeout(1800.0, connect=10.0))
     upstream = await client.send(
-        client.build_request("POST", url, content=body, headers=headers), stream=True
+        client.build_request(request.method, upstream_url, content=body, headers=headers),
+        stream=True,
     )
     if _debug_on():
         with open("/tmp/bridge_proxy_debug.log", "a", encoding="utf-8") as fh:
             fh.write(
-                f"=== {path} status={upstream.status_code} session={session_id!r} "
-                f"ctype={upstream.headers.get('content-type')} ===\n"
+                f"=== {upstream_url} status={upstream.status_code} session={session_id!r} "
+                f"run={run_id!r} ctype={upstream.headers.get('content-type')} ===\n"
             )
             if upstream.status_code >= 400:
                 err_body = await upstream.aread()
                 fh.write("ERR BODY: " + err_body.decode("utf-8", errors="replace")[:600] + "\n")
-            try:
-                meta = json.loads(body).get("metadata")
-                fh.write("METADATA: " + json.dumps(meta, default=str)[:400] + "\n")
-            except Exception:  # noqa: BLE001 — отладка не ломает поток
-                pass
     tail = _SSETail()
     usage: dict[str, int] = {}
 
@@ -212,11 +290,18 @@ async def bridge_proxy(request: Request, path: str):
                     tail.feed(chunk, usage)
                 yield chunk
         finally:
-            if tap and session_id and (usage.get("input_tokens") or usage.get("output_tokens")):
+            if tap:
+                tail.finalize(usage)
+            if tap and (session_id or run_id) and any(usage.values()):
                 try:
-                    await _accumulate(session_id, usage)
+                    await _accumulate(session_id, usage, run_id=run_id)
                 except Exception:  # noqa: BLE001 — учёт не ломает поток
-                    log.warning("bridge: расход не учтён (session=%s)", session_id, exc_info=True)
+                    log.warning(
+                        "bridge: расход не учтён (session=%s run=%s)",
+                        session_id,
+                        run_id,
+                        exc_info=True,
+                    )
             await upstream.aclose()
             await client.aclose()
 
@@ -225,3 +310,77 @@ async def bridge_proxy(request: Request, path: str):
         status_code=upstream.status_code,
         media_type=upstream.headers.get("content-type", "application/json"),
     )
+
+
+@router.api_route(
+    "/v1/anthropic/{conn_id}/{path:path}", methods=["POST", "GET"], include_in_schema=False
+)
+async def anthropic_proxy(request: Request, conn_id: str, path: str):
+    """Прозрачный прокси SDK → Anthropic-совместимый провайдер (Anthropic, z.ai и др.)
+    с честным учётом токенов и last_context_tokens на каждом ходе (FNR-21 FR-6.1)."""
+    if _client_key(request) != _master_key():
+        return JSONResponse(
+            {"error": {"type": "authentication_error", "message": "bridge: неверный ключ"}},
+            status_code=401,
+        )
+    resolved = await _resolve_anthropic_upstream(conn_id)
+    if resolved is None:
+        return JSONResponse(
+            {"error": {"type": "not_found_error", "message": "bridge: подключение не найдено"}},
+            status_code=404,
+        )
+    base_url, token = resolved
+    body = await request.body()
+    # путь SDK может приходить как "v1/messages" или "messages" в зависимости от base_url
+    clean_path = path.lstrip("/")
+    if clean_path.startswith("v1/"):
+        clean_path = clean_path[3:]
+    tap = clean_path == _TAP_PATH
+    session_id = _session_from_body(body) if tap else None
+    run_id = request.headers.get("x-harness-run-id")
+    headers = {
+        k: v
+        for k, v in request.headers.items()
+        if k.lower() in _FORWARDED_HEADERS and k.lower() not in ("authorization", "x-api-key")
+    }
+    if token.startswith("sk-ant-api"):
+        headers["x-api-key"] = token
+    elif token.startswith("sk-ant-oat"):
+        headers["authorization"] = f"Bearer {token}"
+    else:
+        headers["x-api-key"] = token
+        headers["authorization"] = f"Bearer {token}"
+    if base_url.endswith("/v1/messages"):
+        base_url = base_url[: -len("/v1/messages")]
+    elif base_url.endswith("/v1"):
+        base_url = base_url[: -len("/v1")]
+    query = f"?{request.url.query}" if request.url.query else ""
+    upstream_url = f"{base_url}/v1/{clean_path}{query}"
+    return await _stream_forward(request, upstream_url, headers, body, tap, session_id, run_id)
+
+
+@router.api_route("/v1/{path:path}", methods=["POST", "GET"], include_in_schema=False)
+async def bridge_proxy(request: Request, path: str):
+    """Прозрачный проход SDK → LiteLLM; хвост стрима /v1/messages пополняет
+    учёт расхода прогона (СТ FNR-19 4.2.2 + FNR-21 FR-6.1)."""
+    if _client_key(request) != _master_key():
+        return JSONResponse(
+            {"error": {"type": "authentication_error", "message": "bridge: неверный ключ"}},
+            status_code=401,
+        )
+    body = await request.body()
+    tap = path == _TAP_PATH
+    session_id = _session_from_body(body) if tap else None
+    run_id = request.headers.get("x-harness-run-id")
+    if tap:
+        # prompt_cache_key от claude-code CLI адаптер LiteLLM копирует в
+        # chat/completions жёстко (handler.py:674, мимо drop_params) —
+        # провайдеры Google/OpenAI-совместимые его не знают и дают 400;
+        # мостовые подключения — только chat/completions, ключ им не нужен
+        stripped = _strip_prompt_cache_key(body)
+        if stripped is not None:
+            body = stripped
+    headers = {k: v for k, v in request.headers.items() if k.lower() in _FORWARDED_HEADERS}
+    query = f"?{request.url.query}" if request.url.query else ""
+    url = f"{_litellm_url().rstrip('/')}/v1/{path}{query}"
+    return await _stream_forward(request, url, headers, body, tap, session_id, run_id)

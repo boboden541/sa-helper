@@ -309,7 +309,14 @@ class ReportMixin:
                 # печать верификации (концепт «печать» 13.12): APPROVED/VERIFIED
                 # привязываются к дельте ветки — пока продуктовые файлы не
                 # менялись, fast-path тика проходит статусы без агентов
-                if to == "qa_ready":
+                src_st = graph.status(task.status_key)
+                dst_st = graph.status(to)
+                if to == "qa_ready" or (
+                    src_st is not None
+                    and dst_st is not None
+                    and src_st.kind == "review"
+                    and dst_st.kind == "acceptance"
+                ):
                     await self._mint_stamp_safe(session, task, "review")
                 if to == "done" and task.task_type_id:
                     await self._mint_stamp_safe(session, task, "qa")

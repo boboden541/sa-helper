@@ -12,7 +12,7 @@ import { ProjectDeleteDialog } from './ProjectDeleteDialog'
 
 export function Projects() {
   const [list, setList] = useState<ProjectInfo[]>([])
-  const [edit, setEdit] = useState<{ id?: string; name: string; mnemonic: string; path: string; baseBranch: string; description: string } | null>(null)
+  const [edit, setEdit] = useState<{ id?: string; name: string; mnemonic: string; path: string; baseBranch: string; description: string; commandPolicyMode: string } | null>(null)
   const [del, setDel] = useState<{ id: string; mnemonic: string; name: string } | null>(null)
   const [note, setNote] = useState<string | null>(null)
   const reload = () => { void api.projects().then(setList).catch((err: Error) => setNote(err.message)) }
@@ -24,9 +24,9 @@ export function Projects() {
     if (!edit) return
     const res = edit.id
       ? await fetch(`/api/v1/projects/${edit.id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: edit.name, path: edit.path, baseBranch: edit.baseBranch, description: edit.description }) })
+          body: JSON.stringify({ name: edit.name, path: edit.path, baseBranch: edit.baseBranch, description: edit.description, commandPolicyMode: edit.commandPolicyMode }) })
       : await fetch('/api/v1/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: edit.name, mnemonic: edit.mnemonic, path: edit.path, baseBranch: edit.baseBranch, description: edit.description }) })
+          body: JSON.stringify({ name: edit.name, mnemonic: edit.mnemonic, path: edit.path, baseBranch: edit.baseBranch, description: edit.description, commandPolicyMode: edit.commandPolicyMode }) })
     const body = await res.json().catch(() => ({}))
     if (!res.ok) { setNote(body.message); return }
     setNote(null); setEdit(null); reload()
@@ -35,7 +35,7 @@ export function Projects() {
   return (
     <div className="set-body">
       <div className="flow-toolbar">
-        <button className="btn primary small" onClick={() => setEdit({ name: '', mnemonic: '', path: '', baseBranch: 'main', description: '' })}>＋ Проект</button>
+        <button className="btn primary small" onClick={() => setEdit({ name: '', mnemonic: '', path: '', baseBranch: 'main', description: '', commandPolicyMode: '' })}>＋ Проект</button>
         {note && <span className="check-row err">{note}</span>}
       </div>
       {edit && (
@@ -51,6 +51,13 @@ export function Projects() {
               <input value={edit.path} onChange={(e) => setEdit({ ...edit, path: e.target.value })} /></div>
             <div className="f-field"><label>Базовая ветка</label>
               <input value={edit.baseBranch} onChange={(e) => setEdit({ ...edit, baseBranch: e.target.value })} /></div>
+            <div className="f-field"><label>Политика команд агентов (переопределение для проекта)</label>
+              <select value={edit.commandPolicyMode} onChange={(e) => setEdit({ ...edit, commandPolicyMode: e.target.value })}>
+                <option value="">Как в глобальных настройках</option>
+                <option value="auto">Auto — полная автономность (щит живого стека активен)</option>
+                <option value="interactive">Интерактивный (спрашивать ASK)</option>
+                <option value="off">Выкл (отладка)</option>
+              </select></div>
             <div className="f-field" style={{ gridColumn: '1 / -1' }}><label>Описание</label>
               <input value={edit.description} onChange={(e) => setEdit({ ...edit, description: e.target.value })} /></div>
           </div>
@@ -79,6 +86,7 @@ export function Projects() {
           <div key={p.id} className={`prov-row ${p.isArchived ? 'proj-arch' : ''} ${p.paused ? 'proj-hold' : ''}`}>
             <div className="pr-main">
               <b><span className="mono">{p.mnemonic}</span> · {p.name}
+                {p.commandPolicyMode && <span className="mini-chip" style={{ marginLeft: 6 }}>policy: {p.commandPolicyMode}</span>}
                 {pathUnavailable(p) && <span className="path-warn" title={pathTooltip(p)}> ⚠</span>}
               </b>
               <div className="muted">
@@ -88,7 +96,7 @@ export function Projects() {
               </div>
             </div>
             <div className="pr-actions">
-              <button className="btn small" onClick={() => setEdit({ id: p.id, name: p.name, mnemonic: p.mnemonic, path: p.path ?? '', baseBranch: p.baseBranch ?? 'main', description: p.description ?? '' })}>Править</button>
+              <button className="btn small" onClick={() => setEdit({ id: p.id, name: p.name, mnemonic: p.mnemonic, path: p.path ?? '', baseBranch: p.baseBranch ?? 'main', description: p.description ?? '', commandPolicyMode: p.commandPolicyMode ?? '' })}>Править</button>
               <button className="btn small" onClick={async () => {
                 const res = await fetch(`/api/v1/projects/${p.id}/archive?archived=${!p.isArchived}`, { method: 'POST' })
                 const body = await res.json().catch(() => ({}))

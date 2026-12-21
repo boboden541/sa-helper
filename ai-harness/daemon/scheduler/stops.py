@@ -53,8 +53,38 @@ class StopsMixin:
         # транзакция разметки закрывается до ожиданий выхода сопрограмм —
         # idle-in-transaction на время ожидания замораживала тики (29.10.2026)
         await session.commit()
+        await self._sync_stop_cache(session)
         stopped = await self._force_stops(session, cfg)
         return requested, stopped
+
+    async def _sync_stop_cache(self, session: AsyncSession) -> None:
+        """Обновляет in-memory кэш stop_requested_at по всем активным прогонам
+        одним пакетным SELECT (FNR-21 FR-9.2)."""
+        rids = []
+        for rid in self._active:
+            try:
+                rids.append(uuid.UUID(str(rid)))
+            except (ValueError, AttributeError, TypeError):
+                continue
+        if not rids:
+            self._stop_requested_runs = set()
+            self._stop_cache_ready = True
+            return
+        rows = (
+            (
+                await session.execute(
+                    sa.text(
+                        "SELECT id::text FROM task_run "
+                        "WHERE id = ANY(:rids) AND stop_requested_at IS NOT NULL"
+                    ),
+                    {"rids": rids},
+                )
+            )
+            .scalars()
+            .all()
+        )
+        self._stop_requested_runs = set(rows)
+        self._stop_cache_ready = True
 
     # --- фаза A: разметка зон ----------------------------------------------
 
@@ -94,6 +124,8 @@ class StopsMixin:
                 .where(TaskRun.id == run.id, TaskRun.stop_requested_at.is_(None))
                 .values(stop_requested_at=now)
             )
+            if hasattr(self, "_stop_requested_runs"):
+                self._stop_requested_runs.add(str(run.id))
             if task.id not in chronicled:
                 chronicled.add(task.id)
                 session.add(

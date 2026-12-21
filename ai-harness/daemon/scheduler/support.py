@@ -194,16 +194,22 @@ class SupportMixin:
 
     async def _provider_for(self, session, agent_id) -> dict | None:
         """Расшифрованное подключение агента (ANTHROPIC_* для раннера).
-        Расшифровка только здесь и только на момент запуска (СТ §4.4.2)."""
+        Расшифровка только здесь и только на момент запуска (СТ §4.4.2).
+        FNR-21 FR-7: поддерживает ролевое переопределение `agent_profile.model`
+        поверх подключения и отдельную `connection.fast_model` для Haiku-контура."""
         from repository.models import Connection
         from usecase.settings.connections import get_decrypted_token
 
-        conn_id = (
+        from daemon.bridge import bridge_model_name
+
+        prof = (
             await session.execute(
-                sa.text("SELECT connection_id FROM agent_profile WHERE user_id = :u"),
+                sa.text("SELECT connection_id, model FROM agent_profile WHERE user_id = :u"),
                 {"u": str(agent_id)},
             )
-        ).scalar_one_or_none()
+        ).first()
+        conn_id = prof[0] if prof else None
+        profile_model = (prof[1] or "").strip() if prof and prof[1] else ""
         conn = await session.get(Connection, conn_id) if conn_id else None
         if conn is None:  # своё подключение не задано — активное глобальное
             conn = (
@@ -213,25 +219,33 @@ class SupportMixin:
             ).scalar_one_or_none()
         if conn is None:
             return None
-        # openai-подключения идут через мост LiteLLM (Шаг 1 мультипротокола):
-        # модель маршрута har-<id8> рендерится демоном в конфиг сайдкара,
-        # ключ провайдера живёт только внутри моста. Раньше здесь был
-        # фаст-фейл (анализ 03.11.2026: без него прогон молча уходил на
-        # дефолтного провайдера) — теперь мост даёт настоящий путь.
-        if conn.protocol == "openai":
-            return {
-                "protocol": conn.protocol,
-                "url": conn.url,
-                "model": conn.model,
-                "token": await get_decrypted_token(session, conn),
-                "bridge_model": f"har-{str(conn.id)[:8]}",
-            }
-        return {
+        effective_model = profile_model or (conn.model or "")
+        fast_model = (getattr(conn, "fast_model", None) or "").strip() or effective_model
+        ctx_window = int(getattr(conn, "context_window_tokens", None) or 200000)
+        base_info = {
+            "connection_id": str(conn.id),
+            "connection_name": conn.name,
             "protocol": conn.protocol,
             "url": conn.url,
-            "model": conn.model,
+            "model": effective_model,
+            "fast_model": fast_model,
+            "context_window_tokens": ctx_window,
             "token": await get_decrypted_token(session, conn),
         }
+        if conn.protocol == "openai":
+            is_def = effective_model == (conn.model or "")
+            fast_is_def = fast_model == (conn.model or "")
+            base_info["bridge_model"] = bridge_model_name(
+                str(conn.id), effective_model, is_default=is_def
+            )
+            base_info["bridge_fast_model"] = bridge_model_name(
+                str(conn.id), fast_model, is_default=fast_is_def
+            )
+        else:
+            # FNR-21 FR-6.1: anthropic-подключения также идут через прокси учёта
+            # backend'а (/v1/anthropic/<conn_id>/*), чтобы обрыв не обнулял usage
+            base_info["proxy_anthropic"] = True
+        return base_info
 
     async def _check_interrupts(self, session) -> int:
         """Перехват человеком: прогон помечен outcome='interrupted' -> убить процесс (ФТ-ah-32).

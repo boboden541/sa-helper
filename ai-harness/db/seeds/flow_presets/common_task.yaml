@@ -1,4 +1,5 @@
-# Встроенный пресет flow: обычная задача (постановка, «Задача (type = common_task)»)
+# Встроенный пресет flow: обычная задача (FNR-21 FR-1: без этапов-подготовщиков,
+# с обязательным тестированием in_testing и живыми чеклистами в каждом рабочем этапе)
 statuses:
   - key: pending
     kind: decomposition
@@ -11,40 +12,28 @@ statuses:
     behaviors: [ensure_worktree]
     label: К работе
     alias: todo
-    stage_desc: "Декомпозиция: smart-чеклист разработки и контекст"
+    stage_desc: "Очередь к взятию в работу — демон автоматически переводит в «В работе»"
   - key: in_progress
     kind: work
     behaviors: [ensure_worktree]
     label: В работе
     alias: progress
     gate: developer
-    stage_desc: "Разработка по TDD, ведение чеклиста разработчика"
-  - key: review_ready
-    kind: review
-    behaviors: [ensure_worktree]
-    label: Готово к ревью
-    alias: review
-    stage_desc: "Ревьюер готовит чеклист проверки"
+    stage_desc: "Разработка по TDD; агент сам создаёт и закрывает живой чеклист разработчика"
   - key: in_review
     kind: review
     behaviors: [ensure_worktree]
     label: На ревью
     alias: review
     gate: reviewer
-    stage_desc: "Проверка кода и отчёт о ревью"
-  - key: qa_ready
-    kind: acceptance
-    behaviors: [ensure_worktree]
-    label: Готово к тестированию
-    alias: testing
-    stage_desc: "Формируется чеклист тестирования"
+    stage_desc: "Ревьюер составляет чеклист проверки, проверяет код и пишет отчёт о ревью"
   - key: in_testing
     kind: acceptance
     behaviors: [ensure_worktree]
     label: На тестировании
     alias: testing
     gate: tester
-    stage_desc: "Тестирование по чеклисту"
+    stage_desc: "Тестировщик составляет чеклист тестирования, проверяет задачу и пишет отчёт"
   - key: done
     kind: closed
     label: Готово
@@ -65,22 +54,16 @@ statuses:
 transitions:
   - {from: pending, to: todo, runner: human, display: "Ручное вмешательство"}
   - {from: pending, to: canceled, runner: human, display: "Ручное вмешательство"}
-  - {from: todo, to: in_progress, runner: agent, display: "автомат (демон запускает агента)"}
+  - {from: todo, to: in_progress, runner: auto_or_agent, cond_checklist: false, display: "Автоматически (взятие в работу)"}
   - {from: todo, to: canceled, runner: human, display: "Ручное вмешательство"}
   - {from: todo, to: blocked, runner: human, display: "Ручное вмешательство"}
-  - {from: in_progress, to: review_ready, runner: agent, display: "автомат"}
+  - {from: in_progress, to: in_review, runner: agent, display: "автомат"}
   - {from: in_progress, to: blocked, runner: auto_or_agent, display: "Автоматом или ручное вмешательство"}
   - {from: in_progress, to: canceled, runner: human, display: "Ручное вмешательство"}
-  - {from: review_ready, to: in_review, runner: agent, display: "автомат"}
-  - {from: review_ready, to: blocked, runner: auto_or_agent, display: "Автоматом или ручное вмешательство"}
-  - {from: review_ready, to: canceled, runner: human, display: "Ручное вмешательство"}
   - {from: in_review, to: in_progress, runner: agent, display: "автомат (возврат на доработку)", cond_artifact: true}
-  - {from: in_review, to: qa_ready, runner: agent, display: "автомат", cond_artifact: true}
+  - {from: in_review, to: in_testing, runner: agent, display: "автомат", cond_artifact: true}
   - {from: in_review, to: blocked, runner: auto_or_agent, display: "Автоматом или ручное вмешательство"}
   - {from: in_review, to: canceled, runner: human, display: "Ручное вмешательство"}
-  - {from: qa_ready, to: in_testing, runner: agent, display: "автомат"}
-  - {from: qa_ready, to: blocked, runner: auto_or_agent, display: "Автоматом или ручное вмешательство"}
-  - {from: qa_ready, to: canceled, runner: human, display: "Ручное вмешательство"}
   - {from: in_testing, to: done, runner: agent, display: "автомат (этап пройден)", cond_artifact: true}
   - {from: in_testing, to: in_progress, runner: agent, display: "автомат (возврат на доработку)", cond_artifact: true}
   - {from: in_testing, to: blocked, runner: auto_or_agent, display: "Автоматом или ручное вмешательство"}

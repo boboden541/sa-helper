@@ -24,7 +24,7 @@ async def _mk_common_task(session, actor_id, title="В полёте") -> str:
             author_tag="by_human",
         ),
     )
-    await session.execute(sa.update(Task).where(Task.code == t.code).values(status_key="qa_ready"))
+    await session.execute(sa.update(Task).where(Task.code == t.code).values(status_key="in_review"))
     await session.commit()
     return t.code
 
@@ -72,7 +72,7 @@ def _maker(_test_db):
 
 
 async def _draft_definition(
-    session, type_key="common_task", drop=("qa_ready",), double_entry=False
+    session, type_key="common_task", drop=("in_review",), double_entry=False
 ):
     """Определение из ТЕКУЩЕЙ опубликованной версии, минус выбранные статусы."""
     current = (
@@ -168,7 +168,7 @@ async def test_publish_migration_of_in_flight(session, actor_id):
     """AC-4.4.1.2: удаление статуса с задачами требует приёмник; задачи переведены,
     в хрониках миграция, уведомления сняты, журнал получил запись."""
     code = await _mk_common_task(session, actor_id)
-    statuses, transitions = await _draft_definition(session, drop=("qa_ready",))
+    statuses, transitions = await _draft_definition(session, drop=("in_review",))
     await flow_uc.save_draft(
         session, "common_task", {"statuses": statuses, "transitions": transitions}
     )
@@ -178,7 +178,7 @@ async def test_publish_migration_of_in_flight(session, actor_id):
         await flow_uc.publish(session, "common_task", who)
     assert "приёмник" in exc.value.message
 
-    fv = await flow_uc.publish(session, "common_task", who, migrations={"qa_ready": "in_testing"})
+    fv = await flow_uc.publish(session, "common_task", who, migrations={"in_review": "in_testing"})
     task = (await session.execute(sa.select(Task).where(Task.code == code))).scalar_one()
     assert task.status_key == "in_testing" and task.flow_version_id == fv.id
     mig = (

@@ -41,13 +41,16 @@ async def test_denial_codes(_test_db):
         actor = (await session.execute(sa.select(User).where(User.name == "Алексей"))).scalar_one()
         t = await create_task(session, actor, _inp())
         await _to_status(session, t.code, "todo")
+        # FNR-21 FR-1: вход в in_progress не требует предсозданного чеклиста —
+        # разработчик создаёт его сам; выход вперёд in_progress→in_review требует
+        # созданного и закрытого чеклиста разработчика
+        await apply_transition(session, actor, t.code, "in_progress")
         with pytest.raises(TD) as exc:
-            await apply_transition(session, actor, t.code, "in_progress")
+            await apply_transition(session, actor, t.code, "in_review")
         assert exc.value.code == "checklist_not_created"
         assert "не создан" in exc.value.reason
 
-        # закрытый чеклист разработчика → ребро todo→in_progress допустимо;
-        # уход вперёд требует закрытого чеклиста → checklist_not_closed
+        # незакрытый чеклист разработчика → checklist_not_closed на in_progress→in_review
         chk = Checklist(task_id=t.id, kind="developer")
         session.add(chk)
         await session.flush()
@@ -57,11 +60,8 @@ async def test_denial_codes(_test_db):
             )
         )
         await session.commit()
-        # ребро todo→in_progress теперь легально (вход в работу требует
-        # созданного чеклиста — он создан); идём дальше: in_progress→review_ready
-        await apply_transition(session, actor, t.code, "in_progress")
         with pytest.raises(TD) as exc:
-            await apply_transition(session, actor, t.code, "review_ready")
+            await apply_transition(session, actor, t.code, "in_review")
         assert exc.value.code == "checklist_not_closed"
 
         # psi_failed: вход истории в done при непройденном ПСИ

@@ -94,7 +94,7 @@ async def test_failed_check_and_broken_evidence_block_transition(_test_db, tmp_p
         report = RunReport(
             status="success",
             summary_md="готово",
-            proposed_transition={"to": "review_ready", "reason": "сделано"},
+            proposed_transition={"to": "in_review", "reason": "сделано"},
             claims=[
                 {"text": "видел", "confidence": "observed", "evidence": ["mod.py:1"]},
                 {"text": "выдумал", "confidence": "observed", "evidence": ["mod.py:77"]},
@@ -156,7 +156,7 @@ async def test_failed_check_and_broken_evidence_block_transition(_test_db, tmp_p
         fixed = RunReport(
             status="success",
             summary_md="исправлено",
-            proposed_transition={"to": "review_ready", "reason": "теперь собирается"},
+            proposed_transition={"to": "in_review", "reason": "теперь собирается"},
             claims=[{"text": "видел", "confidence": "observed", "evidence": ["mod.py:2"]}],
         )
         await daemon._after_run(task, agent, fixed, run_id2, str(tmp_path), "in_progress", cfg)
@@ -165,7 +165,7 @@ async def test_failed_check_and_broken_evidence_block_transition(_test_db, tmp_p
             await daemon._apply_report(s, task, agent, fixed, cfg, run_id2)
             await s.commit()
             task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
-            assert task.status_key == "review_ready"
+            assert task.status_key == "in_review"
             data = await load_gate_data(s, task)
             assert data.failed_checks == () and data.mismatched_claims == 0
     finally:
@@ -215,7 +215,7 @@ async def test_no_checks_file_means_no_gate(_test_db, tmp_path):
         agent = await s.get(User, agent_id)
     try:
         report = RunReport(
-            status="success", summary_md="ок", proposed_transition={"to": "review_ready"}
+            status="success", summary_md="ок", proposed_transition={"to": "in_review"}
         )
         await daemon._after_run(task, agent, report, run_id, str(tmp_path), "in_progress", cfg)
         async with maker() as s:
@@ -223,7 +223,7 @@ async def test_no_checks_file_means_no_gate(_test_db, tmp_path):
             await daemon._apply_report(s, task, agent, report, cfg, run_id)
             await s.commit()
             task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
-            assert task.status_key == "review_ready"
+            assert task.status_key == "in_review"
             assert not (await s.execute(sa.select(TaskCheck))).scalars().all()
     finally:
         async with maker() as s:

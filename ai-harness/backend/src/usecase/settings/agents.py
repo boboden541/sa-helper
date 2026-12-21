@@ -142,7 +142,12 @@ async def update_agent(session: AsyncSession, user_id: uuid.UUID, fields: dict) 
     if "role" in fields:
         profile.role = fields["role"]
     if "connection_id" in fields:
-        profile.connection_id = await _clean_connection_id(session, fields["connection_id"])
+        new_conn = await _clean_connection_id(session, fields["connection_id"])
+        # FNR-21 FR-7: смена подключения сбрасывает старый override модели,
+        # если новая модель не передана явно — защита от инцидента 09.11.2026
+        if new_conn != profile.connection_id and "model" not in fields:
+            profile.model = None
+        profile.connection_id = new_conn
     # опции раннера меняются только явно переданными ключами (пустая строка/JSON = сброс)
     runner = _clean_runner_fields(fields)
     if "skills" in fields:

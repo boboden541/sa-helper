@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from domain.model.validators import DomainError
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from repository.models import User
 from sqlalchemy.ext.asyncio import AsyncSession
 from usecase.settings import connections as conn_uc
@@ -33,8 +33,10 @@ class ConnectionIn(BaseModel):
     protocol: str | None = None
     url: str | None = None
     model: str | None = None
+    fast_model: str | None = Field(default=None, alias="fastModel")
+    context_window_tokens: int | None = Field(default=None, alias="contextWindowTokens")
     token: str | None = None
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
 
 @router.get("/connections")
@@ -56,6 +58,8 @@ async def connections_list(
             "protocol": c.protocol,
             "url": c.url,
             "model": c.model,
+            "fastModel": c.fast_model or "",
+            "contextWindowTokens": c.context_window_tokens or 200000,
             "tokenTail": c.token_tail,
             "checkStatus": c.check_status,
             "isActive": c.is_active,
@@ -88,7 +92,7 @@ async def connections_update(
 
     try:
         c = await conn_uc.update_connection(
-            session, uuid_or_400(connection_id), payload.model_dump(exclude_none=True)
+            session, uuid_or_400(connection_id), payload.model_dump(exclude_unset=True)
         )
     except DomainError as err:
         raise ApiError(400, err.message)

@@ -20,6 +20,71 @@ from daemon.scheduler.helpers import _chronicle, _retry_at_from_run
 
 
 class LaunchMixin:
+    async def _auto_promote_queue(
+        self,
+        session: AsyncSession,
+        rows: list,
+        assignments: dict[tuple, list],
+        standing: dict,
+    ) -> int:
+        """FNR-21 FR-1.1: переводит задачи из статуса-очереди (без агента,
+        напр. todo у common_task/bug/qa_task) по единственному безусловному
+        auto-ребру (when=[]), если целевой статус имеет назначенного агента.
+        Уважает паузы проектов и жёсткие связи blocked_by (через apply_transition)."""
+        from domain.transition.graph import load_graph
+        from usecase.task.transition import (
+            TransitionDenied,
+            apply_transition,
+            task_flow_version_id,
+        )
+
+        promoted = 0
+        for row in rows:
+            task = row.Task
+            st = standing.get(task.project_id)
+            if st is not None and st.state.blocked:
+                continue
+            if task.reserved_by is not None:
+                continue
+            if assignments.get((str(task.task_type_id), task.status_key)):
+                continue
+            try:
+                fv_id = await task_flow_version_id(session, task)
+                graph = await load_graph(session, fv_id)
+            except Exception:  # noqa: BLE001
+                continue
+            auto_edges = [
+                e
+                for e in graph.edges_from(task.status_key)
+                if e.runner in ("auto", "auto_or_agent")
+                and not e.when
+                and (graph.status(e.to_status) is not None)
+                and not graph.status(e.to_status).is_blocking
+                and not graph.status(e.to_status).is_terminal
+            ]
+            if len(auto_edges) != 1:
+                continue
+            target = auto_edges[0].to_status
+            if not assignments.get((str(task.task_type_id), target)):
+                continue
+            try:
+                await apply_transition(
+                    session,
+                    None,
+                    task.code,
+                    target,
+                    subject_kind="auto",
+                    rule_code="AUTO_START",
+                    comment="Автоматическое взятие задачи из очереди в работу",
+                    commit=False,
+                )
+                promoted += 1
+            except TransitionDenied:
+                continue
+        if promoted:
+            await session.commit()
+        return promoted
+
     async def _launch_ready(
         self, session: AsyncSession, cfg: dict[str, str], standing: dict | None = None
     ) -> int:
@@ -79,6 +144,23 @@ class LaunchMixin:
         assignments: dict[tuple, list] = {}
         for at, sk, uid, mode, pos in assign_rows:
             assignments.setdefault((str(at), sk), []).append((uid, mode, pos))
+
+        # FNR-21 FR-1.1: статусы-очереди без агента (например todo у common_task/
+        # bug/qa_task) с безусловным auto-ребром (todo → in_progress / in_testing)
+        # переводятся демоном автоматически до запуска агентов
+        if await self._auto_promote_queue(session, rows, assignments, standing):
+            rows = (
+                await session.execute(
+                    sa.select(Task, TaskType.key.label("type_key"))
+                    .join(TaskType, TaskType.id == Task.task_type_id)
+                    .outerjoin(Project, Project.id == Task.project_id)
+                    .where(
+                        Task.status_key.notin_(("pending", "blocked", "done", "canceled")),
+                        Task.merge_pending_since.is_(None),
+                        Project.is_archived.is_(False),
+                    )
+                )
+            ).all()
 
         conn_rows = (
             await session.execute(sa.text("SELECT user_id, connection_id FROM agent_profile"))

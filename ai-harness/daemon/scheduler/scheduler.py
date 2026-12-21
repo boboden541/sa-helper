@@ -65,6 +65,10 @@ class Daemon(
         # прогонов разных агентов; AC-4.4.3.1, анализ 03.11.2026)
         self._active: dict[str, asyncio.Task] = {}  # run_id -> asyncio.Task
         self._runs: dict[str, dict] = {}  # run_id -> {task_code, status_key, agent_id, task_id}
+        # FNR-21 FR-9.2: in-memory кэш отметок stop_requested_at (1 пакетный запрос
+        # за тик вместо SELECT на каждый вызов инструмента агента)
+        self._stop_requested_runs: set[str] = set()
+        self._stop_cache_ready: bool = False
 
     async def tick(self) -> dict:
         async with self._maker() as session:

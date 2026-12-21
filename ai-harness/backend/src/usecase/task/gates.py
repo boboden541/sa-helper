@@ -96,6 +96,21 @@ async def load_gate_data(session: AsyncSession, task: Task) -> GateData:
         session, task
     )
 
+    # FNR-21 FR-3.3: политика строгости гейта claims (strict | auto | warn | off).
+    # По умолчанию strict (совместимость); auto = strict только для analyse_task.
+    claims_policy_raw = (
+        await session.execute(
+            sa.text("SELECT value FROM app_setting WHERE key = 'daemon.claims_policy'")
+        )
+    ).scalar_one_or_none()
+    cpol = (claims_policy_raw or "strict").strip().lower()
+    if cpol in ("warn", "off"):
+        claims_enforced = False
+    elif cpol == "auto":
+        claims_enforced = tkey == "analyse_task"
+    else:
+        claims_enforced = True
+
     return GateData(
         checklists=checklists,
         open_blockers=tuple((code, title) for code, title in blockers),
@@ -104,6 +119,7 @@ async def load_gate_data(session: AsyncSession, task: Task) -> GateData:
         plan_stale=plan_stale,
         failed_checks=failed_checks,
         mismatched_claims=mismatched,
+        claims_enforced=claims_enforced,
         open_unknowns=open_unknowns,
         unknown_samples=unknown_samples,
     )

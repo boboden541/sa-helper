@@ -53,38 +53,38 @@ async def _denied_reason(session, actor, code, to) -> str:
 
 
 async def test_enter_in_progress_requires_created_checklist(session, actor_id):
-    """«Взять задачу в работу без созданного чеклиста нельзя» (ФТ-ah-9)."""
+    """FNR-21 FR-1: выход из in_progress вперёд без созданного чеклиста запрещён."""
     actor = await session.get(User, actor_id)
     t = await create_task(session, actor, _inp())
-    await _to_status(session, t.code, "todo")
-    reason = await _denied_reason(session, actor, t.code, "in_progress")
+    await _to_status(session, t.code, "in_progress")
+    reason = await _denied_reason(session, actor, t.code, "in_review")
     assert "не создан" in reason
 
 
 async def test_forward_move_requires_closed_checklist(session, actor_id):
-    """Выход из in progress вперёд — чеклист разработчика закрыт без failed."""
+    """Выход из in_progress вперёд — чеклист разработчика закрыт без failed."""
     actor = await session.get(User, actor_id)
     t = await create_task(session, actor, _inp())
     await _to_status(session, t.code, "in_progress")
     tid = (await session.execute(sa.select(Task.id).where(Task.code == t.code))).scalar_one()
 
     await _create_checklist(session, tid, "developer", ["done", "todo"])
-    reason = await _denied_reason(session, actor, t.code, "review_ready")
+    reason = await _denied_reason(session, actor, t.code, "in_review")
     assert "не закрыто 1" in reason
 
     await _create_checklist(session, tid, "developer", ["done", "failed"])
-    reason = await _denied_reason(session, actor, t.code, "review_ready")
+    reason = await _denied_reason(session, actor, t.code, "in_review")
     assert "неуспешные" in reason
 
     await _create_checklist(session, tid, "developer", ["done", "closed"])
-    task = await apply_transition(session, actor, t.code, "review_ready")
-    assert task.status_key == "review_ready"
+    task = await apply_transition(session, actor, t.code, "in_review")
+    assert task.status_key == "in_review"
 
 
 async def test_gate_denial_reason_is_human_readable(session, actor_id):
     """Причина отказа человекочитаема и называет гейт (БТ-ah-6, два слоя языка)."""
     actor = await session.get(User, actor_id)
     t = await create_task(session, actor, _inp())
-    await _to_status(session, t.code, "todo")
-    reason = await _denied_reason(session, actor, t.code, "in_progress")
+    await _to_status(session, t.code, "in_progress")
+    reason = await _denied_reason(session, actor, t.code, "in_review")
     assert "чек-лист разработчика" in reason

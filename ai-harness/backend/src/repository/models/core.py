@@ -42,6 +42,9 @@ class Project(Base):
     )
     path_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     path_detail: Mapped[str | None] = mapped_column(Text)
+    # режим политики команд на проект (FNR-21 FR-4):
+    # auto|interactive|enforce|off (NULL = глобальный)
+    command_policy_mode: Mapped[str | None] = mapped_column(String(16))
 
 
 class DeadMnemonic(Base):

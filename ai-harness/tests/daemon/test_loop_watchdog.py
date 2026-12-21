@@ -108,12 +108,9 @@ async def test_empty_cycles_block_and_notify(_test_db, repo_fixture):
         if i < 2:
             assert refreshed.status_key == "in_progress"
             assert refreshed.empty_cycles == expect_cycles, (i, refreshed.empty_cycles)
-            # назад на ревью для следующего круга (возврат — ручной, он же агент)
+            # назад на ревью для следующего круга (FNR-21: напрямую in_progress→in_review)
             async with maker() as s:
                 task = await _task_by_code(s, "AH-ST")
-                await apply_transition(
-                    s, await s.get(User, agent), task.code, "review_ready", commit=False
-                )
                 await apply_transition(
                     s, await s.get(User, agent), task.code, "in_review", commit=False
                 )
@@ -187,9 +184,6 @@ async def test_disabled_by_setting(_test_db, repo_fixture):
             refreshed = await _task_by_code(s, "AH-ST")
             assert refreshed.status_key == "in_progress"
             assert refreshed.empty_cycles == 0
-            await apply_transition(
-                s, await s.get(User, agent), refreshed.code, "review_ready", commit=False
-            )
             await apply_transition(
                 s, await s.get(User, agent), refreshed.code, "in_review", commit=False
             )

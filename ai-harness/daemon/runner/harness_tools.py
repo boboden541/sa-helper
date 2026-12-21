@@ -27,6 +27,18 @@ if TYPE_CHECKING:
 def harness_tools_note(req: RunRequest) -> str:
     """Подсказка об инструментах прогона — только когда они реально подключены."""
     lines: list[str] = []
+    if getattr(req, "checklist_sync", None) is not None:
+        lines.append(
+            "- mcp__harness__checklist_sync — живой чеклист этапа (видят в UI сразу): "
+            "mode='set'|'append'|'update', kind='developer|reviewer|tester|psi', "
+            "items=[{text, status, position?}]. Задай план в начале и закрывай шаги по ходу."
+        )
+    if getattr(req, "validate_report", None) is not None:
+        lines.append(
+            "- mcp__harness__submit_report — сдача отчёта этапа (status, summary_md, "
+            "proposed_transition, comments, artifact_kind/artifact_md/artifact_file, "
+            "claims, unknowns). Переход валидируется сразу внутри сессии."
+        )
     if req.ask_person is not None:
         lines.append(
             "- mcp__harness__ask_person — задать человеку вопрос ПОСРЕДИ работы "
@@ -236,6 +248,126 @@ def resource_register_impl(req: RunRequest):
     return resource_register
 
 
+def checklist_sync_impl(req: RunRequest):
+    """Инструмент mcp__harness__checklist_sync (FNR-21 FR-1.3): живая запись
+    плана и отметок чеклиста напрямую в БД в ходе работы агента."""
+
+    async def checklist_sync(args, ctx=None):
+        data = args or {}
+        kind = str(data.get("kind") or "").strip() or None
+        mode = str(data.get("mode") or "set").strip().lower()
+        items = data.get("items")
+        if not isinstance(items, list) or not items:
+            return {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "items обязателен: непустой список {text, status, position?}",
+                    }
+                ]
+            }
+        try:
+            result = await req.checklist_sync(kind=kind, mode=mode, items=items)
+        except Exception as err:  # noqa: BLE001
+            return {
+                "content": [
+                    {"type": "text", "text": f"checklist_sync не выполнен: {str(err)[:300]}"}
+                ]
+            }
+        await req.emit(
+            "checklist",
+            text=(
+                f"чеклист {result.get('kind', kind or '')}: "
+                f"{result.get('done', 0)}/{result.get('total', 0)} закрыто"
+            ),
+            data=result,
+        )
+        return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
+
+    return checklist_sync
+
+
+def _read_artifact_file(req: RunRequest, rel_path: str) -> tuple[str | None, str | None]:
+    """Безопасно читает artifact_file относительно worktree/cwd (без выхода за корень)."""
+    from pathlib import Path
+
+    root = Path(str(req.cwd_path or req.worktree_path or ".")).resolve()
+    target = (root / rel_path.strip()).resolve()
+    if root != target and root not in target.parents:
+        return None, f"artifact_file выходит за пределы рабочей копии: {rel_path}"
+    if not target.is_file():
+        return None, f"artifact_file не найден: {rel_path}"
+    try:
+        return target.read_text(encoding="utf-8")[:120_000], None
+    except OSError as err:
+        return None, f"не удалось прочитать artifact_file: {err}"
+
+
+def submit_report_impl(req: RunRequest):
+    """Инструмент mcp__harness__submit_report (FNR-21 FR-3.2): структурированная
+    сдача отчёта с мгновенной проверкой перехода внутри сессии."""
+
+    async def submit_report(args, ctx=None):
+        from daemon.runner.report_contract import _report_from
+
+        payload = dict(args or {})
+        art_file = payload.get("artifact_file")
+        if isinstance(art_file, str) and art_file.strip() and not payload.get("artifact_md"):
+            content, err = _read_artifact_file(req, art_file)
+            if err:
+                body = json.dumps({"ok": False, "error": err}, ensure_ascii=False)
+                return {"content": [{"type": "text", "text": body}]}
+            payload["artifact_md"] = content
+
+        if getattr(req, "validate_report", None) is not None:
+            try:
+                verdict = await req.validate_report(payload)
+            except Exception as err:  # noqa: BLE001
+                verdict = {"ok": False, "error": f"ошибка валидации: {str(err)[:300]}"}
+            if not verdict.get("ok"):
+                return {
+                    "content": [{"type": "text", "text": json.dumps(verdict, ensure_ascii=False)}]
+                }
+
+        status = str(payload.get("status") or "").strip()
+        if status not in ("success", "failed", "blocked"):
+            return {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": json.dumps(
+                            {"ok": False, "error": "status должен быть success|failed|blocked"},
+                            ensure_ascii=False,
+                        ),
+                    }
+                ]
+            }
+        raw_text = json.dumps(payload, ensure_ascii=False)
+        report = _report_from(payload, raw_text)
+        req.submitted_report = report
+        await req.emit(
+            "system",
+            text=f"отчёт принят через submit_report (status={report.status})",
+            data={"status": report.status, "proposed_transition": report.proposed_transition},
+        )
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": json.dumps(
+                        {
+                            "ok": True,
+                            "message": "Отчёт принят. Заверши ответ короткой финальной фразой.",
+                        },
+                        ensure_ascii=False,
+                    ),
+                }
+            ]
+        }
+
+    return submit_report
+
+
 def harness_server(sdk, req: RunRequest):
     """In-process MCP-сервер «harness»; None — SDK без поддержки или без инструментов."""
     tool = getattr(sdk, "tool", None)
@@ -245,11 +377,53 @@ def harness_server(sdk, req: RunRequest):
         and req.self_check is None
         and req.create_tasks is None
         and req.resource_register is None
+        and getattr(req, "checklist_sync", None) is None
+        and getattr(req, "validate_report", None) is None
     )
     if tool is None or create is None or no_tools:
         return None
     tools: list = []
     names: list[str] = []
+    if getattr(req, "checklist_sync", None) is not None:
+        tools.append(
+            tool(
+                "checklist_sync",
+                "Обновить живой чеклист этапа в БД/UI (mode: set|append|update, "
+                "kind: developer|reviewer|tester|psi, items: [{text, status, position?}])",
+                {"kind": str, "mode": str, "items": list},
+            )(checklist_sync_impl(req))
+        )
+        names.append("checklist_sync")
+    if getattr(req, "validate_report", None) is not None:
+        tools.append(
+            tool(
+                "submit_report",
+                "Сдать структурированный итог этапа (status, summary_md, proposed_transition, "
+                "comments, artifact_kind, artifact_md/artifact_file, claims, unknowns, "
+                "checklist_updates, relations_updates, tasks_create, dossier_path, "
+                "handoff_md, stack_op, psi_verdict, psi_note)",
+                {
+                    "status": str,
+                    "summary_md": str,
+                    "proposed_transition": dict,
+                    "comments": list,
+                    "artifact_kind": str,
+                    "artifact_md": str,
+                    "artifact_file": str,
+                    "checklist_updates": list,
+                    "relations_updates": list,
+                    "tasks_create": list,
+                    "claims": list,
+                    "unknowns": list,
+                    "dossier_path": str,
+                    "handoff_md": str,
+                    "stack_op": dict,
+                    "psi_verdict": bool,
+                    "psi_note": str,
+                },
+            )(submit_report_impl(req))
+        )
+        names.append("submit_report")
     if req.ask_person is not None:
         tools.append(
             tool(
@@ -433,6 +607,8 @@ def bash_hook(req: RunRequest, policy: dict):
         cmd = str((data.get("tool_input") or {}).get("command") or "")
         verdict, reason = decide_with_policy(cmd, policy)
         if verdict == ALLOW:
+            if reason.startswith("auto_mode:"):
+                await req.emit("policy", text=f"auto_mode разрешил: {cmd[:200]} — {reason}")
             return {}
         if verdict == ASK and req.command_ask is not None:
             await req.emit("policy", text=f"запрос согласия на команду: {cmd[:200]}")

@@ -717,8 +717,12 @@ class VerificationMixin:
             # только внутренние с портом — публичные только через настройку
             hosts |= stand_trusted_hosts(stand_path(project.path, task.repo_path))
         hosts |= settings_trusted_hosts(cfg.get("daemon.command_trusted_hosts"))
+        effective_cfg = cfg
+        proj_mode = getattr(project, "command_policy_mode", None) if project is not None else None
+        if proj_mode:
+            effective_cfg = {**cfg, "daemon.command_policy": proj_mode}
         return policy_from_settings(
-            cfg,
+            effective_cfg,
             await self._allowed_commands(session, task.project_id),
             trusted_hosts=hosts,
             task_code=task.code,

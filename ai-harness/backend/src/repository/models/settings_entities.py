@@ -94,6 +94,12 @@ class Connection(Base):
     protocol: Mapped[str] = mapped_column(String(16))  # openai|anthropic
     url: Mapped[str] = mapped_column(Text)
     model: Mapped[str] = mapped_column(String(128))
+    # лёгкая модель того же провайдера для ANTHROPIC_DEFAULT_HAIKU_MODEL (FNR-21 FR-7)
+    fast_model: Mapped[str | None] = mapped_column(String(128))
+    # размер окна контекста модели (FNR-21 FR-6/FR-7)
+    context_window_tokens: Mapped[int] = mapped_column(
+        Integer, default=200000, server_default="200000"
+    )
     token_encrypted: Mapped[bytes] = mapped_column(LargeBinary)  # BYTEA
     token_tail: Mapped[str] = mapped_column(String(8))  # последние 4 символа (НФТ-ah-8)
     check_status: Mapped[str] = mapped_column(String(12), default="unchecked")

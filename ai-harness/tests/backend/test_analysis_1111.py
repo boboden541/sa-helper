@@ -118,7 +118,7 @@ async def test_uuid_garbage_is_400_not_500(client):
 
 
 async def _draft_without_qa_ready(session):
-    """Определение из текущей опубликованной версии без статуса qa_ready."""
+    """Определение из текущей опубликованной версии без статуса in_review."""
     cur = (
         await session.execute(
             sa.text(
@@ -133,7 +133,7 @@ async def _draft_without_qa_ready(session):
                 sa.text(
                     "SELECT status_key AS key, label, is_entry, is_terminal, is_blocking, "
                     "checklist_gate, alias_column_id FROM flow_status "
-                    "WHERE flow_version_id = :fv AND status_key <> 'qa_ready'"
+                    "WHERE flow_version_id = :fv AND status_key <> 'in_review'"
                 ),
                 {"fv": str(cur)},
             )
@@ -146,8 +146,8 @@ async def _draft_without_qa_ready(session):
             await session.execute(
                 sa.text(
                     "SELECT from_status, to_status, runner, display FROM flow_transition "
-                    "WHERE flow_version_id = :fv AND from_status <> 'qa_ready' "
-                    "AND to_status <> 'qa_ready'"
+                    "WHERE flow_version_id = :fv AND from_status <> 'in_review' "
+                    "AND to_status <> 'in_review'"
                 ),
                 {"fv": str(cur)},
             )
@@ -187,13 +187,13 @@ async def test_publish_rejects_bad_migration_target(session, actor_id):
     task = await _mk_task(session, actor_id, "Задача в полёте")
     code = task.code
     await session.execute(
-        sa.text("UPDATE task SET status_key='qa_ready' WHERE code=:c"), {"c": code}
+        sa.text("UPDATE task SET status_key='in_review' WHERE code=:c"), {"c": code}
     )
     await session.commit()
     await _draft_without_qa_ready(session)
     who = await session.get(User, actor_id)
     with pytest.raises(DomainError) as exc:
-        await flow_uc.publish(session, "common_task", who, migrations={"qa_ready": "no_such"})
+        await flow_uc.publish(session, "common_task", who, migrations={"in_review": "no_such"})
     assert "целевой статус" in exc.value.message
 
 

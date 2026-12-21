@@ -29,6 +29,7 @@ export interface ProjectRowData {
   path?: string
   baseBranch?: string
   description?: string | null
+  commandPolicyMode?: string
 }
 
 export function mergeProjectStates(
@@ -55,6 +56,7 @@ export function mergeProjectStates(
       path: r.path,
       baseBranch: r.baseBranch,
       description: r.description ?? null,
+      commandPolicyMode: r.commandPolicyMode ?? '',
     }
   })
 }

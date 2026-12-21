@@ -70,15 +70,14 @@ class RunMixin:
                 worktree = await self._ensure_worktree(session, task)
 
                 from daemon.runner.agent_runner import RunRequest
+                from daemon.scheduler.log_buffer import RunLogBuffer
 
                 run_id = run_id or await active_run_id(session, task.id)
-                seq = [0]
+                log_buf = RunLogBuffer(self._maker, run_id)
 
                 async def on_event(
                     kind: str, text: str | None = None, data: dict | None = None
                 ) -> None:
-                    from repository.models import TaskRunLog
-
                     if kind == "system" and data and data.get("session_id"):
                         # SDK-сессия прогона — для resume после «лимит ходов/таймаут»
                         async with self._maker() as ss:
@@ -88,29 +87,32 @@ class RunMixin:
                             )
                             await ss.commit()
                     if kind == "usage" and data:
-                        # накопительные значения за прогон — пишем как есть (идемпотентно),
-                        # интерфейс читает их живьём (решение владельца 27.10.2026)
+                        # накопительные значения за прогон: GREATEST защищает от
+                        # перетирания данных прокси /v1/* частичными данными SDK
+                        # (FNR-21 FR-6.1)
+                        ctx = int(data.get("last_context", 0) or 0)
                         async with self._maker() as su:
                             await su.execute(
                                 sa.text(
-                                    "UPDATE task_run SET input_tokens = :i, output_tokens = :o, "
-                                    "cache_tokens = :c WHERE id = :r"
+                                    "UPDATE task_run SET "
+                                    "input_tokens = GREATEST(input_tokens, :i), "
+                                    "output_tokens = GREATEST(output_tokens, :o), "
+                                    "cache_tokens = GREATEST(cache_tokens, :c), "
+                                    "last_context_tokens = CASE WHEN :ctx > 0 THEN :ctx "
+                                    "ELSE last_context_tokens END "
+                                    "WHERE id = :r"
                                 ),
                                 {
                                     "i": int(data.get("input", 0)),
                                     "o": int(data.get("output", 0)),
                                     "c": int(data.get("cache", 0)),
+                                    "ctx": ctx,
                                     "r": str(run_id),
                                 },
                             )
                             await su.commit()
                         return
-                    seq[0] += 1
-                    async with self._maker() as s:
-                        s.add(
-                            TaskRunLog(run_id=run_id, seq=seq[0], kind=kind, text=text, data=data)
-                        )
-                        await s.commit()
+                    await log_buf.append(kind, text=text, data=data)
 
                 from infrastructure.paths import host_to_container, task_repo_root
 
@@ -206,6 +208,7 @@ class RunMixin:
                 # колонки были мёртвыми). НЕ гейтит запуск — решение за владельцем
                 await self._verify_stand(session, task)
                 base_ctx = await self._context_md(session, task)
+                denied_block: str | None = None
                 if last_denied is not None:
                     open_items: list[dict] = []
                     if (last_denied.reason_code or "").startswith("checklist"):
@@ -228,13 +231,13 @@ class RunMixin:
                             .mappings()
                             .all()
                         ]
-                    block = targeted_retry_block(
+                    denied_block = targeted_retry_block(
                         (last_denied.detail or "").strip(),
                         open_items,
                         denial_code=last_denied.reason_code,
                     )
-                    if block:
-                        base_ctx = base_ctx + "\n\n" + block
+                    if denied_block:
+                        base_ctx = base_ctx + "\n\n" + denied_block
                 if sync_conflict:
                     base_ctx += (
                         "\n\n## Синхронизация ветки с основной — конфликт (важно)\n"
@@ -272,42 +275,73 @@ class RunMixin:
                             "\n\n## Handoff — последние действия предыдущего агента "
                             "(сессия оборвана; продолжай с этого места)\n" + "\n".join(lines)
                         )
-                # resume — только при РАННЕМ обрыве (< 15 мин работы): короткую
-                # сессию продолжить дешевле, чем начинать заново; длинная уже
-                # деградировала (ход дорожал с ростом префикса) — вместо неё
-                # свежая сессия + handoff из лога (решение владельца 31.10.2026)
-                resume_sid = (
+                # FNR-21 FR-2: умный --resume с коротким дельта-промтом для отказов
+                # гейта, no_report, ранних обрывов и свежего возврата на доработку
+                from daemon.scheduler.live_tools import (
+                    checklist_sync_factory,
+                    default_checklist_kind,
+                    validate_report_factory,
+                )
+                from daemon.scheduler.resume import (
+                    build_resume_delta_prompt,
+                    select_resume_candidate,
+                )
+
+                resume_plan = await select_resume_candidate(
+                    session, task.id, agent_id, status_key, cfg, status_kind=kind
+                )
+                resume_sid = resume_plan.session_id if resume_plan else None
+                resume_prompt = (
+                    await build_resume_delta_prompt(
+                        session,
+                        task,
+                        resume_plan,
+                        denied_block=denied_block,
+                        sync_conflict=sync_conflict,
+                        base_branch=base_branch,
+                    )
+                    if resume_plan
+                    else None
+                )
+                provider = await self._provider_for(session, agent_id)
+                if provider and run_id:
+                    # FNR-21 FR-7.3: фиксируем фактическую модель и подключение прогона
                     await session.execute(
                         sa.text(
-                            "SELECT session_id FROM task_run "
-                            "WHERE task_id = :t AND outcome = 'failed' AND session_id IS NOT NULL "
-                            "AND reason_code IN ('turns_limit', 'timeout_work') "
-                            "AND finished_at - started_at < interval '15 minutes' "
-                            "ORDER BY started_at DESC LIMIT 1"
+                            "UPDATE task_run SET model_used = :m, connection_name = :cn "
+                            "WHERE id = :r"
                         ),
-                        {"t": str(task.id)},
+                        {
+                            "m": (provider.get("model") or "")[:128] or None,
+                            "cn": (provider.get("connection_name") or "")[:64] or None,
+                            "r": str(run_id),
+                        },
                     )
-                ).scalar_one_or_none()
+                    await session.commit()
                 req_kwargs: dict = dict(
                     task_code=task_code,
                     persona=persona,
                     context_md=base_ctx,
                     worktree_path=worktree,
                     cwd_path=None if worktree else (host_to_container(root) if root else None),
-                    provider=await self._provider_for(session, agent_id),
+                    provider=provider,
                     timeouts={
                         "start": int(cfg["daemon.timeout_start_seconds"]),
                         # acceptance_budget (ФНР-16) перекрывает work-лимит
                         "work": await acceptance_work_timeout(session, task, cfg),
+                        # FNR-21 FR-6.4: idle-таймаут тишины модели после init
+                        "turn_idle": int(cfg.get("daemon.timeout_turn_idle_seconds") or 0),
                     },
-                    # модель прогона = модель подключения (env ANTHROPIC_MODEL);
-                    # пин профиля больше не читается — перекрытие «перекрыло»
-                    # выбор провайдера и ломало переключения (решение 09.11.2026)
+                    # модель прогона = effective_model из _provider_for
+                    # (profile.model or conn.model, идёт в ANTHROPIC_MODEL через _sdk_env)
                     model=None,
                     mcp_servers=(profile or {}).get("mcp_servers"),
                     max_turns=int(cfg.get("daemon.max_turns") or 200),
                     resume_session_id=resume_sid,
+                    resume_prompt=resume_prompt,
                     soft_turns=int(cfg.get("daemon.soft_turns") or 0) or None,
+                    run_id=str(run_id) if run_id else None,
+                    command_timeout_seconds=int(cfg.get("daemon.command_timeout_seconds") or 300),
                     on_event=on_event,
                 )
                 if profile and profile.get("allowed_tools"):
@@ -337,6 +371,13 @@ class RunMixin:
                 # регистрация ресурсов пробы (FNR_18 4.2.2): перечень созданного
                 # переживает смерть сессии — уборка и дозор работают по реестру
                 req.resource_register = self._resource_register_factory(task, run_id)
+                # FNR-21 FR-1.3 + FR-3.2: живой чеклист и структурированная сдача отчёта
+                req.checklist_sync = checklist_sync_factory(
+                    self._maker, task.id, default_checklist_kind(status_key)
+                )
+                req.validate_report = validate_report_factory(
+                    self._maker, task.id, agent_id, status_key
+                )
                 # канал доставки команды остановки (СТ §4.3.2, AH-287): хук
                 # остановки крепится раннером только при непустом колбэке опроса
                 if run_id:
@@ -411,6 +452,7 @@ class RunMixin:
         # агент работает: долгая idle-in-transaction замораживала тики демона
         try:
             report = await self.runner.run(req)
+            await log_buf.flush()
             # внешние оракулы (0021): проверки проекта, доказательства, неизвестности,
             # стагнация — до применения отчёта, чтобы гейты видели их в том же решении
             await self._after_run(task, agent, report, run_id, run_cwd, status_key, cfg)
@@ -532,8 +574,14 @@ class RunMixin:
                     await record_failure(s2, conn_id)
                     await maybe_trip(s2, conn_id)
         finally:
+            try:
+                await log_buf.flush()
+            except Exception:  # noqa: BLE001 — сброс буфера не должен ломать cleanup
+                pass
             self._active.pop(run_id, None)
             self._runs.pop(run_id, None)
+            if hasattr(self, "_stop_requested_runs"):
+                self._stop_requested_runs.discard(str(run_id))
             # СТ FNR_17 §4.3.1.2 п.9 (AH-286): время фактической остановки —
             # момент РЕАЛЬНОГО выхода сопрограммы. Best-effort отметка:
             # основной путь закрытия остановленного прогона — _accept_stopped_run
@@ -544,19 +592,21 @@ class RunMixin:
     # --- фабрики канала остановки (СТ §4.3.2, AH-287) ---
 
     def _stop_requested_factory(self, run_id: str):
-        """stop_requested() для раннера: опрос отметки остановки прогона —
-        SELECT stop_requested_at IS NOT NULL по PK (миграция 0025). Вызывается
-        хуком остановки на КАЖДЫЙ вызов инструмента, поэтому дешёвый; сессия
-        короткоживущая — открытых транзакций на время прогона не держим
-        (образец — on_event). Писателя отметки до AH-286 нет — тесты ставят её
-        строке прогона напрямую."""
+        """stop_requested() для раннера (СТ §4.3.2, AH-287 + FNR-21 FR-9.2):
+        при прогретом in-memory кэше демона (_stop_cache_ready) проверка идёт за
+        O(1) без SELECT на каждый вызов инструмента; кэш обновляется пакетно раз
+        в тик и мгновенно при разметке остановок. В прямых тестах без тика —
+        фолбэк на SELECT по PK."""
+        rid = str(run_id)
 
         async def stop_requested() -> bool:
+            if getattr(self, "_stop_cache_ready", False):
+                return rid in getattr(self, "_stop_requested_runs", ())
             async with self._maker() as s:
                 flag = (
                     await s.execute(
                         sa.text("SELECT stop_requested_at IS NOT NULL FROM task_run WHERE id = :r"),
-                        {"r": str(run_id)},
+                        {"r": rid},
                     )
                 ).scalar_one_or_none()
                 return bool(flag)

@@ -57,7 +57,7 @@ async def task_live_stream(code: str, actor: User = Depends(actor_snapshot)):
     import sqlalchemy as sa
     from fastapi.responses import StreamingResponse
     from repository.models import Task
-    from usecase.journal.live import chronicle_after, log_after, task_activity
+    from usecase.journal.live import checklists_snapshot, chronicle_after, log_after, task_activity
 
     async def gen():
         from database import get_sessionmaker
@@ -66,6 +66,7 @@ async def task_live_stream(code: str, actor: User = Depends(actor_snapshot)):
         seen: set[str] = set()
         last_seq = 0
         last_run = ""
+        last_checklists: str | None = None
         for _ in range(600):  # ~15 мин по 1.5 с
             async with get_sessionmaker()() as s:
                 task = (
@@ -88,6 +89,12 @@ async def task_live_stream(code: str, actor: User = Depends(actor_snapshot)):
                         yield "event: run\ndata: {}\n\n"
                     last_run = ""
                     last_seq = 0
+                cl_payload = json.dumps(await checklists_snapshot(s, task.id), ensure_ascii=False)
+                if last_checklists is None:
+                    last_checklists = cl_payload
+                elif cl_payload != last_checklists:
+                    last_checklists = cl_payload
+                    yield f"event: checklists\ndata: {cl_payload}\n\n"
                 items, after = await chronicle_after(s, task.id, after, seen)
                 for it in items:
                     yield f"event: chronicle\ndata: {json.dumps(it, ensure_ascii=False)}\n\n"

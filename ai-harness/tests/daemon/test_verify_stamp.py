@@ -221,14 +221,14 @@ async def test_fast_path_review_to_qa_ready(_test_db, repo):
         await s.commit()
         assert moved == 1
         refreshed = await _task_by_code(s, "AH-ST")
-        assert refreshed.status_key == "qa_ready", refreshed.status_key
+        assert refreshed.status_key == "in_testing", refreshed.status_key
     # без действующей печати fast-path не двигает
     _branch_commit(repo, "AH-ST", "feature.py", "x = 3", "more product work")
     async with maker() as s:
         task = await _task_by_code(s, "AH-ST")
         moved = await daemon._tick_stamp_fast_path(s)
         refreshed = await _task_by_code(s, "AH-ST")
-        assert moved == 0 and refreshed.status_key == "qa_ready"
+        assert moved == 0 and refreshed.status_key == "in_testing"
 
 
 async def test_fast_path_requires_green_batch(_test_db, repo):
@@ -277,7 +277,7 @@ async def test_fast_path_requires_green_batch(_test_db, repo):
         await s.commit()
         assert moved == 1
         refreshed = await _task_by_code(s, "AH-ST")
-        assert refreshed.status_key == "qa_ready"
+        assert refreshed.status_key == "in_testing"
 
 
 async def test_merge_deferred_then_queue_applies_done(_test_db, repo):

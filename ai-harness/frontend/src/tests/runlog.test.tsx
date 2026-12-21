@@ -14,16 +14,58 @@ vi.stubGlobal('requestAnimationFrame', (cb: (t: number) => void) =>
   setTimeout(() => cb(0), 0) as unknown as number)
 
 vi.mock('../api/client', () => {
-  const mk = (id: string, logPruned: boolean) => ({
+  const mk = (id: string, logPruned: boolean, extra: Record<string, unknown> = {}) => ({
     id, attempt: 1, running: false, stale: false, outcome: 'success', agent: 'Тестировщик',
     startedAt: '2026-10-30T07:00:09.592282+00:00', heartbeatAt: null,
     finishedAt: '2026-10-30T07:41:11.057698+00:00', statusKey: 'in_testing',
-    input: 1, output: 2, cache: 3, tokens: 6, logPruned, logRetentionDays: 7,
+    input: 1, output: 2, cache: 3, tokens: 6, lastContextTokens: 0,
+    modelUsed: null, connectionName: null, logPruned, logRetentionDays: 7, ...extra,
   })
   return {
     api: {
-      runs: async () => [mk('old-run', true), mk('new-run', false)],
-      runLog: async () => ({ items: [], last: 0 }),
+      runs: async (code: string) => code === 'RICH-1'
+        ? [mk('rich-run', false, { modelUsed: 'claude-sonnet-4-6', lastContextTokens: 42000 })]
+        : [mk('old-run', true), mk('new-run', false)],
+      runLog: async (runId: string) => runId === 'rich-run'
+        ? {
+          items: [
+            {
+              seq: 1, kind: 'thinking',
+              text: '### План\nПроверю `api.py`:\n```python\nprint(42)\n```',
+              data: null, at: '2026-10-30T07:00:10Z',
+            },
+            {
+              seq: 2, kind: 'tool', text: 'Bash',
+              data: { tool: 'Bash', tool_use_id: 'u1', input: { command: 'pytest -q' } },
+              at: '2026-10-30T07:00:11Z',
+            },
+            {
+              seq: 3, kind: 'tool_result', text: '\x1b[32m12 passed\x1b[0m',
+              data: { tool_use_id: 'u1', is_error: false },
+              at: '2026-10-30T07:00:12Z',
+            },
+            {
+              seq: 4, kind: 'tool', text: 'Edit',
+              data: {
+                tool: 'Edit', tool_use_id: 'u2',
+                input: { file_path: 'src/app.py', old_string: 'x = 1', new_string: 'x = 2' },
+              },
+              at: '2026-10-30T07:00:13Z',
+            },
+            {
+              seq: 5, kind: 'tool_result', text: 'ok',
+              data: { tool_use_id: 'u2', is_error: false },
+              at: '2026-10-30T07:00:14Z',
+            },
+            {
+              seq: 6, kind: 'policy',
+              text: 'auto_mode: внешняя запись (разрешено автоматически)',
+              data: null, at: '2026-10-30T07:00:15Z',
+            },
+          ],
+          last: 6,
+        }
+        : { items: [], last: 0 },
       interrupt: async () => ({ ok: true }),
     },
   }
@@ -50,5 +92,39 @@ describe('RunLogPanel: лог удалён хранением ≠ Лог пус�
     fireEvent.click(screen.getByTitle('Показать лог прогона'))
     expect(await screen.findByText('Лог пуст.')).toBeTruthy()
     expect(screen.queryByText(/Лог удалён хранением/)).toBeNull()
+  })
+})
+
+describe('RunLogPanel v2 (FNR-21 FR-8.2): markdown, tool cards, фильтры и модель', () => {
+  it('рендерит markdown, парные карточки Bash/Edit, очистку ANSI, фильтры и чип модели', async () => {
+    const { container } = render(<RunLogPanel code="RICH-1" />)
+    // Чип прогона показывает модель и последнее окно контекста
+    expect(await screen.findByText(/claude-sonnet-4-6/)).toBeTruthy()
+    expect(screen.getByText(/окно 42/)).toBeTruthy()
+
+    // Markdown в thinking: заголовок h3, inline <code>, fenced codeblock с заголовком языка
+    expect(container.querySelector('.rl-md h3')?.textContent).toBe('План')
+    expect(container.querySelector('.rl-md code')?.textContent).toBe('api.py')
+    expect(container.querySelector('.md-code-head')?.textContent).toBe('python')
+
+    // Bash tool_pair: команда (в summary и терминале) и очищенный от ANSI вывод
+    expect(screen.getAllByText(/\$ pytest -q/).length).toBeGreaterThanOrEqual(2)
+    expect(container.textContent).toContain('12 passed')
+    expect(container.textContent).not.toContain('\x1b[32m')
+
+    // Edit tool_pair: diff-строки -/+
+    expect(container.querySelector('.rl-diff-del')?.textContent).toContain('x = 1')
+    expect(container.querySelector('.rl-diff-add')?.textContent).toContain('x = 2')
+
+    // Фильтр по категории «Политика / Вопросы» скрывает thinking/tool и оставляет policy
+    fireEvent.click(screen.getByRole('button', { name: /Политика \/ Вопросы/ }))
+    expect(screen.getByText(/auto_mode:/)).toBeTruthy()
+    expect(container.querySelector('.rl-md h3')).toBeNull()
+
+    // Поиск внутри лога
+    fireEvent.click(screen.getByRole('button', { name: /^Всё/ }))
+    fireEvent.change(screen.getByPlaceholderText('Поиск по логу…'), { target: { value: 'pytest' } })
+    expect(screen.getAllByText(/\$ pytest -q/).length).toBeGreaterThanOrEqual(2)
+    expect(screen.queryByText(/auto_mode:/)).toBeNull()
   })
 })

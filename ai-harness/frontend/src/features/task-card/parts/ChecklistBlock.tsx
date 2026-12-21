@@ -9,7 +9,19 @@ import { toast } from '../../../shared/toast'
 import { PENCIL } from './common'
 import { Collapsible } from './Collapsible'
 
-export function ChecklistBlock({ code, kind, title }: { code: string; kind: string; title: string }) {
+export function ChecklistBlock({
+  code,
+  kind,
+  title,
+  liveItems,
+  isRunning,
+}: {
+  code: string
+  kind: string
+  title: string
+  liveItems?: ChecklistLine[]
+  isRunning?: boolean
+}) {
   const [lines, setLines] = useState<ChecklistLine[]>([])
   const [textMode, setTextMode] = useState(false)
   const [draft, setDraft] = useState('')
@@ -35,6 +47,14 @@ export function ChecklistBlock({ code, kind, title }: { code: string; kind: stri
   }
   useEffect(reload, [code, kind])
 
+  // FNR-21 FR-1.3: живое обновление чеклиста через SSE-поток карточки
+  useEffect(() => {
+    if (liveItems && !textMode) {
+      setLoadErr(false)
+      setLines(liveItems)
+    }
+  }, [liveItems, textMode])
+
   const save = async (next: ChecklistLine[]) => {
     if (loadErr) { toast('Чеклист не загружен — правки не сохраняются', 'bad'); return }
     setLines(next)
@@ -49,15 +69,22 @@ export function ChecklistBlock({ code, kind, title }: { code: string; kind: stri
 
   const items = lines.filter((l) => l.kind === 'item')
   const closed = items.filter((l) => ['done', 'closed'].includes(l.status ?? '')).length
+  const activeCount = items.filter((l) => l.status === 'in_progress').length
 
   const CLS_COLORS: Record<string, string> = {
     todo: '#8792a3', in_progress: '#3d63d2', closed: '#b98a12', done: '#25935b', failed: '#cf4436',
   }
+  const cbxGlyph = (st?: string) => (
+    st === 'done' || st === 'closed' ? '✓' : st === 'in_progress' ? '●' : st === 'failed' ? '!' : ''
+  )
 
   return (
     <Collapsible id={`cl-${kind}`} taskId={code} title={title}
       badge={<>
         <span className="muted">владелец: {kind === 'developer' ? 'разработчик' : kind === 'reviewer' ? 'ревьюер' : 'тестировщик'}</span>
+        {isRunning && activeCount > 0 && (
+          <span className="mini-chip mc-accent cl-live-chip">в работе: {activeCount}</span>
+        )}
         <span className="bar"><i style={{ width: items.length ? `${(closed / items.length) * 100}%` : '0%' }} /></span>
         <span className="progr">{closed}/{items.length}</span>
       </>}
@@ -72,16 +99,16 @@ export function ChecklistBlock({ code, kind, title }: { code: string; kind: stri
       ) : (
         <div className="cl">
           {lines.map((l, idx) => (
-            <div key={idx} className={`cl-row ${l.status === 'done' ? 'done' : ''}`}>
+            <div key={idx} className={`cl-row ${l.status === 'done' || l.status === 'closed' ? 'done' : ''} ${l.status === 'in_progress' ? 'is-active' : ''}`}>
               {l.kind === 'item' ? (
                 <>
-                  <button className="cbx" title="Сменить статус" onClick={() => {
+                  <button className={`cbx ${l.status === 'in_progress' ? 'cbx-active' : ''}`} title="Сменить статус" onClick={() => {
                     const order: ChecklistLine['status'][] = ['todo', 'in_progress', 'done']
                     const cur = order.indexOf(l.status as ChecklistLine['status'])
                     const next = [...lines]
                     next[idx] = { ...l, status: order[(cur + 1) % order.length] }
                     void save(next)
-                  }}>{l.status === 'done' ? '✓' : ''}</button>
+                  }}>{cbxGlyph(l.status)}</button>
                   <span className="cl-t">{l.text}</span>
                   <span className="badge" style={{ ['--bc' as string]: CLS_COLORS[l.status ?? 'todo'] }}>{l.status}</span>
                 </>

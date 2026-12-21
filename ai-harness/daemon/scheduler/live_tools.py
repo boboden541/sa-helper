@@ -1,0 +1,114 @@
+"""Живые MCP-колбэки демона (FNR-21 FR-1.3 checklist_sync, FR-3.2 submit_report)."""
+
+from __future__ import annotations
+
+from repository.models import Task, User
+
+
+def default_checklist_kind(status_key: str | None) -> str:
+    """Чеклист этапа по умолчанию по текущему статусу задачи."""
+    sk = (status_key or "").strip()
+    if sk in ("in_review", "review_ready"):
+        return "reviewer"
+    if sk in ("in_testing", "qa_ready"):
+        return "tester"
+    if sk == "psi_review":
+        return "psi"
+    return "developer"
+
+
+def checklist_sync_factory(maker, task_id, default_kind: str):
+    """Колбэк для mcp__harness__checklist_sync и авто-моста TodoWrite:
+    пишет пункты напрямую в Postgres, чтобы UI обновлялся через SSE в реальном времени."""
+
+    async def checklist_sync(
+        *, kind: str | None = None, mode: str = "set", items: list[dict] | None = None
+    ) -> dict:
+        from usecase.journal.checklists import sync_checklist_items
+
+        eff_kind = (kind or "").strip() or default_kind
+        async with maker() as s:
+            task = await s.get(Task, task_id)
+            if task is None:
+                return {"ok": False, "error": "Задача не найдена"}
+            return await sync_checklist_items(s, task, eff_kind, mode=mode, items=items)
+
+    return checklist_sync
+
+
+def validate_report_factory(maker, task_id, agent_id, status_key: str):
+    """Колбэк валидации для mcp__harness__submit_report (FNR-21 FR-3.2):
+    проверяет proposed_transition прямо внутри сессии по FlowGraph задачи,
+    возвращая список допустимых переходов при ошибке (0 сгоревших прогонов)."""
+
+    async def validate_report(payload: dict) -> dict:
+        status = str(payload.get("status") or "").strip()
+        if status not in ("success", "failed", "blocked"):
+            return {
+                "ok": False,
+                "error": f"Недопустимый status={status!r}; ожидается success | failed | blocked",
+            }
+        summary = str(payload.get("summary_md") or "").strip()
+        if not summary:
+            return {"ok": False, "error": "summary_md обязателен (опиши итог работы)"}
+
+        pt = payload.get("proposed_transition")
+        if pt is None or status != "success":
+            return {"ok": True}
+        if not isinstance(pt, dict) or not isinstance(pt.get("to"), str) or not pt["to"].strip():
+            return {
+                "ok": False,
+                "error": (
+                    'proposed_transition должен быть объектом {"to": "<статус>", "reason": "..."}'
+                ),
+            }
+        target = pt["to"].strip()
+
+        from domain.transition.graph import load_graph
+        from usecase.task.transition import task_flow_version_id
+
+        async with maker() as s:
+            task = await s.get(Task, task_id)
+            if task is None:
+                return {"ok": True}
+            graph = await load_graph(s, await task_flow_version_id(s, task))
+            cur = task.status_key or status_key
+            allowed_agent = [
+                e.to_status
+                for e in graph.edges_from(cur)
+                if e.runner in ("agent", "auto_or_agent") and e.to_status != "canceled"
+            ]
+            edge = graph.edge(cur, target)
+            if edge is None:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Нет перехода «{cur}» → «{target}» в flow задачи. "
+                        f"Допустимые переходы агента: {', '.join(allowed_agent) or 'нет'}"
+                    ),
+                    "allowed_transitions": allowed_agent,
+                }
+            if edge.runner == "auto":
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Переход «{cur}» → «{target}» имеет исполнителя auto (выполняет "
+                        "автозеркало). Вызови submit_report БЕЗ proposed_transition."
+                    ),
+                    "allowed_transitions": allowed_agent,
+                }
+            if edge.runner == "human" or target == "canceled":
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Переход «{cur}» → «{target}» недоступен агенту (только человек). "
+                        f"Допустимые переходы: {', '.join(allowed_agent) or 'нет'}"
+                    ),
+                    "allowed_transitions": allowed_agent,
+                }
+            agent = await s.get(User, agent_id)
+            if agent is None:
+                return {"ok": True}
+        return {"ok": True}
+
+    return validate_report

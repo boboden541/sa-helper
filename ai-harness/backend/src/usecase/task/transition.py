@@ -165,6 +165,9 @@ async def apply_transition(
 
         await watch_rework(session, task, prev_key)
     if commit:
+        from infrastructure.wakeup import notify_daemon
+
+        await notify_daemon(session, f"transition:{task.code}:{to}")
         await session.commit()
 
     # каскад терминального статуса по связям (решение владельца 26.10.2026):

@@ -15,11 +15,11 @@ from daemon.scheduler.helpers import _chronicle
 
 
 class StampQueueMixin:
-    _STAMP_NEXT = {
-        "review_ready": ("review", "in_review"),
-        "in_review": ("review", "qa_ready"),
-        "qa_ready": ("qa", "in_testing"),
-        "in_testing": ("qa", "done"),
+    _STAMP_NEXT: dict[str, tuple[str, tuple[str, ...]]] = {
+        "review_ready": ("review", ("in_review",)),
+        "in_review": ("review", ("qa_ready", "in_testing")),
+        "qa_ready": ("qa", ("in_testing",)),
+        "in_testing": ("qa", ("done",)),
     }
 
     async def _tick_stamp_fast_path(self, session: AsyncSession) -> int:
@@ -47,7 +47,7 @@ class StampQueueMixin:
         )
         moved = 0
         for task in rows:
-            kind, to = self._STAMP_NEXT[task.status_key]
+            kind, targets = self._STAMP_NEXT[task.status_key]
             # зелёная пачка обязательна для быстрого пути (СТ FNR-19 4.1.2):
             # красная механика не проходит «по печати старой дельты». Проекты
             # без декларации (пачек нет) не затронуты — путь работает как прежде
@@ -69,7 +69,8 @@ class StampQueueMixin:
             from usecase.task.transition import task_flow_version_id
 
             graph = await load_graph(session, await task_flow_version_id(session, task))
-            if graph.edge(task.status_key, to) is None:
+            to = next((t for t in targets if graph.edge(task.status_key, t) is not None), None)
+            if to is None:
                 continue
             if to == "done":
                 try:

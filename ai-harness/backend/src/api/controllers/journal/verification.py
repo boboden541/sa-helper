@@ -261,6 +261,9 @@ async def question_answer(
         await resolve_notification(session, task.code, ["agent_question"])
     await session.flush()
     await session.refresh(q)
+    from infrastructure.wakeup import notify_daemon
+
+    await notify_daemon(session, f"question_answered:{task.code}")
     await session.commit()
     return {"ok": True, "question": _question_out(q, actor.name)}
 

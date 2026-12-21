@@ -76,7 +76,9 @@ from domain.verification.command_zones import host_trusted as _host_trusted
 __all__ = [
     "ALLOW",
     "ASK",
+    "MODE_AUTO",
     "MODE_ENFORCE",
+    "MODE_INTERACTIVE",
     "MODE_OFF",
     "REFUSE",
     "command_signature",
@@ -96,8 +98,26 @@ ALLOW = "allow"
 ASK = "ask"
 REFUSE = "refuse"
 
+MODE_AUTO = "auto"
+MODE_INTERACTIVE = "interactive"
 MODE_ENFORCE = "enforce"
 MODE_OFF = "off"
+
+_VALID_MODES = (MODE_AUTO, MODE_INTERACTIVE, MODE_ENFORCE, MODE_OFF)
+
+# Бесконечные dev-серверы / вотчеры в foreground без timeout/nohup/& (из craft-anything):
+# такой процесс никогда не завершается и молча сжигает весь бюджет времени прогона.
+_DEV_SERVER_FG_RE = re.compile(
+    r"^(?:"
+    r"(?:npm|pnpm|yarn)\s+(?:run\s+)?(?:dev|start|watch)\b"
+    r"|(?:npx\s+)?vite(?:\s|$)(?!.*--version)(?!.*\bbuild\b)(?!.*\bpreview\b)"
+    r"|(?:npx\s+)?next\s+dev\b"
+    r"|uvicorn\b.*--reload\b"
+    r"|(?:npx\s+)?(?:pytest|vitest)\b.*--watch\b"
+    r"|cargo\s+watch\b"
+    r"|(?:pytest-watch|ptw|nodemon)\b"
+    r")"
+)
 
 # Разрушительные действия: отказ всегда (человек делает их сам)
 REFUSE_DEFAULT: tuple[str, ...] = (
@@ -230,7 +250,13 @@ def classify_simple(
     text = normalize_command(part)
     if not text:
         return ALLOW, ""
-    tokens = _tokens(text)
+    raw_tokens = _tokens(text)
+    # фоновый запуск (&) или явная обёртка nohup/timeout — dev-сервер не повесит прогон
+    bounded_or_bg = text.rstrip().endswith("&") or (
+        bool(raw_tokens)
+        and raw_tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower() in ("nohup", "timeout")
+    )
+    tokens = list(raw_tokens)
     while tokens and tokens[0] in _WRAPPERS:
         tokens = tokens[1:]
         while tokens and tokens[0].startswith("-"):
@@ -240,6 +266,14 @@ def classify_simple(
     if not tokens:
         return ALLOW, ""
     program = tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if not bounded_or_bg:
+        fg_body = program + (" " + " ".join(tokens[1:]) if len(tokens) > 1 else "")
+        if _DEV_SERVER_FG_RE.search(fg_body):
+            return (
+                REFUSE,
+                f"{program}: бесконечный dev-сервер/вотчер в foreground зависнет — "
+                "запусти в фоне (nohup … &) с timeout или используй harness_check",
+            )
     # docker: чужой песок — защищённая зона (свои контейнеры — рабочая зона);
     # guard с мнением побеждает, иначе решают встроенные списки ниже
     if program == "docker":
@@ -498,7 +532,7 @@ def policy_from_settings(
     if task_code:
         task_prefix = "harness-" + re.sub(r"[^a-z0-9]", "", str(task_code).lower())
     return {
-        "mode": mode if mode in (MODE_ENFORCE, MODE_OFF) else MODE_ENFORCE,
+        "mode": mode if mode in _VALID_MODES else MODE_ENFORCE,
         "refuse": refuse,
         "ask": ask,
         "allowed": [normalize_command(c) for c in (allowed_commands or []) if c.strip()],
@@ -541,8 +575,13 @@ def _merge_patterns(value: str | None, default: tuple[str, ...]) -> tuple[str, .
 
 def decide_with_policy(command: str, policy: dict) -> tuple[str, str]:
     """Решение с учётом режима, «всегда разрешать» (точная строка или
-    сигнатура), доверенных хостов и защищённых зон."""
-    if policy.get("mode") == MODE_OFF:
+    сигнатура), доверенных хостов и защищённых зон.
+
+    В режиме `auto` (FNR-21 FR-4): железный щит (`REFUSE` — живой контур,
+    разрушительные операции, foreground dev-серверы) работает всегда, а класс
+    `ASK` разрешается автоматически без пауз ожидания человека."""
+    mode = policy.get("mode")
+    if mode == MODE_OFF:
         return ALLOW, ""
     normalized = normalize_command(command)
     allowed = set(policy.get("allowed") or [])
@@ -551,7 +590,7 @@ def decide_with_policy(command: str, policy: dict) -> tuple[str, str]:
     signature = command_signature(command)
     if signature and signature in allowed:
         return ALLOW, f"разрешено навсегда по сигнатуре ({signature})"
-    return decide_command(
+    verdict, reason = decide_command(
         command,
         tuple(policy.get("refuse") or ()),
         tuple(policy.get("ask") or ()),
@@ -560,6 +599,9 @@ def decide_with_policy(command: str, policy: dict) -> tuple[str, str]:
         protected_ports=policy.get("protected_ports") or frozenset(),
         protected_dbs=policy.get("protected_dbs") or (),
     )
+    if verdict == ASK and mode == MODE_AUTO:
+        return ALLOW, f"auto_mode: {reason} (разрешено автоматически)"
+    return verdict, reason
 
 
 def consent_verdict(text: str) -> tuple[bool, bool]:

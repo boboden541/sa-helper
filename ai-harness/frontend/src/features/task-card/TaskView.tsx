@@ -7,6 +7,7 @@
 
 import { useEffect, useState, type PointerEvent as RPointerEvent } from 'react'
 import { api, type TaskCard } from '../../api/client'
+import type { ChecklistLine } from '../../shared/checklist'
 import { S_LABEL } from '../../shared/refs'
 import { XIcon } from '../../shared/chips'
 import { toast } from '../../shared/toast'
@@ -113,6 +114,7 @@ function TaskBody({ code, page }: { code: string; page?: boolean }) {
   const [chronicle, setChronicle] = useState<ChronicleItem[]>([])
   const [liveRun, setLiveRun] = useState<LiveRun | null>(null)
   const [lastLog, setLastLog] = useState('')
+  const [liveChecklists, setLiveChecklists] = useState<Record<string, ChecklistLine[]>>({})
 
   // подпись статуса: точная — из flow-версии задачи (gate.labels),
   // фолбэк — канонический словарь; кастомные статусы владельца не показываются ключами
@@ -146,6 +148,22 @@ function TaskBody({ code, page }: { code: string; page?: boolean }) {
         if (['question', 'answer', 'policy', 'check'].includes(d.kind)) reload()
       } catch { /* ignore */ }
     })
+    es.addEventListener('checklists', (e) => {
+      try {
+        const raw = JSON.parse((e as MessageEvent).data) as Record<
+          string,
+          { kind: string; text: string; status: string; level?: number }[]
+        >
+        const next: Record<string, ChecklistLine[]> = {}
+        for (const [k, arr] of Object.entries(raw || {})) {
+          next[k] = (arr ?? []).map((i) =>
+            i.kind === 'heading'
+              ? { kind: 'heading', level: i.level ?? 1, text: i.text }
+              : { kind: 'item', text: i.text, status: i.status as ChecklistLine['status'] })
+        }
+        setLiveChecklists(next)
+      } catch { /* ignore */ }
+    })
     es.addEventListener('chronicle', (e) => {
       try {
         const item = JSON.parse((e as MessageEvent).data) as ChronicleItem
@@ -174,9 +192,18 @@ function TaskBody({ code, page }: { code: string; page?: boolean }) {
       <DescBlock code={code} card={card} reload={reload} />
       <ChecksBlock code={code} checks={card.checks ?? []} claims={card.claims ?? []}
         unknowns={card.unknowns ?? []} reload={reload} />
-      {typeVisible.developer && <ChecklistBlock code={code} kind="developer" title="Smart чек-лист разработчика" />}
-      {typeVisible.reviewer && <ChecklistBlock code={code} kind="reviewer" title="Чек-лист ревьюера" />}
-      {typeVisible.tester && <ChecklistBlock code={code} kind="tester" title="Чек-лист тестировщика" />}
+      {typeVisible.developer && (
+        <ChecklistBlock code={code} kind="developer" title="Smart чек-лист разработчика"
+          liveItems={liveChecklists.developer} isRunning={Boolean(liveRun)} />
+      )}
+      {typeVisible.reviewer && (
+        <ChecklistBlock code={code} kind="reviewer" title="Чек-лист ревьюера"
+          liveItems={liveChecklists.reviewer} isRunning={Boolean(liveRun)} />
+      )}
+      {typeVisible.tester && (
+        <ChecklistBlock code={code} kind="tester" title="Чек-лист тестировщика"
+          liveItems={liveChecklists.tester} isRunning={Boolean(liveRun)} />
+      )}
       {card.type === 'story' && <PsiBlock code={code} reload={reload} psiPath={card.psiPath ?? null} />}
       {typeVisible.reviewer && <ArtifactBlock code={code} kind="review_report" title="Отчёт о ревью" />}
       {typeVisible.tester && card.type !== 'story' && <ArtifactBlock code={code} kind="qa_report" title="Отчёт о тестировании" />}

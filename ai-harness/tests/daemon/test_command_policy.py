@@ -607,3 +607,70 @@ def test_live_contour_survives_arbitrary_settings():
     ):
         verdict, _ = decide_with_policy(cmd, weird)
         assert verdict == REFUSE, cmd
+
+
+def test_auto_mode_allows_ask_but_preserves_refuse_and_live_shield():
+    """FNR-21 FR-4: в auto-режиме команды класса ASK выполняются автономно
+    с аудит-префиксом `auto_mode:`, но жёсткий REFUSE и щит живого контура
+    не ослабляются."""
+    auto_pol = policy_from_settings({"daemon.command_policy": "auto"})
+    for cmd in (
+        "rm -rf src/legacy",
+        "sudo apt install curl",
+        "curl -X POST https://api.example.com/hook -d '{}'",
+        'eval "$CMD"',
+    ):
+        verdict, reason = decide_with_policy(cmd, auto_pol)
+        assert verdict == ALLOW, cmd
+        assert reason.startswith("auto_mode:"), (cmd, reason)
+
+    # REFUSE-щит в auto-режиме НЕ ослабляется
+    for cmd in (
+        "git push origin main",
+        "git push --force",
+        "rm -rf /",
+        "docker exec ai-harness-postgres psql -c 'UPDATE 1'",
+        "docker kill ai-harness-daemon",
+        "curl -s -X POST http://127.0.0.1:8000/api/v1/tasks -d '{}'",
+        "psql -h localhost -p 5433 -d ai_harness -c 'DELETE FROM task'",
+    ):
+        verdict, _ = decide_with_policy(cmd, auto_pol)
+        assert verdict == REFUSE, cmd
+
+    # interactive ведёт себя так же, как enforce (спрашивает человека)
+    inter = policy_from_settings({"daemon.command_policy": "interactive"})
+    assert decide_with_policy("rm -rf src/legacy", inter)[0] == ASK
+    assert decide_with_policy("git push origin main", inter)[0] == REFUSE
+
+
+def test_foreground_dev_server_guard():
+    """FNR-21 FR-4.4: бесконечные foreground dev-серверы и watch-процессы
+    отклоняются (защита от 30-минутных зависаний), а фоновый запуск / timeout /
+    разовые сборки разрешены."""
+    for blocked in (
+        "npm run dev",
+        "yarn dev",
+        "pnpm start",
+        "vite",
+        "npx vite --port 5173",
+        "next dev",
+        "uvicorn app:app --reload",
+        "pytest --watch",
+        "vitest --watch",
+        "cargo watch -x test",
+    ):
+        verdict, reason = decide_command(blocked)
+        assert verdict == REFUSE, blocked
+        assert "dev-сервер" in reason or "watch" in reason, (blocked, reason)
+
+    for ok in (
+        "nohup npm run dev > /tmp/dev.log 2>&1 &",
+        "timeout 10 npm run dev",
+        "npm run build",
+        "npx vite build",
+        "npm test",
+        "pytest -q",
+        "uvicorn --version",
+        "nohup npm start &",
+    ):
+        assert decide_command(ok)[0] == ALLOW, ok

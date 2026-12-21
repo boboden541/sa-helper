@@ -1,4 +1,4 @@
-# Встроенный пресет flow: задача на тестирование (постановка, «Задача на тестирование»)
+# Встроенный пресет flow: задача на тестирование (FNR-21 FR-1: без подготовщика на todo)
 statuses:
   - key: pending
     label: На рассмотрении
@@ -6,14 +6,14 @@ statuses:
     entry: true
     stage_desc: "Ожидает ручной модерации"
   - key: todo
-    label: Готово к тестированию
+    label: К работе
     alias: todo
-    stage_desc: "Формируется чеклист тестирования"
+    stage_desc: "Очередь к тестированию — демон автоматически переводит в «На тестировании»"
   - key: in_testing
     label: На тестировании
     alias: testing
     gate: tester
-    stage_desc: "Ручное тестирование; отчёт в формате ПСИ"
+    stage_desc: "Тестировщик составляет чеклист, проводит тестирование и пишет отчёт в формате ПСИ"
   - key: done
     label: Готово
     alias: done
@@ -32,11 +32,10 @@ statuses:
 transitions:
   - {from: pending, to: todo, runner: human, display: "Ручное вмешательство"}
   - {from: pending, to: canceled, runner: human, display: "Ручное вмешательство"}
-  - {from: todo, to: in_testing, runner: agent, display: "автомат"}
+  - {from: todo, to: in_testing, runner: auto_or_agent, cond_checklist: false, display: "Автоматически (взятие в тестирование)"}
   - {from: todo, to: blocked, runner: human, display: "Ручное вмешательство"}
   - {from: todo, to: canceled, runner: human, display: "Ручное вмешательство"}
   - {from: in_testing, to: done, runner: agent, display: "автомат (этап пройден)", cond_artifact: true}
   - {from: in_testing, to: blocked, runner: auto_or_agent, display: "Автоматом или ручное вмешательство"}
-  - {from: in_testing, to: canceled, runner: human, display: "Ручное вмешательство"}
   - {from: blocked, to: in_testing, runner: auto_or_agent, display: "Автоматом или ручное вмешательство"}
   - {from: blocked, to: canceled, runner: human, display: "Ручное вмешательство"}

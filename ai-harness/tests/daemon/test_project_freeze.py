@@ -541,9 +541,9 @@ async def test_ac_422_7_manual_transition_not_frozen_by_project_pause(fengine, t
 
         actor = (await s.execute(sa.select(User).where(User.name == "Алексей"))).scalar_one()
         task = await apply_transition(
-            s, actor, "FZ-801", "review_ready", comment="Ручной перевод на ревью"
+            s, actor, "FZ-801", "in_review", comment="Ручной перевод на ревью"
         )
-        assert task.status_key == "review_ready", "ручной перевод не отклоняется паузой проекта"
+        assert task.status_key == "in_review", "ручной перевод не отклоняется паузой проекта"
 
         # ручной пересчёт истории (путь привязки задачи к истории,
         # controllers/tasks.py) — по прежним правилам, без заморозки

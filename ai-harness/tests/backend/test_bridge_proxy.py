@@ -163,3 +163,124 @@ async def test_bridge_route_requires_master_key(client):
     assert wrong.status_code == 401
     missing = await client.post("/v1/messages", json={"model": "m"})
     assert missing.status_code == 401
+
+
+def test_sse_tail_combines_message_start_and_message_delta():
+    """FNR-21 FR-6.1: Anthropic SSE кладёт input/cache в message_start,
+    а output_tokens — в message_delta; _SSETail собирает оба события."""
+    tail = _SSETail()
+    acc: dict[str, int] = {}
+    start_evt = (
+        b"event: message_start\n"
+        b'data: {"type":"message_start","message":{"id":"msg_1","usage":{'
+        b'"input_tokens":1200,"cache_read_input_tokens":4500,'
+        b'"cache_creation_input_tokens":300,"output_tokens":1}}}\n\n'
+    )
+    delta_evt = (
+        b"event: message_delta\n"
+        b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},'
+        b'"usage":{"output_tokens":280}}\n\n'
+    )
+    tail.feed(start_evt, acc)
+    tail.feed(delta_evt, acc)
+    tail.finalize(acc)
+    assert acc == {
+        "input_tokens": 1200,
+        "output_tokens": 280,
+        "cache_read_input_tokens": 4500,
+        "cache_creation_input_tokens": 300,
+    }
+
+
+def test_sse_tail_parses_non_streaming_json_usage():
+    tail = _SSETail()
+    acc: dict[str, int] = {}
+    payload = json.dumps(
+        {
+            "id": "msg_2",
+            "type": "message",
+            "usage": {
+                "input_tokens": 500,
+                "output_tokens": 90,
+                "cache_read_input_tokens": 2000,
+                "cache_creation_input_tokens": 100,
+            },
+        }
+    ).encode()
+    tail.feed(payload, acc)
+    tail.finalize(acc)
+    assert acc == {
+        "input_tokens": 500,
+        "output_tokens": 90,
+        "cache_read_input_tokens": 2000,
+        "cache_creation_input_tokens": 100,
+    }
+
+
+async def test_accumulate_updates_last_context_tokens_and_run_id(_test_db):
+    maker = async_sessionmaker(_test_db, expire_on_commit=False)
+    async with maker() as s:
+        task_row = (
+            await s.execute(
+                sa.text(
+                    "INSERT INTO task (id, project_id, code, task_type_id, title, description_md, "
+                    "status_key, flow_version_id, priority, author_id) "
+                    "SELECT gen_random_uuid(), p.id, 'AH-CTX', t.id, 'Т', '', 'todo', fv.id, "
+                    "'medium', u.id FROM project p, task_type t, flow_version fv, \"user\" u "
+                    "WHERE p.mnemonic='AH' AND t.key='common_task' AND fv.task_type_id = t.id "
+                    "AND fv.is_current AND u.name='Алексей' LIMIT 1 RETURNING id"
+                )
+            )
+        ).scalar_one()
+        agent = (
+            await s.execute(sa.text("SELECT id FROM \"user\" WHERE name='Алексей' LIMIT 1"))
+        ).scalar_one()
+        run = TaskRun(
+            task_id=task_row, agent_id=agent, status_key="executing", session_id=None
+        )
+        s.add(run)
+        await s.commit()
+        run_id = str(run.id)
+
+    # Ход 1: корреляция по x-harness-run-id даже при session_id=None
+    await _accumulate(
+        None,
+        {
+            "input_tokens": 1000,
+            "output_tokens": 200,
+            "cache_read_input_tokens": 8000,
+            "cache_creation_input_tokens": 500,
+        },
+        run_id=run_id,
+    )
+    # Ход 2: контекст вырос до 14000, суммарные токены копятся
+    await _accumulate(
+        None,
+        {
+            "input_tokens": 2000,
+            "output_tokens": 300,
+            "cache_read_input_tokens": 12000,
+            "cache_creation_input_tokens": 0,
+        },
+        run_id=run_id,
+    )
+    async with maker() as s:
+        row = await s.get(TaskRun, run.id)
+        assert row is not None
+        assert (row.input_tokens, row.output_tokens, row.cache_tokens) == (3000, 500, 20500)
+        assert row.last_context_tokens == 14000
+
+
+async def test_anthropic_proxy_auth_and_not_found(client):
+    bad = await client.post(
+        "/v1/anthropic/11111111-1111-1111-1111-111111111111/v1/messages",
+        json={"model": "m", "messages": []},
+        headers={"x-api-key": "wrong"},
+    )
+    assert bad.status_code == 401
+    not_found = await client.post(
+        "/v1/anthropic/11111111-1111-1111-1111-111111111111/v1/messages",
+        json={"model": "m", "messages": []},
+        headers={"x-api-key": "sk-harness-bridge"},
+    )
+    assert not_found.status_code == 404

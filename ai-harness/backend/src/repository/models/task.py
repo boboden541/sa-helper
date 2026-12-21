@@ -302,6 +302,10 @@ class TaskRun(Base):
     input_tokens: Mapped[int] = mapped_column(BigInteger, default=0, server_default=text("0"))
     output_tokens: Mapped[int] = mapped_column(BigInteger, default=0, server_default=text("0"))
     cache_tokens: Mapped[int] = mapped_column(BigInteger, default=0, server_default=text("0"))
+    # заполненность окна последнего одиночного хода и фактическая модель прогона (FNR-21 FR-6/FR-7)
+    last_context_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
+    model_used: Mapped[str | None] = mapped_column(String(128))
+    connection_name: Mapped[str | None] = mapped_column(String(64))
     session_id: Mapped[str | None] = mapped_column(
         String(64)
     )  # SDK-сессия прогона — для resume (30.10.2026)

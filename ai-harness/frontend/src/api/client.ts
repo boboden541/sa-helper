@@ -148,6 +148,7 @@ export interface ProjectInfo {
   pauseReason?: string | null
   pathStatus?: string | null     // ok | missing | readonly | unknown
   pathDetail?: string | null
+  commandPolicyMode?: string     // '' | auto | interactive | enforce | off
 }
 
 // Живое состояние проекта: раздел projects потока /api/v1/activity/stream (AH-295)
@@ -285,13 +286,17 @@ export const api = {
       method: 'POST', body: JSON.stringify({ to, reason }),
     }),
   runs: (code: string) =>
-    request<{ id: string; attempt: number; running: boolean; stale: boolean; outcome: string | null; agent: string; input: number; output: number; cache: number; tokens: number; startedAt: string; heartbeatAt: string | null; finishedAt: string | null; statusKey: string; logPruned: boolean; logRetentionDays: number }[]>(`/api/v1/tasks/${code}/runs`),
+    request<{ id: string; attempt: number; running: boolean; stale: boolean; outcome: string | null; agent: string; input: number; output: number; cache: number; tokens: number; lastContextTokens?: number; modelUsed?: string; connectionName?: string; startedAt: string; heartbeatAt: string | null; finishedAt: string | null; statusKey: string; logPruned: boolean; logRetentionDays: number }[]>(`/api/v1/tasks/${code}/runs`),
   runLog: (runId: string, after = 0) =>
     request<{ items: { seq: number; kind: string; text: string | null; data?: { [k: string]: unknown } | null; at: string }[]; last: number }>(`/api/v1/runs/${runId}/log?after=${after}`),
   runlogRetention: () =>
     request<{ days: number }>('/api/v1/runlog-retention'),
   runlogRetentionSet: (days: number) =>
     request<{ ok: boolean; days: number }>('/api/v1/runlog-retention', { method: 'POST', body: JSON.stringify({ days }) }),
+  commandPolicyMode: () =>
+    request<{ mode: string }>('/api/v1/command-policy-mode'),
+  commandPolicyModeSet: (mode: string) =>
+    request<{ ok: boolean; mode: string }>('/api/v1/command-policy-mode', { method: 'PUT', body: JSON.stringify({ mode }) }),
   interrupt: (code: string, reason: string) =>
     request<{ ok: boolean }>(`/api/v1/tasks/${code}/interrupt`, { method: 'POST', body: JSON.stringify({ reason }) }),
   chronicle: (code: string) =>
@@ -386,7 +391,7 @@ export const api = {
     request<{ version: number; isPublished: boolean; statuses: { key: string; label: string; aliasColumnId: string; gate?: string; stageDesc?: string; entry: boolean; terminal: boolean; blocking: boolean }[]; transitions: { from: string; to: string; runner: string; display: string; rule?: string }[] }>(
       `/api/v1/flows/${typeKey}`),
   requestProviders: () =>
-    request<{ id: string; name: string; protocol: string; url: string; model: string; tokenTail: string; checkStatus: string; isActive: boolean }[]>('/api/v1/connections'),
+    request<{ id: string; name: string; protocol: string; url: string; model: string; fastModel?: string; contextWindowTokens?: number; tokenTail: string; checkStatus: string; isActive: boolean }[]>('/api/v1/connections'),
   aliasColumns: () => request<{ id: string; label: string; color: string; position: number }[]>('/api/v1/alias-columns'),
   saveDraft: (typeKey: string, definition: unknown) =>
     request<{ version: number }>(`/api/v1/flows/${typeKey}/draft`, { method: 'PUT', body: JSON.stringify(definition) }),

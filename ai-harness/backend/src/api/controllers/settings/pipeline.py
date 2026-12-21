@@ -86,3 +86,67 @@ async def pipeline_pause(
     не закрываются — остановку выполняет демон на следующем тике (СТ FNR_17
     §4.5.1.4). В ответе stopRequested — число незавершённых не-чат прогонов."""
     return await pipeline_uc.pause(session, actor, paused=payload.paused, reason=payload.reason)
+
+
+# ---------- режим политики команд (FNR-21 FR-4: Auto Mode) ------------------
+
+
+class CommandPolicyModeIn(BaseModel):
+    mode: str
+    model_config = ConfigDict(extra="forbid")
+
+
+@router.get("/command-policy-mode")
+async def command_policy_mode_get(
+    session: AsyncSession = Depends(get_session), actor: User = Depends(get_actor)
+):
+    import sqlalchemy as sa
+    from repository.models import AppSetting
+
+    val = (
+        await session.execute(
+            sa.select(AppSetting.value).where(AppSetting.key == "daemon.command_policy")
+        )
+    ).scalar_one_or_none()
+    return {"mode": (val or "enforce").strip().lower()}
+
+
+@router.put("/command-policy-mode")
+async def command_policy_mode_set(
+    payload: CommandPolicyModeIn,
+    session: AsyncSession = Depends(get_session),
+    actor: User = Depends(get_actor),
+):
+    import sqlalchemy as sa
+    from domain.verification.command_policy import (
+        MODE_AUTO,
+        MODE_ENFORCE,
+        MODE_INTERACTIVE,
+        MODE_OFF,
+    )
+    from repository.models import AppSetting
+    from usecase.journal.settings_journal import record_and_commit
+
+    from api.middleware.errors import ApiError
+
+    mode = (payload.mode or "").strip().lower()
+    if mode not in (MODE_AUTO, MODE_INTERACTIVE, MODE_ENFORCE, MODE_OFF):
+        raise ApiError(400, "Режим политики команд: auto, interactive, enforce или off")
+    row = (
+        await session.execute(
+            sa.select(AppSetting).where(AppSetting.key == "daemon.command_policy")
+        )
+    ).scalar_one_or_none()
+    old = row.value if row else "enforce"
+    if row is None:
+        session.add(AppSetting(key="daemon.command_policy", value=mode))
+    else:
+        row.value = mode
+    await record_and_commit(
+        session,
+        actor.id,
+        "settings",
+        f"Режим политики команд изменён: {old} → {mode}",
+        [{"field": "daemon.command_policy", "old": old, "new": mode}],
+    )
+    return {"ok": True, "mode": mode}

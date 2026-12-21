@@ -1,11 +1,23 @@
-// Живые логи прогона агента (решение владельца 26.10.2026): SSE-поток с
-// фолбэком на поллинг; строки — промт (свёрнут), размышления (целиком),
-// вызовы инструментов, результаты, отчёт; кнопка «Прервать» (ФТ-ah-32).
+// Живые логи прогона агента (FNR-21 FR-8.2):
+// SSE-поток с фолбэком на поллинг; Markdown-рендер мыслей и отчётов,
+// сгруппированные карточки инструментов (Bash-терминал, Edit-diff, Read/Grep),
+// фильтры по категориям, поиск и бейджи модели/контекста на чипах прогонов.
 
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../../api/client'
 import { fmtTokens } from '../../shared/live'
+import { renderMarkdown } from '../../shared/markdown'
 import { toast } from '../../shared/toast'
+import {
+  computeLineDiff,
+  groupLogLines,
+  stripAnsi,
+  summarizeToolCall,
+  toolLabel,
+  type GroupedEntry,
+  type LogCategory,
+  type LogLine,
+} from './runLogModel'
 
 interface RunInfo {
   id: string
@@ -22,61 +34,181 @@ interface RunInfo {
   output: number
   cache: number
   tokens: number
-  logPruned: boolean  // сырые строки удалены хранением (окно logRetentionDays)
+  lastContextTokens?: number
+  modelUsed?: string
+  connectionName?: string
+  logPruned: boolean
   logRetentionDays: number
 }
-
-interface LogLine { seq: number; kind: string; text: string | null; data?: { [k: string]: unknown } | null; at: string }
 
 const KIND_LABEL: Record<string, string> = {
   prompt: 'промт', thinking: 'агент', tool: 'инструмент', tool_result: 'результат',
   system: 'система', report: 'отчёт',
-  // верификация и диалог (0021)
   question: 'вопрос', answer: 'ответ', policy: 'политика', check: 'проверка',
-  // подзадачи по ходу работы (AH-196)
-  create_tasks: 'подзадачи',
+  checklist: 'чеклист', create_tasks: 'подзадачи', resource: 'ресурс', stop: 'стоп',
 }
 const KIND_COLOR: Record<string, string> = {
   prompt: '#c07d1e', thinking: '#3d63d2', tool: '#7d4fd1',
   tool_result: '#8792a3', system: '#8792a3', report: '#25935b',
   question: '#c2601a', answer: '#25935b', policy: '#c0392b', check: '#7d4fd1',
-  create_tasks: '#25935b',
+  checklist: '#25935b', create_tasks: '#25935b', resource: '#1a73e8', stop: '#c0392b',
 }
 
-function Line({ l }: { l: LogLine }) {
-  const color = KIND_COLOR[l.kind] ?? '#8792a3'
-  if (l.kind === 'prompt') {
+type FilterKey = 'all' | LogCategory
+
+const FILTERS: [FilterKey, string][] = [
+  ['all', 'Всё'],
+  ['thought', 'Мысли и отчёты'],
+  ['tool', 'Инструменты'],
+  ['check', 'Проверки'],
+  ['policy', 'Политика / Вопросы'],
+]
+
+function ToolBody({ name, input, result }: {
+  name: string
+  input?: Record<string, unknown>
+  result?: LogLine
+}) {
+  const outText = result?.text ? stripAnsi(result.text) : ''
+  if (name === 'Bash') {
+    const cmd = String(input?.command ?? '')
     return (
-      <details className="rl-row">
-        <summary style={{ color }}><b>промт</b> · скилл и контекст задачи ({(l.text ?? '').length} симв.)</summary>
-        <pre>{l.text}</pre>
-      </details>
-    )
-  }
-  if (l.kind === 'tool') {
-    const inp = l.data?.input ? JSON.stringify(l.data.input, null, 1) : ''
-    return (
-      <div className="rl-row">
-        <span className="rl-kind" style={{ color }}>{KIND_LABEL[l.kind]}</span>
-        <code className="rl-tool">{l.text}</code>
-        {inp && <details><summary>аргументы</summary><pre>{inp}</pre></details>}
+      <div className="rl-tool-body">
+        {cmd && <pre className="rl-term-cmd">$ {cmd}</pre>}
+        {outText && <pre className="rl-term-out">{outText}</pre>}
       </div>
     )
   }
+  if (name === 'Edit' && input && ('old_string' in input || 'new_string' in input)) {
+    const diff = computeLineDiff(String(input.old_string ?? ''), String(input.new_string ?? ''))
+    return (
+      <div className="rl-tool-body">
+        <div className="rl-diff">
+          {diff.map((d, idx) => (
+            <div key={idx} className={`rl-diff-line rl-diff-${d.kind}`}>
+              <span className="rl-diff-sign">{d.kind === 'del' ? '-' : d.kind === 'add' ? '+' : ' '}</span>
+              <span>{d.text}</span>
+            </div>
+          ))}
+        </div>
+        {outText && <pre className="rl-term-out">{outText}</pre>}
+      </div>
+    )
+  }
+  if (name === 'Write' && input?.content) {
+    return (
+      <div className="rl-tool-body">
+        <pre className="rl-term-out">{String(input.content)}</pre>
+        {outText && <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>{outText}</div>}
+      </div>
+    )
+  }
+  const inpJson = input && Object.keys(input).length ? JSON.stringify(input, null, 2) : ''
   return (
-    <div className="rl-row">
-      <span className="rl-kind" style={{ color }}>{KIND_LABEL[l.kind] ?? l.kind}</span>
-      <span className="rl-text">{l.text}</span>
+    <div className="rl-tool-body">
+      {inpJson && <pre className="rl-term-cmd">{inpJson}</pre>}
+      {outText && <pre className="rl-term-out">{outText}</pre>}
     </div>
   )
 }
+
+const EntryRow = memo(function EntryRow({
+  entry,
+  defaultOpen,
+}: {
+  entry: GroupedEntry
+  defaultOpen: boolean
+}) {
+  const { line, result, isError } = entry
+  const color = KIND_COLOR[line.kind] ?? '#8792a3'
+
+  if (line.kind === 'prompt') {
+    return (
+      <details className="rl-card rl-card-meta">
+        <summary className="rl-card-head" style={{ color }}>
+          <span className="rl-badge" style={{ borderColor: color, color }}>промт</span>
+          <span className="rl-summary">скилл и контекст задачи ({(line.text ?? '').length} симв.)</span>
+        </summary>
+        <div className="rl-md" dangerouslySetInnerHTML={{ __html: renderMarkdown(line.text ?? '') }} />
+      </details>
+    )
+  }
+
+  if (line.kind === 'tool') {
+    const name = line.text ?? 'tool'
+    const input = (line.data?.input && typeof line.data.input === 'object')
+      ? (line.data.input as Record<string, unknown>)
+      : undefined
+    const summary = summarizeToolCall(name, input)
+    const open = defaultOpen || isError
+    return (
+      <details className={`rl-card rl-card-tool ${isError ? 'rl-card-err' : ''}`} open={open || undefined}>
+        <summary className="rl-card-head">
+          <span className="rl-tool-pill">{toolLabel(name)}</span>
+          {summary && <code className="rl-tool-sum">{summary}</code>}
+          <span className="sp" />
+          {result && (
+            <span className={`rl-status ${isError ? 'err' : 'ok'}`}>
+              {isError ? '✕ ошибка' : '✓'}
+            </span>
+          )}
+        </summary>
+        <ToolBody name={name} input={input} result={result} />
+      </details>
+    )
+  }
+
+  if (line.kind === 'thinking' || line.kind === 'report') {
+    const isReport = line.kind === 'report'
+    return (
+      <div className={`rl-card ${isReport ? 'rl-card-report' : 'rl-card-thought'}`}>
+        <div className="rl-card-meta-row">
+          <span className="rl-badge" style={{ borderColor: color, color }}>
+            {KIND_LABEL[line.kind]}
+          </span>
+          <span className="rl-time">{fmtTime(line.at)}</span>
+        </div>
+        <div
+          className="rl-md"
+          dangerouslySetInnerHTML={{ __html: renderMarkdown(line.text ?? '') }}
+        />
+      </div>
+    )
+  }
+
+  if (line.kind === 'tool_result') {
+    return (
+      <details className={`rl-card rl-card-tool ${isError ? 'rl-card-err' : ''}`}>
+        <summary className="rl-card-head">
+          <span className="rl-badge" style={{ borderColor: color, color }}>результат</span>
+          <span className="rl-summary">{stripAnsi(line.text ?? '').slice(0, 120)}</span>
+        </summary>
+        <pre className="rl-term-out">{stripAnsi(line.text ?? '')}</pre>
+      </details>
+    )
+  }
+
+  // system, policy, question, answer, check, create_tasks, resource, stop
+  return (
+    <div className={`rl-card rl-card-callout ${isError || line.kind === 'stop' ? 'rl-card-err' : ''}`}>
+      <span className="rl-badge" style={{ borderColor: color, color }}>
+        {KIND_LABEL[line.kind] ?? line.kind}
+      </span>
+      <span className="rl-callout-text">{line.text}</span>
+      <span className="rl-time">{fmtTime(line.at)}</span>
+    </div>
+  )
+})
 
 export function RunLogPanel({ code }: { code: string }) {
   const [runs, setRuns] = useState<RunInfo[]>([])
   const [lines, setLines] = useState<LogLine[]>([])
   const [viewRun, setViewRun] = useState<string | null>(null)
   const [live, setLive] = useState(false)
-  const [nudge, setNudge] = useState(0)  // клик по активному прогону переподключает поток
+  const [nudge, setNudge] = useState(0)
+  const [filter, setFilter] = useState<FilterKey>('all')
+  const [query, setQuery] = useState('')
+  const [expandAll, setExpandAll] = useState(false)
   const boxRef = useRef<HTMLDivElement>(null)
   const pinBottom = useRef(true)
 
@@ -86,7 +218,6 @@ export function RunLogPanel({ code }: { code: string }) {
   const reloadRuns = () => {
     void api.runs(code).then((r) => {
       setRuns(r)
-      // по умолчанию показываем лог последнего прогона
       setViewRun((cur) => cur ?? r[0]?.id ?? null)
     }).catch(() => {})
   }
@@ -94,7 +225,6 @@ export function RunLogPanel({ code }: { code: string }) {
   useEffect(() => {
     const t = setInterval(reloadRuns, 5000)
     return () => clearInterval(t)
-    // reloadRuns пересоздаётся каждым рендером — интервал привязан к code
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [code])
 
@@ -128,7 +258,7 @@ export function RunLogPanel({ code }: { code: string }) {
         const item = JSON.parse(e.data) as LogLine
         last = Math.max(last, item.seq)
         append([item])
-      } catch { /* keep-alive или мусор — игнорируем */ }
+      } catch { /* keep-alive */ }
     }
     es.onerror = () => { es.close(); startPolling() }
     return () => {
@@ -137,22 +267,41 @@ export function RunLogPanel({ code }: { code: string }) {
     }
   }, [active?.id, code, nudge])
 
-  // завершение прогона — добираем хвост поллингом
   useEffect(() => {
     if (active?.id || !viewRun) return
     void api.runLog(viewRun, 0).then((r: { items: LogLine[] }) => setLines(r.items)).catch(() => {})
   }, [active?.id, viewRun])
 
-  // автопрокрутка, если зритель у низа
   useEffect(() => {
     const box = boxRef.current
     if (box && pinBottom.current) box.scrollTop = box.scrollHeight
   }, [lines])
 
+  const grouped = useMemo(() => groupLogLines(lines), [lines])
+
+  const counts = useMemo(() => {
+    const c: Record<FilterKey, number> = { all: grouped.length, thought: 0, tool: 0, check: 0, policy: 0, meta: 0 }
+    for (const g of grouped) c[g.category] += 1
+    return c
+  }, [grouped])
+
+  const visible = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    return grouped.filter((g) => {
+      if (filter !== 'all' && g.category !== filter) return false
+      if (!q) return true
+      const hay = [
+        g.line.text ?? '',
+        g.result?.text ?? '',
+        g.line.data ? JSON.stringify(g.line.data) : '',
+      ].join(' ').toLowerCase()
+      return hay.includes(q)
+    })
+  }, [grouped, filter, query])
+
   const openHistory = (runId: string) => {
     setViewRun(runId)
     void api.runLog(runId, 0).then((r: { items: LogLine[] }) => setLines(r.items)).catch(() => {})
-    // лог лежит ниже списка чипов: без прокрутки «раскрытие» не видно
     requestAnimationFrame(() => boxRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }))
   }
 
@@ -160,7 +309,7 @@ export function RunLogPanel({ code }: { code: string }) {
     const reason = window.prompt('Причина перехвата (обязательно)')
     if (!reason?.trim()) return
     void api.interrupt(code, reason.trim())
-      .then(() => toast(`Прогон прерван: агент будет остановлен на тике демона`, 'ok'))
+      .then(() => toast('Прогон прерван: агент будет остановлен на тике демона', 'ok'))
       .catch((err: Error) => toast(err.message, 'bad'))
   }
 
@@ -176,11 +325,19 @@ export function RunLogPanel({ code }: { code: string }) {
               : r.running ? 'Показать живой лог этого прогона' : 'Показать лог прогона'}>
             <span className="num">#{r.attempt}</span>
             <span>{r.agent}</span>
+            {r.modelUsed && (
+              <span className="mini-chip mono" title={r.connectionName ? `подключение: ${r.connectionName}` : undefined}>
+                {r.modelUsed}
+              </span>
+            )}
             {r.running
               ? <span className="mini-chip mc-accent">{r.stale ? 'пульс потерян' : `работает · пульс ${hbAgo(r.heartbeatAt)}`}</span>
               : <span className={`mini-chip ${r.outcome === 'success' ? 'mc-green' : 'mc-red'}`}>{r.outcome ?? '—'}</span>}
             {r.tokens
               ? <span className="mini-chip" title={`${r.input} вход + ${r.output} ответ + ${r.cache} кэш`}>{fmtTokens(r.tokens)}</span>
+              : null}
+            {r.lastContextTokens
+              ? <span className="mini-chip" title="Заполненность контекста последнего хода">окно {fmtTokens(r.lastContextTokens)}</span>
               : null}
             <span className="muted" style={{ fontSize: 11 }}>{new Date(r.startedAt).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}</span>
           </button>
@@ -192,6 +349,36 @@ export function RunLogPanel({ code }: { code: string }) {
           {live ? 'живой поток' : 'поток недоступен — поллинг 2 с'}
           <span className="fill" />
           <button className="btn danger small" onClick={interrupt}>✕ Прервать</button>
+        </div>
+      )}
+      {grouped.length > 0 && (
+        <div className="rl-toolbar">
+          <div className="rl-filters">
+            {FILTERS.map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                className={`rl-flt ${filter === k ? 'active' : ''}`}
+                onClick={() => setFilter(k)}
+              >
+                {label} <span className="rl-flt-n">{counts[k]}</span>
+              </button>
+            ))}
+          </div>
+          <input
+            className="rl-search"
+            type="search"
+            placeholder="Поиск по логу…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          <button
+            type="button"
+            className="btn small"
+            onClick={() => setExpandAll((v) => !v)}
+          >
+            {expandAll ? 'Свернуть инструменты' : 'Раскрыть инструменты'}
+          </button>
         </div>
       )}
       <div className="rl-box" ref={boxRef}
@@ -206,7 +393,12 @@ export function RunLogPanel({ code }: { code: string }) {
               : 'Лог пуст.'}
           </div>
         )}
-        {lines.map((l) => <Line key={l.seq} l={l} />)}
+        {lines.length > 0 && visible.length === 0 && (
+          <div className="muted" style={{ fontSize: 12 }}>По фильтру ничего не найдено.</div>
+        )}
+        {visible.map((entry) => (
+          <EntryRow key={`${entry.key}-${expandAll ? '1' : '0'}`} entry={entry} defaultOpen={expandAll} />
+        ))}
       </div>
     </div>
   )
@@ -215,4 +407,10 @@ export function RunLogPanel({ code }: { code: string }) {
 function hbAgo(hb: string | null): string {
   if (!hb) return '?'
   return `${Math.max(0, Math.round((Date.now() - new Date(hb).getTime()) / 1000))} с назад`
+}
+
+function fmtTime(iso: string): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
 }

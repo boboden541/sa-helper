@@ -261,7 +261,7 @@ async def test_eve_gate_denial_explains(session, actor_id):
     await session.commit()
     session.expire(task)  # SQL-обновление мимо ORM — сбросить кеш объекта
 
-    reply = await handle_message(session, actor, f'переведи {code} в статус "Готово к ревью"')
+    reply = await handle_message(session, actor, f'переведи {code} в статус "На ревью"')
     assert reply["action"] == "confirm"
     confirmed = await handle_message(session, actor, "да")
     assert "Не получилось" in confirmed["reply"]

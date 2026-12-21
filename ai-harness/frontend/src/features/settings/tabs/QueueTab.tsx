@@ -12,12 +12,20 @@ export function Queue() {
   const [snap, setSnap] = useState<Awaited<ReturnType<typeof api.queue>> | null>(null)
   const [failed, setFailed] = useState(false)
   const [retention, setRetention] = useState<number | null>(null)
+  const [policyMode, setPolicyMode] = useState<string>('enforce')
   const [health, setHealth] = useState<PipelineHealth | null>(null)
   useEffect(() => {
     void api.queue().then((d) => { setFailed(false); setSnap(d) }).catch(() => setFailed(true))
     void api.runlogRetention().then((r) => setRetention(r.days)).catch(() => {})
+    void api.commandPolicyMode().then((r) => setPolicyMode(r.mode)).catch(() => {})
     void api.pipelineHealth(24).then(setHealth).catch(() => {})
   }, [])
+  const savePolicyMode = (mode: string) => {
+    setPolicyMode(mode)
+    void api.commandPolicyModeSet(mode)
+      .then(() => toast(`Режим политики команд: ${mode}`, 'ok'))
+      .catch((err: Error) => toast(err.message, 'bad'))
+  }
   const saveRetention = () => {
     const days = retention ?? 0
     if (!Number.isInteger(days) || days < 1) {
@@ -72,6 +80,18 @@ export function Queue() {
               Больше всего токенов в повторах: {health.top_waste_tasks.map((t) => `${t.code} (${t.runs} прог.)`).join(', ')}
             </div>
           )}
+          <div className="q-sec">Политика команд агентов (Auto Mode)</div>
+          <div className="q-row" style={{ cursor: 'default', alignItems: 'center', gap: 12 }}>
+            <div className="f-field" style={{ margin: 0, flex: 1 }}>
+              <label>Глобальный режим Bash-политики (щит живого контура активен в Auto и Интерактивном)</label>
+              <select value={policyMode} onChange={(e) => savePolicyMode(e.target.value)}>
+                <option value="auto">Auto — полная автономность (ASK разрешаются без пауз, щит живого стека активен)</option>
+                <option value="interactive">Интерактивный — спрашивать человека на редкие ASK-команды</option>
+                <option value="enforce">Enforce (алиас Интерактивного)</option>
+                <option value="off">Выкл (только для отладки)</option>
+              </select>
+            </div>
+          </div>
           <div className="q-sec">Хранение логов прогонов</div>
           <div className="q-row" style={{ cursor: 'default', alignItems: 'end' }}>
             <div className="f-field" style={{ margin: 0, flex: 1 }}>

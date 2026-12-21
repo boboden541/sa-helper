@@ -4,7 +4,9 @@
 from domain.verification.command_policy import (  # noqa: F401
     ALLOW,
     ASK,
+    MODE_AUTO,
     MODE_ENFORCE,
+    MODE_INTERACTIVE,
     MODE_OFF,
     REFUSE,
     command_signature,
