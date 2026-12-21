@@ -17,7 +17,8 @@ import { usePipeline } from '../features/pipeline/usePipeline'
 import { Login } from './Login'
 import { useApp } from './store'
 import { NotifRow, WarnBar } from './warnings'
-import { currentToasts, subscribeToasts, toast } from '../shared/toast'
+import { toast } from '../shared/toast'
+import { Toasts } from '../shared/toasts'
 import { installUndoHotkey, lastUndoLabel, subscribeUndo, undoLast } from '../shared/undo'
 import { approvalsMuted, refreshApprovals, subscribeApprovals, toggleApprovalsMute } from '../shared/approvals'
 import { canceledOnly } from '../features/board/canceledFeed'
@@ -103,7 +104,6 @@ export function App() {
   const [needLogin, setNeedLogin] = useState(false)
   const [boardEdit, setBoardEdit] = useState(false)
   const narrowFilters = useNarrowFilters()
-  const [, force] = useState(0)
 
   useEffect(() => {
     applyHash(window.location.hash)
@@ -113,7 +113,6 @@ export function App() {
     return () => { window.removeEventListener('hashchange', onHash); off() }
   }, [applyHash])
   useEffect(() => subscribeUndo(() => setUndoLabel(lastUndoLabel())), [])
-  useEffect(() => subscribeToasts(() => force((n) => n + 1)), [])
 
   const on401 = (err: Error & { status?: number }) => {
     if (err.status === 401) setNeedLogin(true)
@@ -422,11 +421,8 @@ export function App() {
           ↩ Отменить: {undoLabel} <span className="key">Ctrl+Z</span>
         </button>
       )}
-      <div className="toasts">
-        {currentToasts().map((t) => (
-          <div key={t.id} className={`toast ${t.kind}`}>{t.code && <b>{t.code}</b>}{t.text}</div>
-        ))}
-      </div>
+      {/* тосты (включая «Вернуть» после DnD, AH-376) — общий компонент */}
+      <Toasts />
     </div>
   )
 }
