@@ -309,10 +309,10 @@ class SupportMixin:
             session.add(AppSetting(key=key, value=today))
         await session.commit()
 
-    async def _context_md(self, session, task) -> str:
+    async def _context_md(self, session, task, light: bool = False) -> str:
         from usecase.task.context_bundle import build_context_md
 
-        return await build_context_md(session, task)
+        return await build_context_md(session, task, light=light)
 
     async def _registry_skills_md(self, session, names: list[str]) -> list[str]:
         """Содержимое явно назначенных агенту инструментов из реестра — скиллов

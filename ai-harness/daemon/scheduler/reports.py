@@ -427,6 +427,10 @@ class ReportMixin:
     ) -> None:
         """Задача остаётся на статусе: освобождаем резерв и тем же коммитом
         проверяем стагнацию (N прогонов подряд без изменений → blocked)."""
+        if outcome == "failed" and reason_code == "context_migration":
+            # FNR-21 FR-6.2: миграция контекста — плановая смена сессии, не провал:
+            # исход interrupted даёт капсулу в следующем прогоне без паузы ретрая
+            outcome = "interrupted"
         stalled = await self._maybe_block_stalled(session, task, cfg)
         if stalled:
             outcome = "blocked"

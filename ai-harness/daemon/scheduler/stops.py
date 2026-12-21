@@ -53,9 +53,94 @@ class StopsMixin:
         # транзакция разметки закрывается до ожиданий выхода сопрограмм —
         # idle-in-transaction на время ожидания замораживала тики (29.10.2026)
         await session.commit()
+        requested += await self._budget_stops(session, cfg)
+        await session.commit()
         await self._sync_stop_cache(session)
         stopped = await self._force_stops(session, cfg)
         return requested, stopped
+
+    async def _budget_stops(self, session: AsyncSession, cfg: dict[str, str]) -> int:
+        """Стоп-кран бюджета (FNR-21 FR-6.4): активный прогон, превысивший
+        daemon.max_tokens_per_run, или задача с суммой прогонов выше
+        daemon.max_tokens_per_task получают stop_requested_at (гасятся штатным
+        _force_stops с запасным документом), а задача — blocked с уведомлением:
+        «Поднять лимит и продолжить» решает человек. 0 = кран выключен."""
+        from usecase.journal.notifications import raise_event
+
+        max_run = int(cfg.get("daemon.max_tokens_per_run") or 0)
+        max_task = int(cfg.get("daemon.max_tokens_per_task") or 0)
+        if not max_run and not max_task:
+            return 0
+        rids = []
+        for rid in self._active:
+            try:
+                rids.append(uuid.UUID(str(rid)))
+            except (ValueError, AttributeError, TypeError):
+                continue
+        if not rids:
+            return 0
+        rows = (
+            await session.execute(
+                sa.text(
+                    "SELECT tr.id::text, t.id, t.code, "
+                    "tr.input_tokens + tr.output_tokens + tr.cache_tokens AS run_tok, "
+                    "coalesce((SELECT sum(t2.input_tokens + t2.output_tokens "
+                    "+ t2.cache_tokens) FROM task_run t2 WHERE t2.task_id = tr.task_id), 0) "
+                    "AS task_tok "
+                    "FROM task_run tr JOIN task t ON t.id = tr.task_id "
+                    "WHERE tr.id = ANY(:rids) AND tr.finished_at IS NULL "
+                    "AND tr.stop_requested_at IS NULL AND t.status_key <> 'blocked'"
+                ),
+                {"rids": rids},
+            )
+        ).all()
+        marked = 0
+        blocked_tasks: set = set()
+        for rid, task_id, task_code, run_tok, task_tok in rows:
+            over_run = max_run and int(run_tok or 0) > max_run
+            over_task = max_task and int(task_tok or 0) > max_task
+            if not over_run and not over_task:
+                continue
+            await session.execute(
+                sa.text(
+                    "UPDATE task_run SET stop_requested_at = now() "
+                    "WHERE id = :r AND stop_requested_at IS NULL"
+                ),
+                {"r": rid},
+            )
+            marked += 1
+            which = (
+                f"прогон {int(run_tok or 0)} из max_tokens_per_run={max_run}"
+                if over_run
+                else f"задача суммарно {int(task_tok or 0)} из max_tokens_per_task={max_task}"
+            )
+            if task_id in blocked_tasks:
+                continue
+            blocked_tasks.add(task_id)
+            task_obj = await session.get(Task, task_id)
+            if task_obj is None:
+                continue
+            from usecase.task.transition import apply_blocked
+
+            await apply_blocked(
+                session,
+                task_obj,
+                None,
+                f"Требуется участие человека: превышен бюджет токенов ({which}). "
+                "Проверьте расход на карточке задачи; поднимите лимит "
+                "(daemon.max_tokens_per_run / max_tokens_per_task) и верните задачу "
+                "в нужный статус вручную",
+                subject_kind="auto",
+                rule_code="BUDGET",
+            )
+            await raise_event(
+                session,
+                task_code,
+                "cycle_not_converging",
+                f"Задача {task_code}: превышен бюджет токенов ({which})",
+            )
+            log.warning("budget stop: %s — %s", task_code, which)
+        return marked
 
     async def _sync_stop_cache(self, session: AsyncSession) -> None:
         """Обновляет in-memory кэш stop_requested_at по всем активным прогонам

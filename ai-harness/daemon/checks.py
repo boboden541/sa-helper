@@ -15,11 +15,18 @@
     умолчанию daemon.check_timeout_seconds), statuses — ключи статусов, где
     проверка запускается; без них — статусы классов work и acceptance, а в flow
     без классов — статусы с чеклист-гейтом (работа, ревью, тестирование).
+    FNR-21 FR-5.1: scope — профиль тяжести fast|full|e2e (проверка без scope
+    выполняется всегда; со scope — только в совпадающем профиле: fast на
+    рабочих статусах, full на приёмке, e2e — только на приёмке); paths —
+    glob-фильтры по дельте ветки задачи (проверка пропускается, если ни один
+    изменённый путь не подошёл; дельту вычислить не удалось — ничего не
+    отсекается).
 """
 
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import hashlib
 import json
 import sys
@@ -48,6 +55,13 @@ class CheckDef:
     statuses: tuple[str, ...] = ()
     kinds: tuple[str, ...] = ()
     env: dict = field(default_factory=dict)
+    # FNR-21 FR-5.1: scope — профиль тяжести (fast|full|e2e); проверка без
+    # scope выполняется всегда, со scope — только в совпадающем профиле
+    # (fast = рабочие статусы, full = приёмка; e2e — только на приёмке);
+    # paths — glob-фильтры: проверка запускается, только если дельта ветки
+    # задачи затронула хотя бы один подходящий путь
+    scope: str = ""
+    paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -90,6 +104,17 @@ def load_checks(project_root: Path) -> list[CheckDef]:
             timeout = int(raw.get("timeout_sec") or 600)
         except (TypeError, ValueError):
             timeout = 600
+        scope = str(raw.get("scope") or "").strip().lower()
+        if scope not in ("", "fast", "full", "e2e"):
+            scope = ""
+        raw_paths = raw.get("paths")
+        paths = (
+            tuple(str(g).strip()[:200] for g in raw_paths if isinstance(g, str) and str(g).strip())[
+                :10
+            ]
+            if isinstance(raw_paths, list)
+            else ()
+        )
         out.append(
             CheckDef(
                 id=cid[:32],
@@ -104,6 +129,8 @@ def load_checks(project_root: Path) -> list[CheckDef]:
                 env={str(k): str(v) for k, v in (raw.get("env") or {}).items()}
                 if isinstance(raw.get("env"), dict)
                 else {},
+                scope=scope,
+                paths=paths,
             )
         )
     return out
@@ -115,11 +142,17 @@ def select_checks(
     status_kind: str | None,
     default_timeout: int = 600,
     has_gate: bool = False,
+    profile: str | None = None,
+    changed: set[str] | None = None,
 ) -> list[tuple[CheckDef, int]]:
     """Проверки, применимые к статусу прогона: явные statuses, иначе классы
     стадии (по умолчанию work/acceptance; у flow без классов — статусы с
-    чеклист-гейтом: работа, ревью, тестирование). Возвращает пары (определение,
-    таймаут): у определения без timeout_sec — общий лимит демона."""
+    чеклист-гейтом: работа, ревью, тестирование). FNR-21 FR-5.1: profile
+    (fast|full) режет проверки чужого scope (e2e — только на приёмке);
+    changed — множество путей дельты ветки: проверки с paths без совпадений
+    пропускаются (None — дельту вычислить не удалось, ничего не отсекается).
+    Возвращает пары (определение, таймаут): у определения без timeout_sec —
+    общий лимит демона."""
     chosen: list[tuple[CheckDef, int]] = []
     for d in defs:
         if d.statuses:
@@ -130,6 +163,10 @@ def select_checks(
             applies = has_gate
         else:
             applies = status_kind in DEFAULT_KINDS
+        if applies and d.scope and profile:
+            applies = d.scope == profile or (d.scope == "e2e" and status_kind == "acceptance")
+        if applies and d.paths and changed is not None:
+            applies = any(fnmatch.fnmatch(f, g) for f in changed for g in d.paths)
         if applies:
             chosen.append((d, d.timeout_sec if d.timeout_sec != 600 else default_timeout))
     return chosen
@@ -192,9 +229,56 @@ async def run_check(defn: CheckDef, cwd: Path, timeout_sec: int | None = None) -
         check=defn.id,
         title=defn.title,
         passed=passed,
-        detail=(f"exit {proc.returncode}\n{tail}" if not passed else tail[-400:]),
+        # FNR-21 FR-5.4: агенту — выжимка (упавшие тесты + хвост трейсбека),
+        # не сырые сотни строк лога
+        detail=(f"exit {proc.returncode}\n{compact_failure(text)}" if not passed else tail[-400:]),
         duration_ms=int((time.monotonic() - started) * 1000),
     )
+
+
+async def changed_files(cwd: Path, base_branch: str | None) -> set[str] | None:
+    """Пути дельты ветки задачи (base...HEAD) и незафиксированного (FNR-21
+    FR-5.1) — фильтр paths. None — git недоступен: ничего не отсекается."""
+    cmds: list[list[str]] = []
+    if base_branch:
+        cmds.append(["diff", "--name-only", f"{base_branch}...HEAD"])
+    cmds += [["diff", "--name-only"], ["status", "--porcelain"]]
+    files: set[str] = set()
+    for args in cmds:
+        try:
+            code, out = await _git(args, cwd)
+        except (OSError, asyncio.TimeoutError):
+            return None
+        if code != 0:
+            return None
+        for line in out.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if args[0] == "status":
+                line = line[3:].strip().strip('"')
+                if line.startswith("?? "):
+                    line = line[3:].strip().strip('"')
+            files.add(line)
+    return files
+
+
+_FAIL_MARKS = ("FAILED", "ERROR ", "ERROR:", "AssertionError", "Traceback", "✕", "FAIL")
+
+
+def compact_failure(text: str, keep_tail: int = 30, cap: int = OUTPUT_TAIL) -> str:
+    """Компактная подача красной проверки (FNR-21 FR-5.4): строки FAILED/ERROR
+    (список упавших тестов) + последние 30 строк (итоги, трейсбек) вместо
+    сырого хвоста на сотни строк. Повторы убираются, объём — до cap."""
+    lines = text.splitlines()
+    marked = [ln for ln in lines if any(m in ln for m in _FAIL_MARKS)]
+    picked: list[str] = []
+    seen: set[str] = set()
+    for ln in marked + lines[-keep_tail:]:
+        if ln.strip() and ln not in seen:
+            seen.add(ln)
+            picked.append(ln)
+    return "\n".join(picked)[-cap:]
 
 
 def _base_env() -> dict[str, str]:
@@ -213,10 +297,16 @@ async def run_checks(
     status_kind: str | None,
     default_timeout: int,
     has_gate: bool = False,
+    profile: str | None = None,
+    base_branch: str | None = None,
 ) -> list[CheckOutcome]:
-    """Все применимые проверки по очереди; каждая — свой таймаут."""
+    """Все применимые проверки по очереди; каждая — свой таймаут. Дельта
+    ветки для paths-фильтра вычисляется один раз на пачку (FNR-21 FR-5.1)."""
     out: list[CheckOutcome] = []
-    for defn, timeout in select_checks(defs, status_key, status_kind, default_timeout, has_gate):
+    changed = await changed_files(Path(cwd), base_branch) if any(d.paths for d in defs) else None
+    for defn, timeout in select_checks(
+        defs, status_key, status_kind, default_timeout, has_gate, profile=profile, changed=changed
+    ):
         out.append(await run_check(defn, cwd, timeout))
     return out
 

@@ -396,6 +396,43 @@ class LaunchMixin:
             total_runs = run_counts.get(str(task.id), 0)
             warn_n = int(cfg.get("daemon.warn_runs_per_task") or 0)
             max_n = int(cfg.get("daemon.max_runs_per_task") or 0)
+            # FNR-21 FR-6.4: лимит миграций контекста на один этап — задача не
+            # укладывается в бюджет окна модели, нужна декомпозиция (человек)
+            mig_n = int(cfg.get("daemon.max_migrations_per_stage") or 0)
+            if mig_n:
+                mig_count = (
+                    await session.execute(
+                        sa.text(
+                            "SELECT count(*) FROM task_run WHERE task_id = :t "
+                            "AND status_key = :sk AND reason_code = 'context_migration'"
+                        ),
+                        {"t": str(task.id), "sk": task.status_key},
+                    )
+                ).scalar_one()
+                if mig_count >= mig_n:
+                    from usecase.journal.notifications import raise_event
+                    from usecase.task.transition import apply_blocked
+
+                    await apply_blocked(
+                        session,
+                        task,
+                        None,
+                        f"Требуется участие человека: этап потребовал {mig_count} миграций "
+                        f"контекста (daemon.max_migrations_per_stage={mig_n}) — задача не "
+                        f"укладывается в окно модели; разбей её на подзадачи или подними "
+                        f"лимит. Верните задачу в нужный статус вручную",
+                        subject_kind="auto",
+                        rule_code="MIGRATION_LIMIT",
+                    )
+                    await raise_event(
+                        session,
+                        task.code,
+                        "cycle_not_converging",
+                        f"Задача {task.code}: {mig_count} миграций контекста на этапе "
+                        f"«{task.status_key}» — требуется декомпозиция",
+                    )
+                    await session.commit()
+                    continue
             if max_n and total_runs >= max_n:
                 # лимит прогонов задачи: цикл не сходится — стоп, разбирает человек
                 from usecase.journal.notifications import raise_event

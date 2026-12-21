@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import logging
 
@@ -101,10 +102,11 @@ log = logging.getLogger("daemon")
 
 # коды причин, при которых следующий прогон получает ДОКУМЕНТ вместо блока
 # действий (СТ FNR_17 §4.3.4): handoff — документ агента, paused — запасной
-# документ демона; прочие обрывы (turns_limit/timeout_*/soft_turns/no_report) —
+# документ демона, context_migration — капсула FR-6.3 (агент или демон);
+# прочие обрывы (turns_limit/timeout_*/soft_turns/no_report) —
 # прежний блок последних действий. Определён здесь (helpers), а не в handoff.py:
 # handoff.py уже импортирует хелперы отсюда — обратный импорт дал бы цикл.
-HANDOFF_CONTEXT_CODES = frozenset({"handoff", "paused"})
+HANDOFF_CONTEXT_CODES = frozenset({"handoff", "paused", "context_migration"})
 
 
 async def _next_retry_at(
@@ -117,8 +119,9 @@ async def _next_retry_at(
       чтобы забрать задачу себе, а демон не перезапускал агента у него из рук;
     - успех без перехода (тот же статус) — максимальная пауза: агент отчитался,
       но ничего не изменил; повтор сразу же означал бы вечный цикл;
-    - прогон, закрытый передачей работы (handoff/paused — СТ §4.4.1, AH-290),
-      паузы не создаёт вовсе: задача стартует на первом тике после снятия паузы."""
+    - прогон, закрытый передачей работы (handoff/paused/context_migration —
+      СТ §4.4.1, AH-290, FNR-21 FR-6.2), паузы не создаёт вовсе: свежая
+      сессия стартует на первом тике."""
     from repository.models import TaskRun
 
     row = (
@@ -169,6 +172,34 @@ def _retry_at_from_run(run, status_key: str, cfg: dict[str, str]) -> dt.datetime
 async def task_id_by_code(session, code):
 
     return (await session.execute(sa.select(Task.id).where(Task.code == code))).scalar_one()
+
+
+async def git_diff_stat_summary(cwd: str | None, base_branch: str | None) -> str:
+    """Сводка диффа ветки задачи для лёгкого старта (FNR-21 FR-6.3):
+    committed (base...HEAD) + незафиксированное, суммарно до 3000 символов.
+    Сбой git не ошибка — пустая строка, секция просто не добавляется."""
+    if not cwd:
+        return ""
+    cmds = [["git", "diff", "--stat", "--abbrev=10"]]
+    if base_branch:
+        cmds.insert(0, ["git", "diff", "--stat", "--abbrev=10", f"{base_branch}...HEAD"])
+    chunks: list[str] = []
+    for cmd in cmds:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(cwd),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out, _err = await asyncio.wait_for(proc.communicate(), timeout=15)
+        except (OSError, asyncio.TimeoutError):
+            continue
+        if proc.returncode == 0:
+            text = out.decode(errors="replace").strip()
+            if text:
+                chunks.append(text)
+    return "\n".join(chunks)[:3000]
 
 
 async def left_by_auto(session: AsyncSession, task_id, since) -> bool:
@@ -333,14 +364,22 @@ def _chronicle(task_id, rule: str, message: str):
 # пишет демон (решение владельца 04.11.2026 «комментарий обязателен даже при
 # мягком переключении сессии»)
 HANDOFF_OUTCOMES = frozenset(
-    {"soft_turns", "timeout_start", "timeout_work", "turns_limit", "no_report"}
+    {"soft_turns", "timeout_start", "timeout_work", "turns_limit", "no_report", "context_migration"}
 )
 
 # обрывы среды и плановые смены сессии не считаются стагнацией «без изменений»:
 # агент не успел показать прогресс — два таких обрыва подряд раньше
 # блокировали тестировщика NO_PROGRESS (AH-287/AH-296, 11.12.2026)
 STALL_EXEMPT_OUTCOMES = frozenset(
-    {"soft_turns", "timeout_start", "timeout_work", "turns_limit", "no_report", "stale_status"}
+    {
+        "soft_turns",
+        "timeout_start",
+        "timeout_work",
+        "turns_limit",
+        "no_report",
+        "stale_status",
+        "context_migration",
+    }
 )
 
 _HANDOFF_HEADLINES = {
@@ -349,6 +388,9 @@ _HANDOFF_HEADLINES = {
     "timeout_work": "Таймаут работы прогона — процесс остановлен демоном",
     "turns_limit": "Исчерпан жёсткий лимит ходов — отчёт не был возвращён",
     "no_report": "Агент не вернул отчёт по контракту",
+    "context_migration": (
+        "Миграция контекста: окно модели достигло порога — работа передана капсулой"
+    ),
 }
 
 

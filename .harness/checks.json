@@ -2,11 +2,66 @@
   "checks": [
     {
       "id": "style",
-      "title": "Стиль кода",
+      "title": "Стиль кода (ruff)",
       "cmd": "docker exec -i -w {cwd} ai-harness-backend ruff check ai-harness",
       "cwd": ".",
+      "timeout_sec": 180,
+      "statuses": [
+        "in_progress",
+        "in_review",
+        "in_testing"
+      ],
+      "paths": [
+        "ai-harness/**/*.py"
+      ]
+    },
+    {
+      "id": "static-limits",
+      "title": "Лимиты файлов и литералы статусов",
+      "cmd": "docker exec -i -w {cwd} ai-harness-backend sh -c 'python ai-harness/scripts/check_file_length.py && python ai-harness/scripts/check_status_literals.py'",
+      "cwd": ".",
       "timeout_sec": 120,
-      "statuses": ["in_progress", "in_testing"]
+      "statuses": [
+        "in_progress",
+        "in_review",
+        "in_testing"
+      ],
+      "paths": [
+        "ai-harness/**/*.py"
+      ]
+    },
+    {
+      "id": "backend-tests",
+      "title": "Backend pytest (своя тестовая БД)",
+      "cmd": "docker exec -e TEST_DATABASE_URL=postgresql+asyncpg://harness:harness@postgres:5432/ai_harness_chk_$$ -w {cwd} ai-harness-backend sh -c 'cd ai-harness && python -m pytest tests -q'; rc=$?; docker exec ai-harness-postgres psql -U harness -d postgres -c \"DROP DATABASE IF EXISTS ai_harness_chk_$$\" >/dev/null 2>&1; exit $rc",
+      "cwd": ".",
+      "timeout_sec": 900,
+      "statuses": [
+        "in_testing"
+      ],
+      "scope": "full",
+      "paths": [
+        "ai-harness/backend/**",
+        "ai-harness/daemon/**",
+        "ai-harness/db/**",
+        "ai-harness/tests/**",
+        "ai-harness/pyproject.toml",
+        "ai-harness/constraints.txt"
+      ]
+    },
+    {
+      "id": "frontend-checks",
+      "title": "Frontend tsc + eslint + vitest",
+      "cmd": "npm ci --no-audit --no-fund --silent >/dev/null 2>&1; npx tsc -b && npx eslint . && npx vitest run",
+      "cwd": "ai-harness/frontend",
+      "timeout_sec": 900,
+      "statuses": [
+        "in_testing"
+      ],
+      "scope": "full",
+      "paths": [
+        "ai-harness/frontend/**"
+      ]
     }
   ]
 }

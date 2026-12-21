@@ -67,7 +67,12 @@ async def dossier_line(session: AsyncSession, task: Task) -> str:
     )
 
 
-async def build_context_md(session: AsyncSession, task: Task) -> str:
+async def build_context_md(session: AsyncSession, task: Task, light: bool = False) -> str:
+    # FNR-21 FR-6.3: light=True — «лёгкий старт» после миграции контекста
+    # (жёсткий бюджет ≤ 15K токенов на первый ход): постановка сжимается,
+    # тяжёлые секции (Story Delta, отчёты этапов, комментарии, соседи, хроника)
+    # пропускаются — всё важное уже в капсуле передачи и открытых пунктах
+    # чеклиста, которые остаются в контексте всегда.
     # ФТ-FNR15-08.3: изоляция контекста «ПСИ-редактора» — на psi_review агент видит
     # ТОЛЬКО документ и адреса/учётки стенда. Никаких исходников, Story Delta,
     # чеклистов и хроник: ревизия «глазами менеджера» падает, если у неё есть
@@ -103,8 +108,17 @@ async def build_context_md(session: AsyncSession, task: Task) -> str:
             else []
         ),
         *([await dossier_line(session, task)] if task.dossier_path else []),
-        f"\n## Постановка\n{_squeeze(task.description_md or '(описание пусто)', 60000)}",
+        "\n## Постановка\n"
+        + _squeeze(task.description_md or "(описание пусто)", 4000 if light else 60000),
     ]
+    if light:
+        parts.insert(
+            1,
+            "РЕЖИМ ЛЁГКОГО СТАРТА (миграция контекста, FNR-21): это продолжение "
+            "этапа на свежей сессии. Работай строго от капсулы передачи (секция "
+            "Handoff ниже) и открытых пунктов чеклиста — код, ветка и коммиты "
+            "уже в worktree; репозиторий заново не сканируй.",
+        )
 
     # здоровье psi-плана: сравнение версий эталона и заверки плана —
     # вычисляемый факт, агент обязан увидеть дрейф (решение владельца 03.11.2026)
@@ -142,7 +156,7 @@ async def build_context_md(session: AsyncSession, task: Task) -> str:
             status_meta = await status_def(session, task)
         except Exception:  # noqa: BLE001 — нет статуса в графе: блок дельты не строится
             status_meta = None
-        if status_meta is not None and status_meta.kind == "review":
+        if status_meta is not None and status_meta.kind == "review" and not light:
             last_doc = (
                 await session.execute(
                     sa.select(PsiDocument.version, PsiDocument.created_at)
@@ -222,7 +236,7 @@ async def build_context_md(session: AsyncSession, task: Task) -> str:
             .order_by(Task.code)
         )
         children_res = (await session.execute(children_q)).all()
-        if children_res:
+        if children_res and not light:
             delta_lines = [
                 f"\n## Срез изменений истории (Story Delta) — дочерних задач: {len(children_res)}"
             ]
@@ -398,7 +412,7 @@ async def build_context_md(session: AsyncSession, task: Task) -> str:
             .order_by(TaskArtifact.kind)
         )
     ).all()
-    if arts:
+    if arts and not light:
         blocks = [
             f"### Отчёт {kind} (v{version})\n{_squeeze(body)}" for kind, version, body in arts
         ]
@@ -417,7 +431,7 @@ async def build_context_md(session: AsyncSession, task: Task) -> str:
             .limit(8)
         )
     ).all()
-    if comments:
+    if comments and not light:
         lines = [
             f"- «{body[:2000]}» — {name} ({'человек' if ut == 'human' else 'агент'})"
             for body, name, ut in reversed(comments)
@@ -451,7 +465,7 @@ async def build_context_md(session: AsyncSession, task: Task) -> str:
             .limit(12)
         )
     ).all()
-    if siblings:
+    if siblings and not light:
         # .all(): Result всегда truthy — секция печаталась с пустым телом
         lines = [f"- {code} «{title}» — {status}" for code, title, status in siblings]
         parts.append(

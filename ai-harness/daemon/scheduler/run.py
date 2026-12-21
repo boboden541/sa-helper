@@ -20,6 +20,7 @@ from daemon.scheduler.helpers import (
     _chronicle,
     acceptance_work_timeout,
     active_run_id,
+    git_diff_stat_summary,
     handoff_lines,
     log,
     targeted_retry_block,
@@ -207,7 +208,29 @@ class RunMixin:
                 # манифест stand.json — в БД до старта прогона (анализ 06.11:
                 # колонки были мёртвыми). НЕ гейтит запуск — решение за владельцем
                 await self._verify_stand(session, task)
-                base_ctx = await self._context_md(session, task)
+                # FNR-21 FR-6.3: лёгкий старт — прошлый прогон ЭТОГО ЖЕ этапа
+                # закрылся миграцией контекста: компактный контекст (≤15K токенов
+                # на первый ход) + капсула секцией Handoff (ниже) + дифф ветки
+                mig_prev = (
+                    await session.execute(
+                        sa.text(
+                            "SELECT id FROM task_run WHERE task_id = :t "
+                            "AND reason_code = 'context_migration' AND status_key = :sk "
+                            "ORDER BY started_at DESC LIMIT 1"
+                        ),
+                        {"t": str(task.id), "sk": status_key},
+                    )
+                ).first()
+                base_ctx = await self._context_md(session, task, light=bool(mig_prev))
+                if mig_prev:
+                    diff_stat = await git_diff_stat_summary(
+                        str(worktree) if worktree else (host_to_container(root) if root else None),
+                        base_branch,
+                    )
+                    if diff_stat:
+                        base_ctx += (
+                            "\n\n## Текущий дифф ветки задачи (git diff --stat)\n" + diff_stat
+                        )
                 denied_block: str | None = None
                 if last_denied is not None:
                     open_items: list[dict] = []
@@ -358,6 +381,14 @@ class RunMixin:
                 req_kwargs["read_output_max_chars"] = int(
                     cfg.get("daemon.read_output_max_chars") or 0
                 )
+                # FNR-21 FR-6.2: пороги watermark-миграции контекста
+                req_kwargs["watermark"] = {
+                    "handoff": int(cfg.get("daemon.context_handoff_tokens") or 0),
+                    "hard": int(cfg.get("daemon.context_hard_stop_tokens") or 0),
+                    "grace": int(cfg.get("daemon.grace_migration_turns") or 5),
+                    "max_run_tokens": int(cfg.get("daemon.max_tokens_per_run") or 0),
+                    "max_task_tokens": int(cfg.get("daemon.max_tokens_per_task") or 0),
+                }
                 if profile and profile.get("allowed_tools"):
                     req_kwargs["allowed_tools"] = tuple(profile["allowed_tools"])
                 if agent_dir:  # в БД путь как на компьютере; раннеру нужен контейнерный
@@ -376,7 +407,15 @@ class RunMixin:
                 req.command_ask = self._command_ask_factory(task, agent_id, run_id, cfg)
                 req.command_policy = await self._command_policy_for(session, task, cfg)
                 req.self_check = self._self_check_factory(
-                    task, run_id, project_root, run_cwd, status_key, kind, cfg, has_gate
+                    task,
+                    run_id,
+                    project_root,
+                    run_cwd,
+                    status_key,
+                    kind,
+                    cfg,
+                    has_gate,
+                    base_branch=base_branch,
                 )
                 # создание подзадач истории по ходу работы (AH-196): инструмент
                 # «harness» подключается раннером только при непустом колбэке
@@ -388,6 +427,10 @@ class RunMixin:
                 req.checklist_sync = checklist_sync_factory(
                     self._maker, task.id, default_checklist_kind(status_key)
                 )
+                # FNR-21 FR-6.2/6.3: watermark-монитор и капсула миграции контекста
+                if run_id:
+                    req.usage_snapshot = self._usage_snapshot_factory(task, run_id)
+                req.save_handoff = self._save_handoff_factory(task, agent_id)
                 req.validate_report = validate_report_factory(
                     self._maker, task.id, agent_id, status_key
                 )

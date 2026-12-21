@@ -41,6 +41,13 @@ def harness_tools_note(req: RunRequest) -> str:
             "proposed_transition, comments, artifact_kind/artifact_md/artifact_file, "
             "claims, unknowns). Переход валидируется сразу внутри сессии."
         )
+    if getattr(req, "save_handoff", None) is not None:
+        lines.append(
+            "- mcp__harness__save_handoff — капсула передачи свежей сессии (sections: "
+            "goal_and_constraints/done_and_verified/next_step/pitfalls_and_dead_ends/"
+            "workspace_state, сумма ≤6000 симв.). Вызывай по сигналу миграции контекста "
+            "или при завершении большого этапа."
+        )
     if req.ask_person is not None:
         lines.append(
             "- mcp__harness__ask_person — задать человеку вопрос ПОСРЕДИ работы "
@@ -305,6 +312,118 @@ def _read_artifact_file(req: RunRequest, rel_path: str) -> tuple[str | None, str
         return None, f"не удалось прочитать artifact_file: {err}"
 
 
+def save_handoff_impl(req: RunRequest):
+    """Инструмент mcp__harness__save_handoff (FNR-21 FR-6.3): структурированная
+    капсула передачи ≤6000 символов. Пишет task_artifact kind=handoff (версия
+    max+1) и файл в .harness/handoffs — следующий прогон получает капсулу
+    секцией Handoff без паузы ретрая и без resume старой сессии."""
+
+    async def save_handoff(args, ctx=None):
+        if req.save_handoff is None:
+            return {"content": [{"type": "text", "text": "инструмент не подключён"}]}
+        try:
+            result = await req.save_handoff((args or {}).get("sections"))
+        except ValueError as err:
+            return {"content": [{"type": "text", "text": str(err)[:600]}]}
+        except Exception as err:  # noqa: BLE001 — отказ текстом, не сбой прогона
+            return {
+                "content": [{"type": "text", "text": f"save_handoff не выполнен: {str(err)[:300]}"}]
+            }
+        await req.emit("handoff", text="капсула миграции принята", data=result)
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": f"капсула принята (handoff v{result.get('version')}). "
+                    "Теперь закрой этап: mcp__harness__submit_report.",
+                }
+            ]
+        }
+
+    return save_handoff
+
+
+def watermark_hook(req: RunRequest):
+    """Хук PreToolUse на ВСЕ инструменты (FNR-21 FR-6.2): монитор заполненности
+    окна модели (last_context_tokens). Жёлтый порог — режим миграции: новые
+    исследования отклоняются с директивой зафиксировать работу и собрать
+    капсулу; красный порог или исчерпанный грейс — жёсткий запрет всего, кроме
+    финализации. Если агент успевает сдать валидный отчёт — этап применится
+    обычным порядком; иначе прогон закроется исходом context_migration и
+    продолжится в свежей сессии с капсулы. Без колбэка/порогов — fail-open."""
+
+    _GIT_OK = frozenset({"status", "add", "commit", "diff", "branch", "log"})
+
+    async def hook(input_data, tool_use_id=None, context=None):
+        if req.usage_snapshot is None:
+            return {}
+        try:
+            usage = await req.usage_snapshot()
+        except Exception:  # noqa: BLE001 — монитор не должен ломать инструменты
+            return {}
+        if not usage:
+            return {}
+        thr = req.watermark or {}
+        yellow = int(thr.get("handoff") or 0)
+        if yellow <= 0:
+            return {}
+        red = int(thr.get("hard") or 0)
+        grace = int(thr.get("grace") or 5)
+        lc = int(usage.get("last_context") or 0)
+        state = req.turn_state
+        if red and lc >= red:
+            state["hard_migration"] = True
+        if lc >= yellow and not state.get("migration_activated"):
+            state["migration_activated"] = True
+            state["migration_grace"] = 0
+            await req.emit(
+                "system",
+                text=(
+                    f"миграция контекста: окно {lc} ток. ≥ порога {yellow} — "
+                    "агенту предписано зафиксировать работу и собрать капсулу"
+                ),
+            )
+        if not state.get("migration_activated"):
+            return {}
+        data = input_data if isinstance(input_data, dict) else {}
+        tool = str(data.get("tool_name") or "")
+        if tool.startswith("mcp__harness__"):
+            return {}  # инструменты конвейера доступны всегда (чеклист, капсула, отчёт)
+        if tool == "Bash":
+            cmd = str((data.get("tool_input") or {}).get("command") or "").strip()
+            first = cmd.split(";")[0].split("&&")[0].split("|")[0].strip()
+            parts = first.split()
+            if len(parts) >= 2 and parts[0] == "git" and parts[1] in _GIT_OK:
+                return {}  # фиксация работы разрешена всегда
+        state["migration_grace"] = int(state.get("migration_grace") or 0) + 1
+        hard = bool(state.get("hard_migration")) or (grace and state["migration_grace"] > grace)
+        if hard:
+            directive = (
+                "AI-Harness: ОКНО КОНТЕКСТА ПЕРЕПОЛНЕНО — новые чтения, правки и "
+                "команды запрещены. Немедленно завершай: 1) git add -A && git commit WIP; "
+                "2) mcp__harness__save_handoff (если ещё не собирал); "
+                "3) mcp__harness__submit_report. Дальнейшая работа — в свежей сессии."
+            )
+        else:
+            directive = (
+                f"AI-Harness: РЕЖИМ МИГРАЦИИ КОНТЕКСТА (окно {lc} ток.). Прекрати новые "
+                "исследования и правки: 1) закрой выполненные пункты (checklist_sync); "
+                "2) git add -A && git commit WIP; 3) mcp__harness__save_handoff — капсула "
+                "≤6000 симв.; 4) mcp__harness__submit_report. Завершённая работа применится "
+                "обычным порядком; незавершённая — уедет капсулой в свежую сессию."
+            )
+        await req.emit("system", text=directive[:500])
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": directive,
+            }
+        }
+
+    return hook
+
+
 def submit_report_impl(req: RunRequest):
     """Инструмент mcp__harness__submit_report (FNR-21 FR-3.2): структурированная
     сдача отчёта с мгновенной проверкой перехода внутри сессии."""
@@ -381,6 +500,7 @@ def harness_server(sdk, req: RunRequest):
         and req.resource_register is None
         and getattr(req, "checklist_sync", None) is None
         and getattr(req, "validate_report", None) is None
+        and getattr(req, "save_handoff", None) is None
     )
     if tool is None or create is None or no_tools:
         return None
@@ -426,6 +546,19 @@ def harness_server(sdk, req: RunRequest):
             )(submit_report_impl(req))
         )
         names.append("submit_report")
+    if getattr(req, "save_handoff", None) is not None:
+        tools.append(
+            tool(
+                "save_handoff",
+                "Собрать Handoff-капсулу миграции контекста (FNR-21): sections с 5 "
+                "строками — goal_and_constraints (≤600), done_and_verified (≤1500), "
+                "next_step (≤1200, с файл:строка), pitfalls_and_dead_ends (≤1200), "
+                "workspace_state (≤500). Сумма ≤6000 симв. Капсула получает свежая "
+                "сессия после миграции",
+                {"sections": dict},
+            )(save_handoff_impl(req))
+        )
+        names.append("save_handoff")
     if req.ask_person is not None:
         tools.append(
             tool(
@@ -715,6 +848,9 @@ def attach_harness(sdk, req: RunRequest, options, fields: set[str]) -> None:
         # хук остановки — ПЕРВЫМ в списке PreToolUse (сбор фактов ≤ 2 с + опрос
         # по PK — таймаута 30 с хватает с запасом)
         additions.append(matcher_cls(matcher=".*", hooks=[stop_hook(req)], timeout=30))
+    if getattr(req, "usage_snapshot", None) is not None and (req.watermark or {}).get("handoff"):
+        # FNR-21 FR-6.2: watermark-монитор окна модели — сразу после остановки
+        additions.append(matcher_cls(matcher=".*", hooks=[watermark_hook(req)], timeout=30))
     if policy_active:
         # хук ждёт согласия человека — таймаут хука не должен обрывать ожидание
         # (wait_minutes кладёт policy_from_settings из daemon.question_wait_minutes;

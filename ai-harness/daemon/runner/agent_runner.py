@@ -113,6 +113,11 @@ class RunRequest:
     read_output_max_chars: int = 0  # Read
     # метаданные обрезки {tool_use_id: {...}} — подхватывает запись tool_result
     truncation_meta: dict = field(default_factory=dict)
+    # FNR-21 FR-6.2/6.3: watermark-миграция контекста и капсула передачи
+    usage_snapshot: Callable[[], Awaitable[dict | None]] | None = None
+    save_handoff: Callable[[dict], Awaitable[dict]] | None = None
+    # пороги {handoff, hard, grace, max_run_tokens, max_task_tokens}; пусто — выключено
+    watermark: dict = field(default_factory=dict)
 
     async def emit(self, kind: str, text: str | None = None, data: dict | None = None) -> None:
         if self.on_event is None:
@@ -499,6 +504,11 @@ class ClaudeCodeRunner:
             # исчерпание жёсткого лимита ходов: код для resume-логики демона
             # (раньше распознавалось подстрокой "Reached maximum number of turns")
             report.outcome_code = "turns_limit"
+        if report.outcome_code == "no_report" and req.turn_state.get("migration_activated"):
+            # FNR-21 FR-6.2: сессия ушла в миграцию контекста и закончилась без
+            # отчёта — это плановая смена сессии (капсула уже собрана хуком),
+            # не провал агента: свежая сессия стартует без паузы и без resume
+            report.outcome_code = "context_migration"
         await req.emit(
             "report",
             text=report.summary_md,

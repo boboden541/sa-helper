@@ -23,6 +23,7 @@ from repository.models import Project, Task, TaskCheck, TaskClaim, Unknown, User
 from daemon.checks import (
     CheckConfigError,
     CheckOutcome,
+    changed_files,
     config_error_outcome,
     load_checks,
     run_checks,
@@ -77,9 +78,12 @@ class VerificationMixin:
         status_kind: str | None,
         cfg,
         has_gate: bool = False,
+        base_branch: str | None = None,
     ) -> list[CheckOutcome]:
         """Проверки из .harness/checks.json корня проекта, запущенные в cwd прогона.
-        Нет файла — пусто (гейт не мешает); файл нечитаем — неизвестность."""
+        Нет файла — пусто (гейт не мешает); файл нечитаем — неизвестность.
+        FNR-21 FR-5.1: профиль fast (рабочие статусы) / full (приёмка) и
+        дельта ветки для paths-фильтра."""
         if not project_root or not cwd:
             return []
         try:
@@ -89,7 +93,17 @@ class VerificationMixin:
         if not defs:
             return []
         timeout = int(cfg.get("daemon.check_timeout_seconds") or 600)
-        return await run_checks(defs, Path(cwd), status_key, status_kind, timeout, has_gate)
+        profile = "fast" if status_kind == "work" else "full"
+        return await run_checks(
+            defs,
+            Path(cwd),
+            status_key,
+            status_kind,
+            timeout,
+            has_gate,
+            profile=profile,
+            base_branch=base_branch,
+        )
 
     async def _record_checks(
         self, session, task_id, run_id, outcomes: list[CheckOutcome], origin: str
@@ -382,7 +396,16 @@ class VerificationMixin:
         await mint_checks_stamp(session, task, parts[0], parts[1])
 
     async def _checks_reusable(
-        self, task, project_root, cwd, stamp, status_key, status_kind, has_gate, cfg
+        self,
+        task,
+        project_root,
+        cwd,
+        stamp,
+        status_key,
+        status_kind,
+        has_gate,
+        cfg,
+        base_branch: str | None = None,
     ) -> bool:
         """Пере-использование зелёной пачки (СТ FNR-19 4.2.1): последняя пачка
         (любой origin — её видит и гейт) зелёная, состав проверок совпадает с
@@ -406,8 +429,21 @@ class VerificationMixin:
         if not head_part or not dirty_part:
             return False
         timeout = int(cfg.get("daemon.check_timeout_seconds") or 600)
+        profile = "fast" if status_kind == "work" else "full"
+        changed = (
+            await changed_files(Path(cwd), base_branch) if any(d.paths for d in defs) else None
+        )
         applicable = {
-            d.id for d, _t in select_checks(defs, status_key, status_kind, timeout, has_gate)
+            d.id
+            for d, _t in select_checks(
+                defs,
+                status_key,
+                status_kind,
+                timeout,
+                has_gate,
+                profile=profile,
+                changed=changed,
+            )
         }
         async with self._maker() as s:
             verdict, batch_ids = await latest_batch_verdict(s, task.id)
@@ -431,6 +467,15 @@ class VerificationMixin:
             async with maker() as s:
                 project_root, _ = await self._task_cwd(s, task)
                 kind, has_gate = await _status_meta(s, task)
+                base_branch = (
+                    await s.execute(
+                        sa.text(
+                            "SELECT p.base_branch FROM project p "
+                            "JOIN task t ON t.project_id = p.id WHERE t.id = :t"
+                        ),
+                        {"t": str(task.id)},
+                    )
+                ).scalar_one_or_none() or "main"
                 from usecase.task.verify_stamp import CHECKS_STAMP_KIND, active_stamp
 
                 stamp = await active_stamp(s, task.id, CHECKS_STAMP_KIND)
@@ -438,11 +483,25 @@ class VerificationMixin:
             reused = False
             if stamp is not None and project_root and cwd:
                 reused = await self._checks_reusable(
-                    task, project_root, cwd, stamp, status_key, kind, has_gate, cfg
+                    task,
+                    project_root,
+                    cwd,
+                    stamp,
+                    status_key,
+                    kind,
+                    has_gate,
+                    cfg,
+                    base_branch=base_branch,
                 )
             if not reused:
                 outcomes = await self._run_project_checks(
-                    project_root, cwd, status_key, kind, cfg, has_gate
+                    project_root,
+                    cwd,
+                    status_key,
+                    kind,
+                    cfg,
+                    has_gate,
+                    base_branch=base_branch,
                 )
             fp = await worktree_fingerprint(Path(cwd) if cwd else None)
             async with maker() as s:
@@ -494,6 +553,62 @@ class VerificationMixin:
             )
 
     # --- фабрики инструментов прогона (ask_person / harness_check / create_tasks / политика) ---
+
+    def _usage_snapshot_factory(self, task, run_id):
+        """usage_snapshot() для watermark-хука (FNR-21 FR-6.2): заполненность окна
+        последнего хода + токены прогона и задачи (по PK — тот же паттерн, что
+        канал остановки; вызывается на каждый инструмент, запрос должен быть
+        дешёвым). None-строка — прогон уже закрыт."""
+
+        async def usage_snapshot() -> dict | None:
+            async with self._maker() as s:
+                row = (
+                    await s.execute(
+                        sa.text(
+                            "SELECT tr.last_context_tokens, "
+                            "tr.input_tokens + tr.output_tokens + tr.cache_tokens, "
+                            "coalesce((SELECT sum(t2.input_tokens + t2.output_tokens "
+                            "+ t2.cache_tokens) FROM task_run t2 "
+                            "WHERE t2.task_id = tr.task_id), 0) "
+                            "FROM task_run tr WHERE tr.id = :r"
+                        ),
+                        {"r": str(run_id)},
+                    )
+                ).first()
+            if row is None:
+                return None
+            return {
+                "last_context": int(row[0] or 0),
+                "run_tokens": int(row[1] or 0),
+                "task_tokens": int(row[2] or 0),
+            }
+
+        return usage_snapshot
+
+    def _save_handoff_factory(self, task, agent_id):
+        """save_handoff(sections) для раннера (FNR-21 FR-6.3): валидация капсулы
+        (лимиты секций, сумма ≤6000 — ValueError агенту) и запись тем же
+        сохранителем, что stop-документы: task_artifact kind=handoff v(max+1)
+        + файл .harness/handoffs/<код>.md."""
+
+        async def save_handoff(sections: dict) -> dict:
+            from daemon.scheduler.handoff import build_capsule_md
+
+            text = build_capsule_md(sections if isinstance(sections, dict) else {})
+            async with self._maker() as s:
+                fresh = await s.get(Task, task.id)
+                if fresh is None:
+                    raise ValueError("задача прогона не найдена")
+                file_path, ver, _note = await self._save_handoff_document(s, fresh, text, agent_id)
+                await s.commit()
+            return {
+                "ok": True,
+                "version": ver,
+                "chars": len(text),
+                "file": str(file_path) if file_path else None,
+            }
+
+        return save_handoff
 
     def _ask_person_factory(self, task, agent_id, run_id, cfg):
         """ask_person(question, choices) для раннера: вопрос в карточку, ожидание."""
@@ -688,6 +803,7 @@ class VerificationMixin:
         status_kind: str | None,
         cfg,
         has_gate: bool = False,
+        base_branch: str | None = None,
     ):
         """harness_check() для раннера: те же проверки, что у демона, с записью
         результата (origin=agent) — агент исправляет до отчёта."""
@@ -695,7 +811,13 @@ class VerificationMixin:
 
         async def self_check() -> dict:
             outcomes = await self._run_project_checks(
-                project_root, cwd, status_key, status_kind, cfg, has_gate
+                project_root,
+                cwd,
+                status_key,
+                status_kind,
+                cfg,
+                has_gate,
+                base_branch=base_branch,
             )
             async with maker() as s:
                 await self._record_checks(s, task.id, run_id, outcomes, origin="agent")

@@ -42,6 +42,59 @@ TRUNCATE_MARK = (
 # документ: полный текст всегда — файл перезаписывается при повторной остановке
 HANDOFF_SUBDIR = Path(".harness") / "handoffs"
 
+# FNR-21 FR-6.3: жёсткий формат Handoff-капсулы (mcp__harness__save_handoff).
+# Лимит секций в символах; сумма — не больше CAPSULE_TOTAL: капсула должна
+# «освежать» новую сессию, а не переносить в неё старый контекст.
+CAPSULE_SECTIONS: tuple[tuple[str, int], ...] = (
+    ("goal_and_constraints", 600),
+    ("done_and_verified", 1500),
+    ("next_step", 1200),
+    ("pitfalls_and_dead_ends", 1200),
+    ("workspace_state", 500),
+)
+CAPSULE_TOTAL = 6000
+_CAPSULE_TITLES = {
+    "goal_and_constraints": "Цель и инварианты",
+    "done_and_verified": "Сделано и проверено (коммиты, зелёные проверки)",
+    "next_step": "Следующий шаг (файл:строка)",
+    "pitfalls_and_dead_ends": "Тупики и грабли (что не сработало)",
+    "workspace_state": "Состояние workspace (ветка, статус, ресурсы)",
+}
+
+
+def build_capsule_md(sections: dict) -> str:
+    """Валидирует секции капсулы (тип/лимиты/сумма) и собирает markdown.
+    ValueError с точным перечнем нарушений — агент исправляет за 1 ход."""
+    if not isinstance(sections, dict):
+        raise ValueError("sections должен быть объектом с 5 секциями капсулы")
+    errors: list[str] = []
+    clean: dict[str, str] = {}
+    for key, limit in CAPSULE_SECTIONS:
+        val = sections.get(key)
+        if val is None:
+            errors.append(f"{key}: секция обязательна")
+            continue
+        if not isinstance(val, str):
+            errors.append(f"{key}: должна быть строкой")
+            continue
+        text = val.strip()
+        if not text:
+            errors.append(f"{key}: пустая секция")
+            continue
+        if len(text) > limit:
+            errors.append(f"{key}: {len(text)} симв. — лимит {limit}, сократи")
+            continue
+        clean[key] = text
+    total = sum(len(t) for t in clean.values())
+    if total > CAPSULE_TOTAL:
+        errors.append(f"сумма секций {total} симв. — лимит {CAPSULE_TOTAL}")
+    if errors:
+        raise ValueError("капсула не принята: " + "; ".join(errors))
+    lines = ["# Handoff-капсула (миграция контекста, FNR-21)"]
+    for key, _limit in CAPSULE_SECTIONS:
+        lines += ["", f"## {_CAPSULE_TITLES[key]}", clean[key]]
+    return "\n".join(lines)
+
 
 def _record_body(text: str) -> str:
     """Текст записи handoff: до 20000 знаков ВМЕСТЕ с пометкой обрезки —

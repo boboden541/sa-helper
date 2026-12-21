@@ -20,6 +20,16 @@ _DEFAULTS = {
     "daemon.resume_ttl_hours": "24",
     "daemon.max_resumes_per_session": "3",
     "daemon.resume_max_context_tokens": "90000",
+    # FNR-21 FR-6.2: watermark-миграция контекста — пороги на заполненность окна
+    # последнего хода (last_context_tokens); жёлтый = мягкая дозагрузка капсулы,
+    # красный = запрет исследований, только финализация
+    "daemon.context_handoff_tokens": "90000",
+    "daemon.context_hard_stop_tokens": "130000",
+    "daemon.grace_migration_turns": "5",
+    # FNR-21 FR-6.4: стоп-краны бюджета (0 = выключен) и лимит миграций на этап
+    "daemon.max_tokens_per_run": "4000000",
+    "daemon.max_tokens_per_task": "15000000",
+    "daemon.max_migrations_per_stage": "3",
     # FNR-21 FR-3.3: строгость гейта claims (strict | auto | warn | off;
     # auto = strict для analyse_task, warn для остальных типов)
     "daemon.claims_policy": "strict",
