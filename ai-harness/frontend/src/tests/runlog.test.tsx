@@ -25,8 +25,28 @@ vi.mock('../api/client', () => {
     api: {
       runs: async (code: string) => code === 'RICH-1'
         ? [mk('rich-run', false, { modelUsed: 'claude-sonnet-4-6', lastContextTokens: 42000 })]
-        : [mk('old-run', true), mk('new-run', false)],
-      runLog: async (runId: string) => runId === 'rich-run'
+        : code === 'TRUNC-1'
+          ? [mk('trunc-run', false)]
+          : [mk('old-run', true), mk('new-run', false)],
+      runOutput: async () => 'ПОЛНЫЙ ЛОГ ТЕСТА',
+      runLog: async (runId: string) => runId === 'trunc-run'
+        ? {
+          items: [
+            {
+              seq: 1, kind: 'tool', text: 'Bash',
+              data: { tool: 'Bash', tool_use_id: 'u9', input: { command: 'pytest -q' } },
+              at: '2026-12-21T09:00:11Z',
+            },
+            {
+              seq: 2, kind: 'tool_result',
+              text: '[Вывод обрезан: показано 10000 из 84200 симв.',
+              data: { tool_use_id: 'u9', is_error: false, truncated: true, original_chars: 84200 },
+              at: '2026-12-21T09:00:12Z',
+            },
+          ],
+          last: 2,
+        }
+        : runId === 'rich-run'
         ? {
           items: [
             {
@@ -126,5 +146,15 @@ describe('RunLogPanel v2 (FNR-21 FR-8.2): markdown, tool cards, фильтры �
     fireEvent.change(screen.getByPlaceholderText('Поиск по логу…'), { target: { value: 'pytest' } })
     expect(screen.getAllByText(/\$ pytest -q/).length).toBeGreaterThanOrEqual(2)
     expect(screen.queryByText(/auto_mode:/)).toBeNull()
+  })
+})
+
+describe('RunLogPanel: FR-8.1 полный вывод обрезанного инструмента', () => {
+  it('кнопка «Показать полностью» подгружает spill-файл по tool_use_id', async () => {
+    render(<RunLogPanel code="TRUNC-1" />)
+    const btn = await screen.findByRole('button', { name: /Показать полностью \(~82 КБ\)/ })
+    fireEvent.click(btn)
+    expect(await screen.findByText('ПОЛНЫЙ ЛОГ ТЕСТА')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /Показать полностью/ })).toBeNull()
   })
 })

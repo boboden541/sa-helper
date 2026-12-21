@@ -1,0 +1,151 @@
+"""PostToolUse-трейнкатор вывода инструментов (FNR-21 FR-8.1).
+
+Длинные выводы Bash/MCP/Read целиком оседают в истории диалога и пересылаются
+на каждом следующем ходе (кэш-токены растут O(T) от размера вывода). Хук
+заменяет вывод модели на срез «голова 25% + маркер + хвост 75%» лимита,
+а полный вывод пишет в файл прогона <проект>/.harness/run-outputs/<run_id>/
+<tool_use_id>.log — агент дочитывает нужный диапазон через Read, человек —
+через GET /api/v1/runs/{run_id}/outputs/{tool_use_id}.
+
+Любая ошибка хука гасится: обрезка не должна ронять прогон.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+_SAFE_TUID = re.compile(r"[^A-Za-z0-9_-]+")
+_MARK_RE = re.compile(r"\{shown\}")
+
+
+def spill_name(tool_use_id: str) -> str:
+    """Безопасное имя файла: допустимые символы остаются, остальное — хэш."""
+    tid = str(tool_use_id or "")
+    cleaned = _SAFE_TUID.sub("_", tid)[:80]
+    if not cleaned or cleaned.startswith("."):
+        cleaned = hashlib_sha(tid)
+    return f"{cleaned}.log"
+
+
+def hashlib_sha(text: str) -> str:
+    import hashlib
+
+    return "t" + hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:24]
+
+
+def truncate_text(text: str, limit: int, agent_path: str) -> str:
+    """Голова 25% лимита + маркер усечения + хвост 75%: итоги тестов и
+    трейсбек (конец вывода) остаются в контексте, шапки — тоже."""
+    total = len(text)
+    head_len = max(1, limit // 4)
+    tail_len = max(1, limit - head_len)
+    head = text[:head_len]
+    tail = text[total - tail_len :]
+    shown = len(head) + len(tail)
+    marker = _MARK_RE.sub(
+        str(shown),
+        (
+            f"\n\n[Вывод обрезан: показано {{shown}} из {total} симв. "
+            f"Полный вывод сохранён в {agent_path} — при необходимости "
+            "прочитай нужный диапазон через Read(offset, limit).]"
+        ),
+    )
+    return head + marker + tail
+
+
+def _rebuild(response: Any, short: str) -> Any:
+    """Собирает обновлённый tool_response в схеме исходного вывода."""
+    if isinstance(response, dict):
+        out = dict(response)
+        if "stdout" in out:  # Bash: схема {stdout, stderr, interrupted, ...}
+            out["stdout"] = short
+            return out
+        content = out.get("content")
+        if isinstance(content, list) and content:  # MCP: {content: [{type, text}]}
+            items = [dict(i) if isinstance(i, dict) else i for i in content]
+            replaced = False
+            for i in items:
+                if isinstance(i, dict) and i.get("type") == "text":
+                    i["text"] = short
+                    replaced = True
+                    break
+            if replaced:
+                out["content"] = items
+                return out
+        return None
+    if isinstance(response, str):  # Read и строковые выводы MCP
+        return short
+    return None
+
+
+def output_truncator_hook(req):
+    """Хук PostToolUse (matcher ".*"): режет только Bash / Read / mcp__*;
+    Edit/Write/TodoWrite и прочие не трогает. Метаданные обрезки складывает
+    в req.truncation_meta[tool_use_id] — их подхватит запись tool_result."""
+
+    async def hook(input_data, tool_use_id=None, context=None):
+        try:
+            data = input_data if isinstance(input_data, dict) else {}
+            response = data.get("tool_response")
+            if response is None or not req.outputs_dir or not req.run_id:
+                return {}
+            name = str(data.get("tool_name") or "")
+            if name == "Read":
+                limit = int(req.read_output_max_chars or 0)
+            elif name == "Bash" or name.startswith("mcp__"):
+                limit = int(req.tool_output_max_chars or 0)
+            else:
+                return {}
+            if limit <= 0:
+                return {}
+            text = None
+            if isinstance(response, dict) and isinstance(response.get("stdout"), str):
+                text = response["stdout"]
+            elif isinstance(response, str):
+                text = response
+            elif (
+                isinstance(response, dict)
+                and isinstance(response.get("content"), list)
+                and len(response["content"]) == 1
+                and isinstance(response["content"][0], dict)
+                and isinstance(response["content"][0].get("text"), str)
+            ):
+                text = response["content"][0]["text"]
+            if not text or len(text) <= limit:
+                return {}
+            tid = str(tool_use_id or data.get("tool_use_id") or "")
+            fname = spill_name(tid)
+            out_dir = Path(req.outputs_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            full_file = out_dir / fname
+            full_file.write_text(text, encoding="utf-8")
+            agent_path = (
+                f"{req.outputs_agent_root or req.outputs_dir}"
+                f"/.harness/run-outputs/{req.run_id}/{fname}"
+            )
+            db_path = (
+                f"{req.outputs_root_host}/.harness/run-outputs/{req.run_id}/{fname}"
+                if getattr(req, "outputs_root_host", None)
+                else agent_path
+            )
+            updated = _rebuild(response, truncate_text(text, limit, agent_path))
+            if updated is None:
+                return {}
+            if tid:
+                req.truncation_meta[tid] = {
+                    "truncated": True,
+                    "original_chars": len(text),
+                    "full_output_path": db_path,
+                }
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "updatedToolOutput": updated,
+                }
+            }
+        except Exception:
+            return {}  # обрезка не должна ломать прогон ни при какой форме вывода
+
+    return hook

@@ -105,6 +105,14 @@ class RunRequest:
     checklist_sync: Callable[..., Awaitable[dict]] | None = None
     validate_report: Callable[[dict], Awaitable[dict]] | None = None
     submitted_report: RunReport | None = None
+    # FNR-21 FR-8.1: обрезка вывода инструментов (spill-to-file)
+    outputs_dir: str | None = None  # каталог spill-файлов, координаты контейнера
+    outputs_agent_root: str | None = None  # корень проекта для подсказки агенту
+    outputs_root_host: str | None = None  # корень проекта как на хосте (путь в БД)
+    tool_output_max_chars: int = 0  # Bash/MCP; 0 — обрезка выключена
+    read_output_max_chars: int = 0  # Read
+    # метаданные обрезки {tool_use_id: {...}} — подхватывает запись tool_result
+    truncation_meta: dict = field(default_factory=dict)
 
     async def emit(self, kind: str, text: str | None = None, data: dict | None = None) -> None:
         if self.on_event is None:
@@ -581,6 +589,10 @@ class ClaudeCodeRunner:
                     res_data = {}
                     if tuid:
                         res_data["tool_use_id"] = str(tuid)
+                        # FNR-21 FR-8.1: метаданные обрезки из PostToolUse-хука
+                        meta = req.truncation_meta.pop(str(tuid), None)
+                        if meta:
+                            res_data.update(meta)
                     if is_err:
                         res_data["is_error"] = True
                 await req.emit(

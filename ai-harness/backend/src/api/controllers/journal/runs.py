@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query
+import re
+
+from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel, ConfigDict, Field
 from repository.models import User
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -149,6 +151,57 @@ async def run_log(
         ],
         "last": rows[-1].seq if rows else after,
     }
+
+
+# FNR-21 FR-8.1: полный вывод обрезанного инструмента (spill-файл на диске)
+_TUID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_OUTPUT_MAX_BYTES = 2_000_000
+
+
+@router.get("/runs/{run_id}/outputs/{tool_use_id}")
+@_400
+async def run_output(
+    run_id: str,
+    tool_use_id: str,
+    session: AsyncSession = Depends(get_session),
+    actor: User = Depends(get_actor),
+):
+    """Полный вывод инструмента, обрезанного трейнкатором (FR-8.1). Путь к
+    файлу берётся из data строки task_run_log (клиент передаёт только id)."""
+    from infrastructure.paths import host_to_container
+    from repository.models import TaskRunLog
+    from sqlalchemy import select as sa_select
+
+    rid = uuid_or_400(run_id, "Прогон")
+    if not _TUID_RE.fullmatch(tool_use_id):
+        raise ApiError(400, "Некорректный идентификатор вызова инструмента")
+    rows = (
+        (
+            await session.execute(
+                sa_select(TaskRunLog)
+                .where(TaskRunLog.run_id == rid, TaskRunLog.kind == "tool_result")
+                .order_by(TaskRunLog.seq.desc())
+                .limit(200)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    path = None
+    for r in rows:
+        data = r.data if isinstance(r.data, dict) else {}
+        if data.get("tool_use_id") == tool_use_id and data.get("full_output_path"):
+            path = str(data["full_output_path"])
+            break
+    if not path:
+        raise ApiError(404, "Вывод не найден в логе прогона")
+    from pathlib import Path
+
+    file = Path(host_to_container(path))
+    if not file.is_file():
+        raise ApiError(404, "Файл вывода недоступен")
+    text = file.read_text(encoding="utf-8", errors="replace")[:_OUTPUT_MAX_BYTES]
+    return Response(content=text, media_type="text/plain; charset=utf-8")
 
 
 class InterruptIn(BaseModel):

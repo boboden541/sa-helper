@@ -318,6 +318,9 @@ class RunMixin:
                         },
                     )
                     await session.commit()
+                # FNR-21 FR-8.1: spill-каталог полных выводов — в .harness
+                # корня проекта (переживает удаление worktree задачи)
+                project_root, _ = await self._task_cwd(session, task)
                 req_kwargs: dict = dict(
                     task_code=task_code,
                     persona=persona,
@@ -344,6 +347,17 @@ class RunMixin:
                     command_timeout_seconds=int(cfg.get("daemon.command_timeout_seconds") or 300),
                     on_event=on_event,
                 )
+                if run_id and project_root:
+                    proj_cont = host_to_container(project_root)
+                    req_kwargs["outputs_dir"] = f"{proj_cont}/.harness/run-outputs/{run_id}"
+                    req_kwargs["outputs_agent_root"] = proj_cont
+                    req_kwargs["outputs_root_host"] = project_root
+                req_kwargs["tool_output_max_chars"] = int(
+                    cfg.get("daemon.tool_output_max_chars") or 0
+                )
+                req_kwargs["read_output_max_chars"] = int(
+                    cfg.get("daemon.read_output_max_chars") or 0
+                )
                 if profile and profile.get("allowed_tools"):
                     req_kwargs["allowed_tools"] = tuple(profile["allowed_tools"])
                 if agent_dir:  # в БД путь как на компьютере; раннеру нужен контейнерный
@@ -361,7 +375,6 @@ class RunMixin:
                 req.ask_person = self._ask_person_factory(task, agent_id, run_id, cfg)
                 req.command_ask = self._command_ask_factory(task, agent_id, run_id, cfg)
                 req.command_policy = await self._command_policy_for(session, task, cfg)
-                project_root, _ = await self._task_cwd(session, task)
                 req.self_check = self._self_check_factory(
                     task, run_id, project_root, run_cwd, status_key, kind, cfg, has_gate
                 )

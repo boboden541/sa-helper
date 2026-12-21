@@ -20,6 +20,8 @@ from domain.verification.command_policy import (
     normalize_command,
 )
 
+from daemon.runner.tool_truncator import output_truncator_hook
+
 if TYPE_CHECKING:
     from daemon.runner.agent_runner import RunRequest
 
@@ -691,8 +693,19 @@ def attach_harness(sdk, req: RunRequest, options, fields: set[str]) -> None:
     # канал остановки (СТ §4.3.2, AH-287) крепится ВСЕГДА, когда подключён
     # колбэк, — независимо от режима политики команд и soft_turns
     stop_cb = getattr(req, "stop_requested", None)
-    if (not policy_active and not req.soft_turns and stop_cb is None) or "hooks" not in fields:
-        return  # без канала остановки, политики и лимита ходов хуки не крепятся
+    # FNR-21 FR-8.1: обрезка длинных выводов активна при заданном каталоге
+    # spill и ненулевых лимитах
+    truncator_active = bool(
+        getattr(req, "outputs_dir", None)
+        and (
+            int(getattr(req, "tool_output_max_chars", 0) or 0) > 0
+            or int(getattr(req, "read_output_max_chars", 0) or 0)
+        )
+    )
+    if (
+        not policy_active and not req.soft_turns and stop_cb is None and not truncator_active
+    ) or "hooks" not in fields:
+        return  # без канала остановки, политики, лимита ходов и обрезки хуки не крепятся
     matcher_cls = getattr(sdk, "HookMatcher", None)
     if matcher_cls is None:
         return
@@ -720,4 +733,10 @@ def attach_harness(sdk, req: RunRequest, options, fields: set[str]) -> None:
             )
         )
     existing["PreToolUse"] = additions + list(existing.get("PreToolUse", []))
+    if truncator_active:
+        # FNR-21 FR-8.1: PostToolUse-трейнкатор (Bash/MCP лимит и Read — свои);
+        # таймаут маленький: хук только пишет файл и режет строку
+        existing["PostToolUse"] = [
+            matcher_cls(matcher=".*", hooks=[output_truncator_hook(req)], timeout=15)
+        ]
     options.hooks = existing

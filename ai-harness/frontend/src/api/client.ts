@@ -289,6 +289,11 @@ export const api = {
     request<{ id: string; attempt: number; running: boolean; stale: boolean; outcome: string | null; agent: string; input: number; output: number; cache: number; tokens: number; lastContextTokens?: number; modelUsed?: string; connectionName?: string; startedAt: string; heartbeatAt: string | null; finishedAt: string | null; statusKey: string; logPruned: boolean; logRetentionDays: number }[]>(`/api/v1/tasks/${code}/runs`),
   runLog: (runId: string, after = 0) =>
     request<{ items: { seq: number; kind: string; text: string | null; data?: { [k: string]: unknown } | null; at: string }[]; last: number }>(`/api/v1/runs/${runId}/log?after=${after}`),
+  runOutput: async (runId: string, toolUseId: string) => {
+    const r = await fetch(`/api/v1/runs/${runId}/outputs/${encodeURIComponent(toolUseId)}`)
+    if (!r.ok) throw new Error(String(r.status))
+    return r.text()
+  },
   runlogRetention: () =>
     request<{ days: number }>('/api/v1/runlog-retention'),
   runlogRetentionSet: (days: number) =>

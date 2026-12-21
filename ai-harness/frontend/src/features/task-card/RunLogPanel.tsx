@@ -64,10 +64,38 @@ const FILTERS: [FilterKey, string][] = [
   ['policy', 'Политика / Вопросы'],
 ]
 
-function ToolBody({ name, input, result }: {
+// FNR-21 FR-8.1: полный вывод обрезанного инструмента подгружается по кнопке
+function FullOutput({ runId, tuid, orig }: { runId: string | null; tuid: string; orig: number }) {
+  const [text, setText] = useState<string | null>(null)
+  const [failed, setFailed] = useState(false)
+  if (!runId || !tuid) return null
+  if (text !== null) return <pre className="rl-term-out rl-out-full">{text}</pre>
+  return (
+    <button
+      type="button"
+      className="rl-out-btn"
+      onClick={() => {
+        api.runOutput(runId, tuid).then((t) => setText(t)).catch(() => setFailed(true))
+      }}
+    >
+      {failed ? 'Полный вывод недоступен' : `Показать полностью (~${Math.max(1, Math.round(orig / 1024))} КБ)`}
+    </button>
+  )
+}
+
+function TruncFooter({ result, runId }: { result?: LogLine; runId: string | null }) {
+  const d = (result?.data ?? null) as Record<string, unknown> | null
+  if (!d || d.truncated !== true) return null
+  const tuid = typeof d.tool_use_id === 'string' ? d.tool_use_id : ''
+  const orig = typeof d.original_chars === 'number' ? d.original_chars : 0
+  return <FullOutput runId={runId} tuid={tuid} orig={orig} />
+}
+
+function ToolBody({ name, input, result, runId }: {
   name: string
   input?: Record<string, unknown>
   result?: LogLine
+  runId: string | null
 }) {
   const outText = result?.text ? stripAnsi(result.text) : ''
   if (name === 'Bash') {
@@ -76,6 +104,7 @@ function ToolBody({ name, input, result }: {
       <div className="rl-tool-body">
         {cmd && <pre className="rl-term-cmd">$ {cmd}</pre>}
         {outText && <pre className="rl-term-out">{outText}</pre>}
+        <TruncFooter result={result} runId={runId} />
       </div>
     )
   }
@@ -108,6 +137,7 @@ function ToolBody({ name, input, result }: {
     <div className="rl-tool-body">
       {inpJson && <pre className="rl-term-cmd">{inpJson}</pre>}
       {outText && <pre className="rl-term-out">{outText}</pre>}
+      <TruncFooter result={result} runId={runId} />
     </div>
   )
 }
@@ -115,9 +145,11 @@ function ToolBody({ name, input, result }: {
 const EntryRow = memo(function EntryRow({
   entry,
   defaultOpen,
+  runId,
 }: {
   entry: GroupedEntry
   defaultOpen: boolean
+  runId: string | null
 }) {
   const { line, result, isError } = entry
   const color = KIND_COLOR[line.kind] ?? '#8792a3'
@@ -153,7 +185,7 @@ const EntryRow = memo(function EntryRow({
             </span>
           )}
         </summary>
-        <ToolBody name={name} input={input} result={result} />
+        <ToolBody name={name} input={input} result={result} runId={runId} />
       </details>
     )
   }
@@ -184,6 +216,7 @@ const EntryRow = memo(function EntryRow({
           <span className="rl-summary">{stripAnsi(line.text ?? '').slice(0, 120)}</span>
         </summary>
         <pre className="rl-term-out">{stripAnsi(line.text ?? '')}</pre>
+        <TruncFooter result={line} runId={runId} />
       </details>
     )
   }
@@ -397,7 +430,7 @@ export function RunLogPanel({ code }: { code: string }) {
           <div className="muted" style={{ fontSize: 12 }}>По фильтру ничего не найдено.</div>
         )}
         {visible.map((entry) => (
-          <EntryRow key={`${entry.key}-${expandAll ? '1' : '0'}`} entry={entry} defaultOpen={expandAll} />
+          <EntryRow key={`${entry.key}-${expandAll ? '1' : '0'}`} entry={entry} defaultOpen={expandAll} runId={viewRun} />
         ))}
       </div>
     </div>
