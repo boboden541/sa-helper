@@ -552,19 +552,10 @@ class RunMixin:
             # провайдера и не успех; статус задачи и попытки не меняются
             if await self._accept_stopped_run(task, agent, report, cfg, run_id, run_cwd):
                 return
-            # комментарии агента к задаче (решение владельца 26.10.2026)
-            if report.comments:
-                from repository.models import TaskComment
-
-                async with self._maker() as sc:
-                    for body in report.comments[:5]:
-                        sc.add(
-                            TaskComment(
-                                task_id=task.id, author_id=agent.id, body=body.strip()[:4000]
-                            )
-                        )
-                    await sc.commit()
-            elif report.outcome_code in HANDOFF_OUTCOMES:
+            # AH-380: комментарии отчёта вставляет канон-блок _apply_report_txn
+            # (единая транзакция отчёта) — здесь дубль вставки убран: каждый
+            # комментарий задваивался (блок 26.10 против канона 16.12).
+            if not report.comments and report.outcome_code in HANDOFF_OUTCOMES:
                 # агент не отписался (обрыв/таймаут/битый отчёт) — след сессии
                 # пишет демон от имени агента (решение владельца 04.11.2026)
                 from daemon.scheduler.helpers import (
