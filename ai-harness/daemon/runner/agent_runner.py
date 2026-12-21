@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from daemon.runner.harness_tools import COMMAND_POLICY_NOTE, attach_harness, harness_tools_note
+from daemon.runner.migration_tools import apply_migration_outcome
 from daemon.runner.tools_link import (
     _link_agent_dir,
     link_tools_for_cwd,
@@ -124,8 +125,10 @@ class RunRequest:
             return
         try:
             await self.on_event(kind, text=text, data=data)
-        except Exception:  # noqa: BLE001 — лог не должен ронять прогон
-            pass
+        except Exception as err:  # noqa: BLE001 — лог не должен ронять прогон
+            import logging
+
+            logging.getLogger("daemon").warning("on_event failed (%s): %r", kind, err)
 
 
 def _build_prompt(req: RunRequest) -> str:
@@ -504,11 +507,8 @@ class ClaudeCodeRunner:
             # исчерпание жёсткого лимита ходов: код для resume-логики демона
             # (раньше распознавалось подстрокой "Reached maximum number of turns")
             report.outcome_code = "turns_limit"
-        if report.outcome_code == "no_report" and req.turn_state.get("migration_activated"):
-            # FNR-21 FR-6.2: сессия ушла в миграцию контекста и закончилась без
-            # отчёта — это плановая смена сессии (капсула уже собрана хуком),
-            # не провал агента: свежая сессия стартует без паузы и без resume
-            report.outcome_code = "context_migration"
+        if apply_migration_outcome(report, bool(req.turn_state.get("migration_activated"))):
+            pass  # исход уже перекодирован (см. функцию)
         await req.emit(
             "report",
             text=report.summary_md,
