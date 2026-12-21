@@ -104,7 +104,11 @@ class QaLifecycleMixin:
             "off",
         ):
             return None
-        if task.status_key != "in_testing":
+        # семантика в данные (ФНР-16): этап приёмки по kind статуса, не литерал
+        from domain.flow.behaviors import status_def
+
+        sdef = await status_def(session, task)
+        if sdef is None or sdef.kind != "acceptance":
             return None
         type_key = (
             await session.execute(
