@@ -322,6 +322,90 @@ async def test_postgres_listen_and_notify_wakes_daemon(_test_db, monkeypatch):
 # --- FR-6.1 + FR-7: телеметрия run (modelUsed, connectionName, lastContext) -
 
 
+async def test_usage_last_context_clamped_to_connection_window(
+    _test_db, client, token_key, monkeypatch
+):
+    """Инцидент 21.12.2026: кумулятивные usage-отчёты провайдера раздували
+    last_context_tokens до суммарного расхода (4M) — watermark слеп.
+    Контекст клампится окном подключения (дефолт 200000)."""
+    from usecase.settings.connections import activate_connection, create_connection
+
+    maker = async_sessionmaker(_test_db, expire_on_commit=False)
+    async with maker() as s:
+        await s.execute(
+            sa.text(
+                "TRUNCATE task, task_run, task_tag, tag, chronicle, notification, "
+                "task_relation, checklist, checklist_item, task_assignee RESTART IDENTITY CASCADE"
+            )
+        )
+        await s.execute(sa.text("UPDATE project SET next_number = 1"))
+        conn = await create_connection(
+            s,
+            {
+                "name": "Active-Clamp",
+                "protocol": "anthropic",
+                "url": "https://api.example.com",
+                "model": "claude-sonnet-4-6",
+                "token": "sk-ant-clamp-1",
+            },
+        )
+        await activate_connection(s, conn.id)
+        type_id = (
+            await s.execute(sa.select(TaskType.id).where(TaskType.key == "common_task"))
+        ).scalar_one()
+        agent = (
+            await s.execute(
+                pg_insert(User).values(name="Агент-Кламп", user_type="agent").returning(User)
+            )
+        ).scalar_one()
+        task_id = (
+            await s.execute(
+                sa.text(
+                    "INSERT INTO task (id, project_id, code, task_type_id, title, description_md, "
+                    "status_key, flow_version_id, priority, author_id) "
+                    "SELECT gen_random_uuid(), p.id, 'AH-CLMP', :tt, 'Т', '', 'review', fv.id, "
+                    "'medium', u.id FROM project p, flow_version fv, \"user\" u "
+                    "WHERE p.mnemonic='AH' AND fv.task_type_id = :tt "
+                    "AND fv.is_current AND u.name='Алексей' LIMIT 1 RETURNING id"
+                ),
+                {"tt": str(type_id)},
+            )
+        ).scalar_one()
+        assert await reserve_task(s, task_id, agent.id, "review")
+        await s.commit()
+
+    class RunawayUsageRunner:
+        async def run(self, req: RunRequest):
+            await req.emit(
+                "usage",
+                data={
+                    "input": 103000,
+                    "output": 38000,
+                    "cache": 4070000,
+                    "total": 4211000,
+                    "last_context": 4176000,  # кумулятивный мусор от провайдера
+                },
+            )
+            return RunReport(status="success", summary_md="готово")
+
+    daemon = Daemon(maker, RunawayUsageRunner())
+    cfg = {
+        "daemon.timeout_start_seconds": "300",
+        "daemon.timeout_work_seconds": "1800",
+        "daemon.timeout_turn_idle_seconds": "240",
+        "daemon.command_timeout_seconds": "300",
+        "daemon.max_attempts": "3",
+    }
+    await daemon._run_task("AH-CLMP", agent.id, "review", cfg)
+
+    resp = await client.get("/api/v1/tasks/AH-CLMP/runs")
+    assert resp.status_code == 200
+    runs = resp.json()
+    assert len(runs) == 1
+    # кламп: не 4.1M, а окно подключения по умолчанию
+    assert runs[0]["lastContextTokens"] == 200000
+
+
 async def test_run_records_model_connection_and_last_context_in_api(_test_db, client, token_key):
     from usecase.settings.connections import activate_connection, create_connection
 

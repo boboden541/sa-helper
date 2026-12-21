@@ -198,10 +198,17 @@ def _event_usage(event: bytes) -> dict[str, int] | None:
 
 
 async def _accumulate(
-    session_id: str | None, usage: dict[str, int], run_id: str | None = None
+    session_id: str | None,
+    usage: dict[str, int],
+    run_id: str | None = None,
+    ctx_cap: int = 200000,
 ) -> None:
     """Дельта хода — на task_run (незакрытые только): накопительно input/output/cache
-    + заполненность контекста последнего хода (last_context_tokens)."""
+    + заполненность контекста последнего хода (last_context_tokens).
+
+    ctx_cap — окно контекста подключения (инцидент 21.12.2026): часть провайдеров
+    шлёт в usage кумулятивные значения, без потолка колонка раздувалась до суммы
+    расхода (4M вместо ~100K) — watermark-порог слеп."""
     from database import get_sessionmaker
 
     inp = usage.get("input_tokens") or 0
@@ -225,10 +232,18 @@ async def _accumulate(
                         "UPDATE task_run SET input_tokens = input_tokens + :i, "
                         "output_tokens = output_tokens + :o, cache_tokens = cache_tokens + :c, "
                         "last_context_tokens = "
-                        "CASE WHEN :ctx > 0 THEN :ctx ELSE last_context_tokens END "
+                        "GREATEST(COALESCE(last_context_tokens, 0), "
+                        "LEAST(CAST(:ctx AS integer), CAST(:cap AS integer))) "
                         "WHERE id = :r AND finished_at IS NULL"
                     ),
-                    {"i": inp, "o": out, "c": cache, "ctx": ctx_tokens, "r": rid},
+                    {
+                        "i": inp,
+                        "o": out,
+                        "c": cache,
+                        "ctx": ctx_tokens,
+                        "cap": ctx_cap,
+                        "r": rid,
+                    },
                 )
                 updated = res.rowcount or 0
         if not updated and session_id:
@@ -237,16 +252,24 @@ async def _accumulate(
                     "UPDATE task_run SET input_tokens = input_tokens + :i, "
                     "output_tokens = output_tokens + :o, cache_tokens = cache_tokens + :c, "
                     "last_context_tokens = "
-                    "CASE WHEN :ctx > 0 THEN :ctx ELSE last_context_tokens END "
+                    "GREATEST(COALESCE(last_context_tokens, 0), "
+                    "LEAST(CAST(:ctx AS integer), CAST(:cap AS integer))) "
                     "WHERE session_id = :s AND finished_at IS NULL"
                 ),
-                {"i": inp, "o": out, "c": cache, "ctx": ctx_tokens, "s": session_id},
+                {
+                    "i": inp,
+                    "o": out,
+                    "c": cache,
+                    "ctx": ctx_tokens,
+                    "cap": ctx_cap,
+                    "s": session_id,
+                },
             )
         await session.commit()
 
 
-async def _resolve_anthropic_upstream(conn_id: str) -> tuple[str, str] | None:
-    """Возвращает (url, decrypted_token) для anthropic-подключения или None."""
+async def _resolve_anthropic_upstream(conn_id: str) -> tuple[str, str, int] | None:
+    """Возвращает (url, decrypted_token, окно контекста) или None."""
     from database import get_sessionmaker
     from repository.models import Connection
     from usecase.settings.connections import get_decrypted_token
@@ -260,7 +283,8 @@ async def _resolve_anthropic_upstream(conn_id: str) -> tuple[str, str] | None:
         if conn is None or conn.protocol != "anthropic" or not conn.url:
             return None
         token = await get_decrypted_token(session, conn)
-        return conn.url.rstrip("/"), token
+        ctx_window = int(getattr(conn, "context_window_tokens", None) or 200000)
+        return conn.url.rstrip("/"), token, ctx_window
 
 
 async def _stream_forward(
@@ -271,6 +295,7 @@ async def _stream_forward(
     tap: bool,
     session_id: str | None,
     run_id: str | None,
+    ctx_cap: int = 200000,
 ):
     client = httpx.AsyncClient(timeout=httpx.Timeout(1800.0, connect=10.0))
     upstream = await client.send(
@@ -335,7 +360,7 @@ async def anthropic_proxy(request: Request, conn_id: str, path: str):
             {"error": {"type": "not_found_error", "message": "bridge: подключение не найдено"}},
             status_code=404,
         )
-    base_url, token = resolved
+    base_url, token, ctx_cap = resolved
     body = await request.body()
     # путь SDK может приходить как "v1/messages" или "messages" в зависимости от base_url
     clean_path = path.lstrip("/")
@@ -362,7 +387,9 @@ async def anthropic_proxy(request: Request, conn_id: str, path: str):
         base_url = base_url[: -len("/v1")]
     query = f"?{request.url.query}" if request.url.query else ""
     upstream_url = f"{base_url}/v1/{clean_path}{query}"
-    return await _stream_forward(request, upstream_url, headers, body, tap, session_id, run_id)
+    return await _stream_forward(
+        request, upstream_url, headers, body, tap, session_id, run_id, ctx_cap=ctx_cap
+    )
 
 
 @router.api_route("/v1/{path:path}", methods=["POST", "GET"], include_in_schema=False)
