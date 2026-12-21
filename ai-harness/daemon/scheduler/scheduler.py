@@ -26,6 +26,7 @@ from daemon.scheduler.helpers import (
     task_id_by_code,
 )
 from daemon.scheduler.launch import LaunchMixin
+from daemon.scheduler.oracle_records import OracleRecordsMixin
 from daemon.scheduler.reports import ReportMixin
 from daemon.scheduler.run import RunMixin
 from daemon.scheduler.stack_ops import StackOpsMixin
@@ -33,6 +34,7 @@ from daemon.scheduler.stamp_queue import StampQueueMixin
 from daemon.scheduler.stops import StopsMixin
 from daemon.scheduler.support import SupportMixin
 from daemon.scheduler.ticks import TicksMixin
+from daemon.scheduler.usage_tools import UsageMixin
 from daemon.scheduler.verification import VerificationMixin
 
 __all__ = [
@@ -55,6 +57,8 @@ class Daemon(
     ReportMixin,
     StackOpsMixin,
     VerificationMixin,
+    UsageMixin,
+    OracleRecordsMixin,
     HandoffMixin,
     StopsMixin,
 ):
