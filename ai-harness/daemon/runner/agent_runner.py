@@ -506,11 +506,8 @@ class ClaudeCodeRunner:
             # исчерпание жёсткого лимита ходов: код для resume-логики демона
             # (раньше распознавалось подстрокой "Reached maximum number of turns")
             report.outcome_code = "turns_limit"
-        if report.outcome_code == "no_report" and req.turn_state.get("migration_activated"):
-            # FNR-21 FR-6.2: сессия ушла в миграцию контекста и закончилась без
-            # отчёта — это плановая смена сессии (капсула уже собрана хуком),
-            # не провал агента: свежая сессия стартует без паузы и без resume
-            report.outcome_code = "context_migration"
+        if apply_migration_outcome(report, bool(req.turn_state.get("migration_activated"))):
+            pass  # исход уже перекодирован (см. функцию)
         await req.emit(
             "report",
             text=report.summary_md,
@@ -619,6 +616,24 @@ class ClaudeCodeRunner:
                 collected.append(text)
                 await req.emit("thinking", text=text)
         return assistant_turn
+
+
+def apply_migration_outcome(report, migration_activated: bool) -> bool:
+    """FNR-21 FR-6.2: перекодировка исхода прогона, ушедшего в миграцию
+    контекста — плановая смена сессии, не провал и не блок. True — исход
+    перекодирован. Инцидент AH-380: агент в миграции честно сдал
+    status=blocked («код не написан») — без конвертации гейт оформлял блок
+    задачи, хотя капсула собрана и свежая сессия продолжит по ней."""
+    if not migration_activated:
+        return False
+    if report.status == "blocked":
+        report.status = "failed"
+        report.outcome_code = "context_migration"
+        return True
+    if report.outcome_code == "no_report":
+        report.outcome_code = "context_migration"
+        return True
+    return False
 
 
 def _is_assistant_message(message) -> bool:
