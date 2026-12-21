@@ -234,8 +234,22 @@ async def test_revert_twice_refused(client, session):
 
 
 async def test_no_transitions_refused(client, session):
-    """Хроника без переходов → отказ «нет переходов»."""
+    """Задача без переходов → отказ «нет переходов».
+
+    Свежая задача — главный случай: событие создания пишется в хронику с
+    event_type=transition (create_task.py, «Задача создана, стартовый статус…»),
+    но переходом не является — не должно подменять отказ «нет переходов»
+    на «не удалось определить прежний статус» (ревью AH-375, A1)."""
     code = await _mk_task(client)
+
+    r = await _revert(client, code)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["applied"] is False
+    assert "Нет переходов" in body["reason"]
+    assert body["status"] is None
+
+    # и при полностью пустой хронике — тот же отказ
     await session.execute(
         sa.text("DELETE FROM chronicle WHERE task_id = :t"), {"t": await _task_id(session, code)}
     )
@@ -243,14 +257,33 @@ async def test_no_transitions_refused(client, session):
 
     r = await _revert(client, code)
     assert r.status_code == 200
-    body = r.json()
-    assert body["applied"] is False
-    assert "Нет переходов" in body["reason"]
+    assert r.json()["applied"] is False
+    assert "Нет переходов" in r.json()["reason"]
 
 
 async def test_unknown_task_404(client):
     r = await client.post("/api/v1/tasks/NOPE-9/revert-transition")
     assert r.status_code == 404
+
+
+async def test_domain_error_maps_to_404(client, monkeypatch):
+    """Домен-ошибка usecase → контрактные 404 (ревью AH-375, A2).
+
+    Гонка «задача удалена после предзагрузки»: usecase не находит задачу под
+    with_for_update → контроллер обязан поймать DomainError и отдать 404, как
+    golden transition_view/card_view, а не 400 глобальным обработчиком."""
+    code = await _mk_task(client)  # задача есть на момент предзагрузки…
+    from api.controllers import transitions as transitions_mod
+    from domain.model.validators import DomainError
+
+    async def _task_vanished(session, actor, code, *, commit=True):
+        # …но к моменту with_for_update-загрузки в usecase уже удалена
+        raise DomainError(f"Задача {code} не найдена", tech="task not found")
+
+    monkeypatch.setattr(transitions_mod, "revert_last_transition", _task_vanished)
+
+    r = await _revert(client, code)
+    assert r.status_code == 404, r.text
 
 
 async def test_agent_forbidden_403(client, session):

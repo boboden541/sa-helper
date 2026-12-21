@@ -9,8 +9,10 @@ undo выполняется не движком переходов, а прям�
 event_type IN (transition, force)) и только при соблюдении правил безопасности:
 автор — человек; повторный undo запрещён; терминальный статус не откатывается;
 после перехода не должно быть прогона агента или отчёта (сверху уже есть
-продуктовая работа — undo накрыл бы её). Счётчики, blocked_* и reserved_* не
-трогаются — откат меняет только status_key и updated_at.
+продуктовая работа — undo накрыл бы её). Событие создания задачи («Задача
+создана…») пишется с event_type=transition (usecase/task/create_task.py), но
+переходом не считается — до него статуса не было, откатывать нечего. Счётчики,
+blocked_* и reserved_* не трогаются — откат меняет только status_key и updated_at.
 
 Все отказы правил — RevertOutcome(applied=False, reason=…): HTTP 200 с русской
 причиной, не 500. Коммит — на вызывающем (как у apply_transition).
@@ -67,19 +69,28 @@ async def revert_last_transition(
     graph = await load_graph(session, await task_flow_version_id(session, task))
     current = graph.status(task.status_key)
 
+    # событие создания задачи пишется как event_type="transition" («Задача
+    # создана, стартовый статус…», usecase/task/create_task.py), но переходом
+    # не является: до него статуса не было, откатывать нечего — не считаем его
+    # кандидатом, иначе свежая задача получает отказ «не удалось определить
+    # прежний статус» вместо честного «нет переходов» (ревью AH-375, A1)
     last = (
         await session.execute(
             sa.select(Chronicle)
             .where(
                 Chronicle.task_id == task.id,
                 Chronicle.event_type.in_(("transition", "force")),
+                sa.or_(
+                    Chronicle.message.is_(None),
+                    Chronicle.message.notlike("Задача создана%"),
+                ),
             )
             .order_by(Chronicle.created_at.desc(), Chronicle.id.desc())
             .limit(1)
         )
     ).scalar_one_or_none()
     if last is None:
-        return _refuse("Нет переходов для отката — хроника переходов пуста")
+        return _refuse("Нет переходов для отката — задача не меняла статус после создания")
     if last.author_kind != "human":
         return _refuse(
             "Последний переход выполнен не человеком "

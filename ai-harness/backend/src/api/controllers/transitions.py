@@ -110,6 +110,11 @@ async def revert_transition_view(
         if denied.status_code == 403:
             raise ApiError(403, denied.reason)
         return RevertResult(applied=False, reason=denied.reason)
+    except DomainError as err:
+        # гонка «задача удалена после предзагрузки»: usecase не нашёл задачу
+        # под with_for_update → контрактные 404 (как в golden card_view),
+        # а не 400 глобальным обработчиком (ревью AH-375, A2)
+        raise ApiError(404, err.message) from err
     return RevertResult(applied=outcome.applied, reason=outcome.reason, status=outcome.status)
 
 

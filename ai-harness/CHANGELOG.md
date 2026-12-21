@@ -12,11 +12,15 @@ status_key (usecase `backend/src/usecase/task/revert.py`, контроллер
 `backend/src/api/controllers/transitions.py`).
 
 - **Ответ** `{applied, reason, status — восстановленный ключ}`; 404 — задача не
-  найдена; 403 — актор не человек; все отказы правил — HTTP 200 applied=false
-  с русской причиной (не 500).
+  найдена (в т.ч. домен-ошибка usecase в гонке «удалена после предзагрузки»,
+  ревью AH-375 A2); 403 — актор не человек; все отказы правил — HTTP 200
+  applied=false с русской причиной (не 500).
 - **Откатывается строго последний переход** (событие хроники
-  `event_type IN (transition, force)`, ORDER BY created_at DESC, id DESC).
-  Отказы: переходов нет; автор не human; последний переход — уже REVERT;
+  `event_type IN (transition, force)`, ORDER BY created_at DESC, id DESC;
+  событие создания задачи «Задача создана…» переходом не считается — иначе
+  свежая задача получала отказ «не удалось определить прежний статус» вместо
+  «нет переходов», ревью AH-375 A1). Отказы: переходов нет; автор не human;
+  последний переход — уже REVERT;
   текущий статус терминальный (is_terminal по графу текущей flow-версии);
   после перехода был прогон (`task_run.started_at >= created_at`) или отчёт
   (`task_artifact.created_at >= created_at`, любой вид).
@@ -29,10 +33,11 @@ status_key (usecase `backend/src/usecase/task/revert.py`, контроллер
   `rule_code=REVERT`, «Откат: «X» → «Y» (undo)»; вызываются on_transition и
   notify_daemon; loop_watchdog и каскад терминальных не вызываются; коммит —
   на вызывающем (как у apply_transition).
-- **Тесты**: `tests/backend/test_revert_transition.py` — 12 сценариев
+- **Тесты**: `tests/backend/test_revert_transition.py` — 13 сценариев
   (happy path human pending→todo, откат после форса, отказы прогон/отчёт/
-  не-последний-переход/терминальный/повторный undo/нет переходов/не парсится/
-  автор-автомат, 404, 403 агенту).
+  не-последний-переход/терминальный/повторный undo/нет переходов — свежая
+  задача и пустая хроника/не парсится/
+  автор-автомат, 404, 403 агенту, домен-ошибка → 404).
 
 ### E2E-спеки гасят свои карточки в живом AH: уборка afterEach + детерминированный dnd-жест (18.12.2026)
 
