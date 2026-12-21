@@ -21,6 +21,9 @@ class CreateTaskInput:
     priority: str
     author_tag: str
     tags: list[str] = field(default_factory=list)
+    # лимит тегов, включая авторский (AH-378): дефолт 5 — ФТ-ah-6 (API/PATCH/Eve
+    # не тронуты); декомпозиция истории передаёт 9 = 8 меток Планировщика + by_ai
+    max_tags: int = 5
     description_md: str = ""
     story_code: str | None = None
     psi_path: str | None = (
@@ -47,7 +50,7 @@ async def _one_or_none(session: AsyncSession, model, **filters):
 async def create_task(session: AsyncSession, actor: User, data: CreateTaskInput) -> CreatedTask:
     title = validate_title(data.title)
     description = validate_description(data.description_md or "")
-    tags = validate_tags(data.author_tag, data.tags)
+    tags = validate_tags(data.author_tag, data.tags, max_total=data.max_tags)
     if data.priority not in ("low", "medium", "high", "critical"):
         raise DomainError(
             "Приоритет обязателен и выбирается из списка: low, medium, high, critical",
