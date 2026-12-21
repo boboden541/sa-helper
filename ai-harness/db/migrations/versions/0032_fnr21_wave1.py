@@ -29,9 +29,7 @@ def upgrade() -> None:
     op.add_column("connection", sa.Column("fast_model", sa.String(128), nullable=True))
     op.add_column(
         "connection",
-        sa.Column(
-            "context_window_tokens", sa.Integer(), nullable=False, server_default="200000"
-        ),
+        sa.Column("context_window_tokens", sa.Integer(), nullable=False, server_default="200000"),
     )
 
     op.add_column(

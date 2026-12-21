@@ -86,9 +86,7 @@ async def test_simplified_flow_and_auto_promote_queue(session):
     assert "qa_ready" not in statuses
     assert {"todo", "in_progress", "in_review", "in_testing", "done"} <= set(statuses)
 
-    dev = (
-        await session.execute(sa.select(User).where(User.name == "Разработчик"))
-    ).scalar_one()
+    dev = (await session.execute(sa.select(User).where(User.name == "Разработчик"))).scalar_one()
     tt_id = (
         await session.execute(sa.select(TaskType.id).where(TaskType.key == "common_task"))
     ).scalar_one()

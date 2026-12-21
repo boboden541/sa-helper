@@ -131,9 +131,15 @@ class _SSETail:
         if not self._saw_sse and len(self._raw) < 262_144:
             self._raw.extend(chunk[: 262_144 - len(self._raw)])
         while b"\n\n" in self._buf or b"\r\n\r\n" in self._buf:
-            sep = b"\r\n\r\n" if b"\r\n\r\n" in self._buf and (
-                b"\n\n" not in self._buf or self._buf.index(b"\r\n\r\n") < self._buf.index(b"\n\n")
-            ) else b"\n\n"
+            sep = (
+                b"\r\n\r\n"
+                if b"\r\n\r\n" in self._buf
+                and (
+                    b"\n\n" not in self._buf
+                    or self._buf.index(b"\r\n\r\n") < self._buf.index(b"\n\n")
+                )
+                else b"\n\n"
+            )
             event, self._buf = self._buf.split(sep, 1)
             self._saw_sse = True
             found = _event_usage(event)

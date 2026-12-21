@@ -235,9 +235,7 @@ async def test_accumulate_updates_last_context_tokens_and_run_id(_test_db):
         agent = (
             await s.execute(sa.text("SELECT id FROM \"user\" WHERE name='Алексей' LIMIT 1"))
         ).scalar_one()
-        run = TaskRun(
-            task_id=task_row, agent_id=agent, status_key="executing", session_id=None
-        )
+        run = TaskRun(task_id=task_row, agent_id=agent, status_key="executing", session_id=None)
         s.add(run)
         await s.commit()
         run_id = str(run.id)

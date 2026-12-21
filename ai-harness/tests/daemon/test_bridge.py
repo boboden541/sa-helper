@@ -169,9 +169,7 @@ def test_sdk_env_fast_model_anthropic_proxy_and_timeout(monkeypatch):
     assert direct["ANTHROPIC_AUTH_TOKEN"] == "secret-z"
 
 
-async def test_sync_bridge_includes_fast_model_and_agent_overrides(
-    _test_db, tmp_path, monkeypatch
-):
+async def test_sync_bridge_includes_fast_model_and_agent_overrides(_test_db, tmp_path, monkeypatch):
     import os
 
     import sqlalchemy as sa
@@ -198,7 +196,7 @@ async def test_sync_bridge_includes_fast_model_and_agent_overrides(
             uid = (
                 await s.execute(
                     sa.text(
-                        "INSERT INTO \"user\" (id, name, user_type) "
+                        'INSERT INTO "user" (id, name, user_type) '
                         "VALUES (gen_random_uuid(), 'Агент-Оверрайд', 'agent') RETURNING id"
                     )
                 )
@@ -240,8 +238,6 @@ async def test_sync_bridge_includes_fast_model_and_agent_overrides(
                 )
                 await s.execute(sa.text('DELETE FROM "user" WHERE id = :u'), {"u": str(uid)})
             if cid is not None:
-                await s.execute(
-                    sa.text("DELETE FROM connection WHERE id = :c"), {"c": str(cid)}
-                )
+                await s.execute(sa.text("DELETE FROM connection WHERE id = :c"), {"c": str(cid)})
             await s.commit()
         await eng.dispose()

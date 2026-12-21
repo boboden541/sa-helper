@@ -62,7 +62,7 @@ from pathlib import Path
 REPORT_CONTRACT_BRIEF = (
     "# Контракт завершения этапа AI-Harness\n"
     "1. Веди чеклист этапа в реальном времени через `mcp__harness__checklist_sync` "
-    "(в начале задай план `mode=\"set\"`, по ходу закрывай пункты `mode=\"update\"` → "
+    '(в начале задай план `mode="set"`, по ходу закрывай пункты `mode="update"` → '
     "`in_progress`/`done`).\n"
     "2. Для чтения, поиска и правки файлов используй нативные инструменты "
     "(`Read`, `Grep`, `Glob`, `Edit`, `Write`), а не `Bash`; работай только в "

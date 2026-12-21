@@ -230,11 +230,7 @@ async def sync_checklist_items(
             if not text:
                 continue
             item_kind = "heading" if entry.get("kind") == "heading" else "item"
-            lvl = (
-                max(1, min(5, int(entry.get("level") or 2)))
-                if item_kind == "heading"
-                else None
-            )
+            lvl = max(1, min(5, int(entry.get("level") or 2))) if item_kind == "heading" else None
             row = ChecklistItem(
                 checklist_id=chk.id,
                 position=next_pos,

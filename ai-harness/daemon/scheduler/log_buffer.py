@@ -51,9 +51,7 @@ class RunLogBuffer:
         self._last_flush = time.monotonic()
         self._lock = asyncio.Lock()
 
-    async def append(
-        self, kind: str, text: str | None = None, data: dict | None = None
-    ) -> None:
+    async def append(self, kind: str, text: str | None = None, data: dict | None = None) -> None:
         async with self._lock:
             self._seq += 1
             self._pending.append((self._seq, kind, text, data))

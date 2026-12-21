@@ -60,18 +60,22 @@ async def select_resume_candidate(
 
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=ttl_hours)
     row = (
-        await session.execute(
-            sa.text(
-                "SELECT id, session_id, status_key, outcome, reason_code, "
-                "started_at, finished_at, coalesce(last_context_tokens, 0) AS ctx "
-                "FROM task_run "
-                "WHERE task_id = :t AND agent_id = :a AND session_id IS NOT NULL "
-                "AND finished_at IS NOT NULL AND finished_at >= :cutoff "
-                "ORDER BY started_at DESC LIMIT 1"
-            ),
-            {"t": str(task_id), "a": str(agent_id), "cutoff": cutoff},
+        (
+            await session.execute(
+                sa.text(
+                    "SELECT id, session_id, status_key, outcome, reason_code, "
+                    "started_at, finished_at, coalesce(last_context_tokens, 0) AS ctx "
+                    "FROM task_run "
+                    "WHERE task_id = :t AND agent_id = :a AND session_id IS NOT NULL "
+                    "AND finished_at IS NOT NULL AND finished_at >= :cutoff "
+                    "ORDER BY started_at DESC LIMIT 1"
+                ),
+                {"t": str(task_id), "a": str(agent_id), "cutoff": cutoff},
+            )
         )
-    ).mappings().first()
+        .mappings()
+        .first()
+    )
     if row is None:
         return None
 
@@ -98,9 +102,7 @@ async def select_resume_candidate(
     prev_sk = row["status_key"]
     started_at = row["started_at"]
     finished_at = row["finished_at"]
-    duration_sec = (
-        (finished_at - started_at).total_seconds() if started_at and finished_at else 0.0
-    )
+    duration_sec = (finished_at - started_at).total_seconds() if started_at and finished_at else 0.0
 
     if prev_sk == status_key and outcome in ("failed", "interrupted"):
         if reason in GATE_RETRY_CODES or reason in ("no_report", "no_transition", "denied_gate"):
@@ -153,9 +155,7 @@ async def build_resume_delta_prompt(
 ) -> str:
     """Короткий дельта-промт для --resume (≤ 3.5 KB): только то, что изменилось
     или заблокировало переход — без повторной вставки SKILL и контекста задачи."""
-    parts: list[str] = [
-        f"# Продолжение сессии задачи {task.code} (статус: {task.status_key})"
-    ]
+    parts: list[str] = [f"# Продолжение сессии задачи {task.code} (статус: {task.status_key})"]
 
     if plan.mode == "gate_retry":
         if denied_block:
@@ -196,16 +196,20 @@ async def build_resume_delta_prompt(
     # Новые комментарии (ревью/QA/человек) с момента окончания прошлого прогона
     if plan.prev_finished_at is not None:
         comments = (
-            await session.execute(
-                sa.text(
-                    'SELECT u.name AS author, c.body FROM task_comment c '
-                    'LEFT JOIN "user" u ON u.id = c.author_id '
-                    "WHERE c.task_id = :t AND c.created_at > :since "
-                    "ORDER BY c.created_at DESC LIMIT 6"
-                ),
-                {"t": str(task.id), "since": plan.prev_finished_at},
+            (
+                await session.execute(
+                    sa.text(
+                        "SELECT u.name AS author, c.body FROM task_comment c "
+                        'LEFT JOIN "user" u ON u.id = c.author_id '
+                        "WHERE c.task_id = :t AND c.created_at > :since "
+                        "ORDER BY c.created_at DESC LIMIT 6"
+                    ),
+                    {"t": str(task.id), "since": plan.prev_finished_at},
+                )
             )
-        ).mappings().all()
+            .mappings()
+            .all()
+        )
         if comments:
             lines = [
                 f"- **{c['author'] or 'система'}**: {(c['body'] or '').strip()[:450]}"
@@ -215,16 +219,20 @@ async def build_resume_delta_prompt(
 
         if plan.mode == "rework":
             art = (
-                await session.execute(
-                    sa.text(
-                        "SELECT kind, body_md FROM task_artifact "
-                        "WHERE task_id = :t AND kind IN ('review_report', 'qa_report') "
-                        "AND created_at > :since "
-                        "ORDER BY created_at DESC LIMIT 1"
-                    ),
-                    {"t": str(task.id), "since": plan.prev_finished_at},
+                (
+                    await session.execute(
+                        sa.text(
+                            "SELECT kind, body_md FROM task_artifact "
+                            "WHERE task_id = :t AND kind IN ('review_report', 'qa_report') "
+                            "AND created_at > :since "
+                            "ORDER BY created_at DESC LIMIT 1"
+                        ),
+                        {"t": str(task.id), "since": plan.prev_finished_at},
+                    )
                 )
-            ).mappings().first()
+                .mappings()
+                .first()
+            )
             if art and art["body_md"]:
                 parts.append(
                     f"## Последний отчёт ({art['kind']})\n{str(art['body_md']).strip()[:1200]}"
@@ -242,18 +250,20 @@ async def build_resume_delta_prompt(
     ).scalar_one_or_none()
     if latest_batch is not None:
         failed = (
-            await session.execute(
-                sa.text(
-                    "SELECT title, detail FROM task_check "
-                    "WHERE task_id = :t AND batch_id = :b AND passed = false LIMIT 5"
-                ),
-                {"t": str(task.id), "b": str(latest_batch)},
+            (
+                await session.execute(
+                    sa.text(
+                        "SELECT title, detail FROM task_check "
+                        "WHERE task_id = :t AND batch_id = :b AND passed = false LIMIT 5"
+                    ),
+                    {"t": str(task.id), "b": str(latest_batch)},
+                )
             )
-        ).mappings().all()
+            .mappings()
+            .all()
+        )
         if failed:
-            flines = [
-                f"- ❌ {f['title']}: {(f['detail'] or '').strip()[-240:]}" for f in failed
-            ]
+            flines = [f"- ❌ {f['title']}: {(f['detail'] or '').strip()[-240:]}" for f in failed]
             parts.append("## Непройденные проверки\n" + "\n".join(flines))
 
     return "\n\n".join(parts)[:3800]

@@ -251,9 +251,7 @@ async def test_command_policy_mode_api_and_project_override(client, session):
     assert r_after.json()["mode"] == "auto"
 
     # Per-project override через PATCH /api/v1/projects/{id}
-    proj = (
-        await session.execute(sa.select(Project).where(Project.mnemonic == "AH"))
-    ).scalar_one()
+    proj = (await session.execute(sa.select(Project).where(Project.mnemonic == "AH"))).scalar_one()
     p_resp = await client.patch(
         f"/api/v1/projects/{proj.id}", json={"commandPolicyMode": "interactive"}
     )
@@ -352,9 +350,7 @@ async def test_run_records_model_connection_and_last_context_in_api(_test_db, cl
         ).scalar_one()
         agent = (
             await s.execute(
-                pg_insert(User)
-                .values(name="Агент-Телеметрия", user_type="agent")
-                .returning(User)
+                pg_insert(User).values(name="Агент-Телеметрия", user_type="agent").returning(User)
             )
         ).scalar_one()
         task_id = (
@@ -409,7 +405,5 @@ async def test_run_records_model_connection_and_last_context_in_api(_test_db, cl
     finally:
         async with maker() as s:
             await s.execute(sa.text("UPDATE connection SET is_active = false"))
-            await s.execute(
-                sa.text("DELETE FROM connection WHERE id = :c"), {"c": str(conn.id)}
-            )
+            await s.execute(sa.text("DELETE FROM connection WHERE id = :c"), {"c": str(conn.id)})
             await s.commit()

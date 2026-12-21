@@ -99,22 +99,30 @@ def _simplify_type_flow(conn, type_key: str, todo_col_id: str) -> None:
         return
     old_fv_id, old_ver, created_by = str(fv[0]), int(fv[1]), fv[2]
 
-    statuses = conn.execute(
-        sa.text(
-            "SELECT status_key, label, stage_desc, checklist_gate, is_entry, "
-            "is_terminal, is_blocking, alias_column_id, kind, behaviors, position "
-            "FROM flow_status WHERE flow_version_id = :fv ORDER BY position NULLS LAST, status_key"
-        ),
-        {"fv": old_fv_id},
-    ).mappings().all()
-    transitions = conn.execute(
-        sa.text(
-            "SELECT from_status, to_status, runner, display, cond_checklist, "
-            "cond_links, cond_artifact, rule_code, \"when\" "
-            "FROM flow_transition WHERE flow_version_id = :fv"
-        ),
-        {"fv": old_fv_id},
-    ).mappings().all()
+    statuses = (
+        conn.execute(
+            sa.text(
+                "SELECT status_key, label, stage_desc, checklist_gate, is_entry, "
+                "is_terminal, is_blocking, alias_column_id, kind, behaviors, position "
+                "FROM flow_status WHERE flow_version_id = :fv ORDER BY position NULLS LAST, status_key"
+            ),
+            {"fv": old_fv_id},
+        )
+        .mappings()
+        .all()
+    )
+    transitions = (
+        conn.execute(
+            sa.text(
+                "SELECT from_status, to_status, runner, display, cond_checklist, "
+                'cond_links, cond_artifact, rule_code, "when" '
+                "FROM flow_transition WHERE flow_version_id = :fv"
+            ),
+            {"fv": old_fv_id},
+        )
+        .mappings()
+        .all()
+    )
 
     status_keys = {s["status_key"] for s in statuses}
     todo_target = "in_testing" if type_key == "qa_task" else "in_progress"
@@ -206,7 +214,7 @@ def _simplify_type_flow(conn, type_key: str, todo_col_id: str) -> None:
         conn.execute(
             sa.text(
                 "INSERT INTO flow_transition (id, flow_version_id, from_status, to_status, "
-                "runner, display, cond_checklist, cond_links, cond_artifact, rule_code, \"when\") "
+                'runner, display, cond_checklist, cond_links, cond_artifact, rule_code, "when") '
                 "VALUES (:id, :fv, :fr, :to, :rn, :dp, :cc, :cl, :ca, :rc, CAST(:wh AS jsonb))"
             ),
             {
