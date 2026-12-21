@@ -185,6 +185,23 @@ class ReportMixin:
         for comment in (str(c).strip() for c in report.comments[:8]):
             if comment:
                 session.add(TaskComment(task_id=task.id, author_id=agent.id, body=comment[:2000]))
+        # AH-380: страховка немого перехода — отчёт применился, а комментариев
+        # нет (гейт обошён резервным JSON-путём или отчёт без gate-валидатора):
+        # демон сам публикует итог отчёта от имени агента — тот же механизм
+        # следа, что [handoff]-комментарии при обрывах. Блок — сразу после
+        # цикла комментариев, ДО стражей: post-factum применение (AH-278)
+        # тоже не должно молчать. Лимит канона комментариев: 2000.
+        if report.summary_md.strip() and not any(str(c).strip() for c in report.comments[:8]):
+            session.add(
+                TaskComment(
+                    task_id=task.id,
+                    author_id=agent.id,
+                    body=(
+                        "[итог прогона] Агент сдал этап без комментариев — итог из отчёта:\n"
+                        + report.summary_md.strip()[:1800]
+                    )[:2000],
+                )
+            )
 
         if stale:
             # уведено автоматом: артефакт/связи/чеклист применены выше,
