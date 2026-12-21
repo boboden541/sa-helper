@@ -368,6 +368,12 @@ def _tasks_create(raw_items) -> list[dict]:
             val = item.get(key)
             if isinstance(val, str) and val.strip():
                 entry[key] = val.strip()
+        tags = item.get("tags")
+        if isinstance(tags, (list, str)):
+            # AH-378: форма сохраняется как есть — нормализацию (строки, дедуп,
+            # лимит 8) делает применяющая сторона (helpers.normalize_child_tags),
+            # по образцу priority/type_key
+            entry["tags"] = tags
         out.append(entry)
     return out
 

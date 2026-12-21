@@ -26,11 +26,13 @@ from daemon.checks import (
 )
 from daemon.questions import open_question
 from daemon.scheduler.helpers import (
+    CHILD_TAGS_TOTAL_LIMIT,
     STALL_EXEMPT_OUTCOMES,
     _chronicle,
     active_child_titles,
     fit_child_title,
     norm_task_title,
+    normalize_child_tags,
 )
 
 
@@ -463,6 +465,10 @@ class VerificationMixin:
                                 title=title,
                                 priority=priority,
                                 author_tag="by_ai",
+                                # AH-378: теги ребёнка по ходу работы; та же
+                                # нормализация, что у блока tasks_create отчёта
+                                tags=normalize_child_tags(item.get("tags")),
+                                max_tags=CHILD_TAGS_TOTAL_LIMIT,
                                 description_md=desc,
                                 story_code=story_code,
                             ),
