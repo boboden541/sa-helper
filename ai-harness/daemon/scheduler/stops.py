@@ -64,13 +64,21 @@ class StopsMixin:
         daemon.max_tokens_per_run, или задача с суммой прогонов выше
         daemon.max_tokens_per_task получают stop_requested_at (гасятся штатным
         _force_stops с запасным документом), а задача — blocked с уведомлением:
-        «Поднять лимит и продолжить» решает человек. 0 = кран выключен."""
+        «Поднять лимит и продолжить» решает человек. 0 = кран выключен.
+        daemon.budget_cache_weight — вес кэш-токенов в сумме (инцидент AH-374:
+        кран считал перечитывания кэша 1:1, хотя их тарифная цена кратно
+        ниже; дефолт 1.0 — прежняя семантика)."""
         from usecase.journal.notifications import raise_event
 
         max_run = int(cfg.get("daemon.max_tokens_per_run") or 0)
         max_task = int(cfg.get("daemon.max_tokens_per_task") or 0)
         if not max_run and not max_task:
             return 0
+        try:
+            cache_w = float(cfg.get("daemon.budget_cache_weight") or "1.0")
+        except ValueError:
+            cache_w = 1.0
+        cache_w = min(max(cache_w, 0.0), 10.0)
         rids = []
         for rid in self._active:
             try:
@@ -79,19 +87,20 @@ class StopsMixin:
                 continue
         if not rids:
             return 0
+        cache_sum = "CAST(round(t2.cache_tokens * CAST(:w AS numeric)) AS bigint)"
         rows = (
             await session.execute(
                 sa.text(
                     "SELECT tr.id::text, t.id, t.code, "
-                    "tr.input_tokens + tr.output_tokens + tr.cache_tokens AS run_tok, "
-                    "coalesce((SELECT sum(t2.input_tokens + t2.output_tokens "
-                    "+ t2.cache_tokens) FROM task_run t2 WHERE t2.task_id = tr.task_id), 0) "
-                    "AS task_tok "
+                    "tr.input_tokens + tr.output_tokens "
+                    f"+ CAST(round(tr.cache_tokens * CAST(:w AS numeric)) AS bigint) AS run_tok, "  # noqa: E501
+                    f"coalesce((SELECT sum(t2.input_tokens + t2.output_tokens + {cache_sum}) "
+                    "FROM task_run t2 WHERE t2.task_id = tr.task_id), 0) AS task_tok "
                     "FROM task_run tr JOIN task t ON t.id = tr.task_id "
                     "WHERE tr.id = ANY(:rids) AND tr.finished_at IS NULL "
                     "AND tr.stop_requested_at IS NULL AND t.status_key <> 'blocked'"
                 ),
-                {"rids": rids},
+                {"rids": rids, "w": cache_w},
             )
         ).all()
         marked = 0
@@ -109,10 +118,12 @@ class StopsMixin:
                 {"r": rid},
             )
             marked += 1
+            weight_note = f" (кэш ×{cache_w:g})" if cache_w != 1.0 else ""
             which = (
-                f"прогон {int(run_tok or 0)} из max_tokens_per_run={max_run}"
+                f"прогон {int(run_tok or 0)}{weight_note} из max_tokens_per_run={max_run}"
                 if over_run
-                else f"задача суммарно {int(task_tok or 0)} из max_tokens_per_task={max_task}"
+                else f"задача суммарно {int(task_tok or 0)}{weight_note} "
+                f"из max_tokens_per_task={max_task}"
             )
             if task_id in blocked_tasks:
                 continue
@@ -174,9 +185,12 @@ class StopsMixin:
     # --- фаза A: разметка зон ----------------------------------------------
 
     async def _mark_stop_requests(self, session: AsyncSession) -> int:
-        """Запрос на остановку незавершённым не-чат прогонам трёх зон (СТ
+        """Запрос на остановку незавершённым не-чат прогонам зон остановки (СТ
         §4.3.1.2 п.2–4). Причина — более конкретная зона: удаление проекта >
-        пауза проекта > пауза конвейера. Закрытым прогонам запрос не ставится."""
+        пауза проекта > задача заблокирована > пауза конвейера. Зона «задача
+        заблокирована» (инцидент AH-374 22.12: форс-блок человеком не гасил
+        активный прогон — он дожигал бюджет на заблокированной задаче).
+        Закрытым прогонам запрос не ставится."""
         paused = (
             await session.execute(
                 sa.text("SELECT value FROM app_setting WHERE key = 'daemon.paused'")
@@ -190,7 +204,13 @@ class StopsMixin:
             .where(TaskRun.finished_at.is_(None), User.is_chat_bot.is_(False))
         )
         if not paused:  # глобальная зона — все не-чат; иначе — только конкретные
-            stmt = stmt.where(sa.or_(Project.paused.is_(True), TaskRun.project_deleting.is_(True)))
+            stmt = stmt.where(
+                sa.or_(
+                    Project.paused.is_(True),
+                    TaskRun.project_deleting.is_(True),
+                    Task.status_key == "blocked",
+                )
+            )
         now = dt.datetime.now(dt.timezone.utc)
         marked = 0
         chronicled: set = set()  # хроника — на задачу, не на прогон
@@ -201,6 +221,8 @@ class StopsMixin:
                 reason = f"удаление проекта {project.mnemonic}"
             elif project.paused:
                 reason = f"пауза проекта {project.mnemonic}"
+            elif task.status_key == "blocked":
+                reason = "задача заблокирована"
             else:
                 reason = "пауза конвейера"  # глобальная зона
             # условный UPDATE: идемпотентность под гонкой соседнего демона

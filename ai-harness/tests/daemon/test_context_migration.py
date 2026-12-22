@@ -377,3 +377,127 @@ async def test_budget_stops_marks_run_and_blocks_task(session, actor_id):
     mgr._active = {str(run2.id)}
     assert await mgr._budget_stops(session, cfg) == 0
     assert await mgr._budget_stops(session, {"daemon.max_tokens_per_run": "0"}) == 0
+
+
+async def test_budget_cache_weight_discounts_cache(session, actor_id):
+    """daemon.budget_cache_weight < 1 снижает вес кэш-перечитываний в сумме
+    крана (инцидент AH-374: 88% бюджета = кэш ~0.1x стоимости); дефолт 1.0 —
+    прежняя семантика."""
+    from daemon.scheduler.stops import StopsMixin
+
+    task_row = (
+        await session.execute(
+            sa.text(
+                "INSERT INTO task (id, project_id, code, task_type_id, title, description_md, "
+                "status_key, flow_version_id, priority, author_id) "
+                "SELECT gen_random_uuid(), p.id, 'AH-BUDW', t.id, 'Т', '', 'in_progress', "
+                "fv.id, 'medium', u.id FROM project p, task_type t, flow_version fv, "
+                "\"user\" u WHERE p.mnemonic='AH' AND t.key='common_task' AND "
+                "fv.task_type_id = t.id AND fv.is_current AND u.name='Алексей' "
+                "LIMIT 1 RETURNING id"
+            )
+        )
+    ).scalar_one()
+    run = TaskRun(
+        task_id=task_row,
+        agent_id=actor_id,
+        status_key="in_progress",
+        session_id="budget-w",
+        input_tokens=500,
+        output_tokens=600,
+        cache_tokens=20000,
+    )
+    session.add(run)
+    await session.commit()
+    rid = str(run.id)
+    mgr = StopsMixin.__new__(StopsMixin)
+    mgr._active = {rid}
+    limit = {"daemon.max_tokens_per_run": "2000", "daemon.max_tokens_per_task": "0"}
+
+    # вес 0.01: 500+600+20000*0.01=1300 < 2000 — не трогается
+    assert await mgr._budget_stops(session, {**limit, "daemon.budget_cache_weight": "0.01"}) == 0
+    row = (
+        await session.execute(
+            sa.text("SELECT stop_requested_at IS NULL FROM task_run WHERE id = :r"), {"r": rid}
+        )
+    ).scalar_one()
+    await session.commit()
+    assert row is True
+
+    # вес по умолчанию (1.0): 21100 > 2000 — гасится
+    assert await mgr._budget_stops(session, limit) == 1
+    row = (
+        await session.execute(
+            sa.text("SELECT stop_requested_at IS NOT NULL FROM task_run WHERE id = :r"), {"r": rid}
+        )
+    ).scalar_one()
+    await session.commit()
+    assert row is True
+
+
+async def test_blocked_task_stops_active_run(session, actor_id):
+    """Зона «задача заблокирована» (инцидент AH-374 22.12): форс-блок задачи
+    человеком ставит запрос на остановку её активному прогону."""
+    from daemon.scheduler.stops import StopsMixin
+
+    task_row = (
+        await session.execute(
+            sa.text(
+                "INSERT INTO task (id, project_id, code, task_type_id, title, description_md, "
+                "status_key, flow_version_id, priority, author_id) "
+                "SELECT gen_random_uuid(), p.id, 'AH-BORB', t.id, 'Т', '', 'blocked', "
+                "fv.id, 'medium', u.id FROM project p, task_type t, flow_version fv, "
+                "\"user\" u WHERE p.mnemonic='AH' AND t.key='common_task' AND "
+                "fv.task_type_id = t.id AND fv.is_current AND u.name='Алексей' "
+                "LIMIT 1 RETURNING id"
+            )
+        )
+    ).scalar_one()
+    healthy = (
+        await session.execute(
+            sa.text(
+                "INSERT INTO task (id, project_id, code, task_type_id, title, description_md, "
+                "status_key, flow_version_id, priority, author_id) "
+                "SELECT gen_random_uuid(), p.id, 'AH-BORH', t.id, 'Т', '', 'in_progress', "
+                "fv.id, 'medium', u.id FROM project p, task_type t, flow_version fv, "
+                "\"user\" u WHERE p.mnemonic='AH' AND t.key='common_task' AND "
+                "fv.task_type_id = t.id AND fv.is_current AND u.name='Алексей' "
+                "LIMIT 1 RETURNING id"
+            )
+        )
+    ).scalar_one()
+    run_b = TaskRun(
+        task_id=task_row, agent_id=actor_id, status_key="blocked", session_id="orphan-b"
+    )
+    run_h = TaskRun(
+        task_id=healthy, agent_id=actor_id, status_key="in_progress", session_id="orphan-h"
+    )
+    session.add_all([run_b, run_h])
+    await session.commit()
+
+    mgr = StopsMixin.__new__(StopsMixin)
+    assert await mgr._mark_stop_requests(session) >= 1
+    rows = (
+        await session.execute(
+            sa.text(
+                "SELECT id, stop_requested_at IS NOT NULL FROM task_run "
+                "WHERE id = ANY(:a) ORDER BY id"
+            ),
+            {"a": [str(run_b.id), str(run_h.id)]},
+        )
+    ).all()
+    await session.commit()
+    by_id = {str(r[0]): r[1] for r in rows}
+    assert by_id[str(run_b.id)] is True  # заблокированная — гасится
+    assert by_id[str(run_h.id)] is False  # здоровая (проект не на паузе) — нет
+
+    reason = (
+        await session.execute(
+            sa.text(
+                "SELECT message FROM chronicle WHERE task_id = :t "
+                "AND rule_code = 'stop_requested' LIMIT 1"
+            ),
+            {"t": str(task_row)},
+        )
+    ).scalar_one()
+    assert "задача заблокирована" in reason

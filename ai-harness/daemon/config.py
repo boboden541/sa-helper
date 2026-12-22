@@ -33,6 +33,7 @@ _DEFAULTS = {
     # FNR-21 FR-6.4: стоп-краны бюджета (0 = выключен) и лимит миграций на этап
     "daemon.max_tokens_per_run": "4000000",
     "daemon.max_tokens_per_task": "15000000",
+    "daemon.budget_cache_weight": "1.0",
     "daemon.max_migrations_per_stage": "3",
     # FNR-21 FR-3.3: строгость гейта claims (strict | auto | warn | off;
     # auto = strict для analyse_task, warn для остальных типов)
