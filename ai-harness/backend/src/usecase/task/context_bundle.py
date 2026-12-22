@@ -109,7 +109,7 @@ async def build_context_md(session: AsyncSession, task: Task, light: bool = Fals
         ),
         *([await dossier_line(session, task)] if task.dossier_path else []),
         "\n## Постановка\n"
-        + _squeeze(task.description_md or "(описание пусто)", 4000 if light else 60000),
+        + _squeeze(task.description_md or "(описание пусто)", 4000 if light else 6000),
     ]
     if light:
         parts.insert(
