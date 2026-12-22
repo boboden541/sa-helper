@@ -95,6 +95,15 @@ def watermark_hook(req: RunRequest):
                 return {}  # фиксация работы разрешена всегда
         state["migration_grace"] = int(state.get("migration_grace") or 0) + 1
         hard = bool(state.get("hard_migration")) or (grace and state["migration_grace"] > grace)
+        if hard and req.request_stop is not None and not state.get("stop_requested"):
+            # красный порог/исчерпанный грейс — штатный стоп-кран: deny-петля
+            # лишь множила расход (каждый отказ = полное перечитывание контекста);
+            # прогон гасится механизмом остановки с запасной капсулой демона
+            state["stop_requested"] = True
+            try:
+                await req.request_stop()
+            except Exception:  # noqa: BLE001 — отказ стоп-крана не роняет хук
+                pass
         if hard:
             directive = (
                 "AI-Harness: ОКНО КОНТЕКСТА ПЕРЕПОЛНЕНО — новые чтения, правки и "

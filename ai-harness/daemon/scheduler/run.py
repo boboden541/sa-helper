@@ -456,6 +456,8 @@ class RunMixin:
                 if run_id:
                     req.stop_requested = self._stop_requested_factory(run_id)
                     req.stop_facts = self._stop_facts_factory(task, run_id, worktree)
+                    # FNR-21 FR-6.2: красный порог watermark — штатный стоп-кран
+                    req.request_stop = self._request_stop_factory(run_id)
         except Exception as err:  # noqa: BLE001 — демон не должен падать
             log.exception("prep failed: %s — %r", task_code, err)
             log.exception("run failed: %s", task_code)
@@ -655,6 +657,27 @@ class RunMixin:
             await self._mark_stopped_at(run_id)
 
     # --- фабрики канала остановки (СТ §4.3.2, AH-287) ---
+
+    def _request_stop_factory(self, run_id: str):
+        """request_stop() для watermark-хука (FNR-21 FR-6.2 красный порог):
+        ставит stop_requested_at — прогон гасит штатный механизм остановки
+        (_force_stops → приёмка с запасной капсулой), задача НЕ блокируется.
+        Инцидент 21–22.12: deny-петля миграции множила расход (каждый отказ —
+        полное перечитывание контекста), кран резал задачи на 20M. Idempotent:
+        повторный вызов не перетирает чужую отметку остановки."""
+
+        async def request_stop() -> None:
+            async with self._maker() as s:
+                await s.execute(
+                    sa.text(
+                        "UPDATE task_run SET stop_requested_at = now() "
+                        "WHERE id = :r AND stop_requested_at IS NULL"
+                    ),
+                    {"r": str(run_id)},
+                )
+                await s.commit()
+
+        return request_stop
 
     def _stop_requested_factory(self, run_id: str):
         """stop_requested() для раннера (СТ §4.3.2, AH-287 + FNR-21 FR-9.2):
