@@ -641,9 +641,15 @@ async def test_submit_report_blocked_requires_blocked_reason_in_session(session)
         )
         assert verdict["ok"] is False, bad
 
-    # с полем валидатор пропускает (blocked ходит без proposed_transition)
+    # с обоими полями валидатор пропускает (после слияния AH-380 blocked сдают
+    # с blocked_reason + comments; blocked ходит без proposed_transition)
     verdict = await req.validate_report(
-        {"status": "blocked", "summary_md": "стоп", "blocked_reason": reason}
+        {
+            "status": "blocked",
+            "summary_md": "стоп",
+            "blocked_reason": reason,
+            "comments": ["Упёрся в стенд: нужен токен, продолжу после разблокировки."],
+        }
     )
     assert verdict["ok"] is True
 
@@ -655,10 +661,17 @@ async def test_submit_report_blocked_requires_blocked_reason_in_session(session)
     assert "blocked_reason" in bad_tool["error"]
     assert req.submitted_report is None
 
-    # 3) с полем инструмент принимает, поле доезжает до отчёта для гейта
+    # 3) с обоими полями инструмент принимает, причина доезжает до отчёта для гейта
     good = json.loads(
         (
-            await submit_fn({"status": "blocked", "summary_md": "стоп", "blocked_reason": reason})
+            await submit_fn(
+                {
+                    "status": "blocked",
+                    "summary_md": "стоп",
+                    "blocked_reason": reason,
+                    "comments": ["Упёрся в стенд: нужен токен, продолжу после разблокировки."],
+                }
+            )
         )["content"][0]["text"]
     )
     assert good["ok"] is True
