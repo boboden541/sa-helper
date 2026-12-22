@@ -54,31 +54,50 @@ def harness_server(sdk, req: RunRequest):
         tools.append(
             tool(
                 "submit_report",
-                "Сдать структурированный итог этапа (status, summary_md, proposed_transition, "
-                "comments, artifact_kind, artifact_md/artifact_file, claims, unknowns, "
-                "checklist_updates, relations_updates, tasks_create, dossier_path, "
-                "handoff_md, stack_op, psi_verdict, psi_note). При status=blocked "
-                "обязателен blocked_reason (≤500 знаков) — короткая причина «что мешает "
-                "и что нужно от человека», попадает на карточку целиком",
+                "Сдать структурированный итог этапа. ОБЯЗАТЕЛЬНЫ только status и "
+                "summary_md — остальные поля опциональны и передаются по мере "
+                "надобности (proposed_transition, comments, artifact_kind, "
+                "artifact_md/artifact_file, claims, unknowns, checklist_updates, "
+                "relations_updates, tasks_create, dossier_path, handoff_md, "
+                "stack_op, psi_verdict, psi_note, blocked_reason). При "
+                "status=blocked заполни blocked_reason (≤500 знаков) — короткая "
+                "причина «что мешает и что нужно от человека», попадает на "
+                "карточку целиком. Отсутствующее поле передавать не нужно: "
+                "пустые значения (null/{}) означают «без перехода».",
                 {
-                    "status": str,
-                    "summary_md": str,
-                    "proposed_transition": dict,
-                    "comments": list,
-                    "artifact_kind": str,
-                    "artifact_md": str,
-                    "artifact_file": str,
-                    "checklist_updates": list,
-                    "relations_updates": list,
-                    "tasks_create": list,
-                    "claims": list,
-                    "unknowns": list,
-                    "dossier_path": str,
-                    "handoff_md": str,
-                    "stack_op": dict,
-                    "psi_verdict": bool,
-                    "psi_note": str,
-                    "blocked_reason": str,
+                    "type": "object",
+                    "properties": {
+                        "status": {"type": "string", "enum": ["success", "failed", "blocked"]},
+                        "summary_md": {"type": "string"},
+                        "proposed_transition": {
+                            "oneOf": [
+                                {"type": "null"},
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "to": {"type": "string"},
+                                        "reason": {"type": "string"},
+                                    },
+                                },
+                            ]
+                        },
+                        "comments": {"type": "array", "items": {"type": "string"}},
+                        "artifact_kind": {"type": "string"},
+                        "artifact_md": {"type": "string"},
+                        "artifact_file": {"type": "string"},
+                        "checklist_updates": {"type": "array"},
+                        "relations_updates": {"type": "array"},
+                        "tasks_create": {"type": "array"},
+                        "claims": {"type": "array"},
+                        "unknowns": {"type": "array"},
+                        "dossier_path": {"type": "string"},
+                        "handoff_md": {"type": "string"},
+                        "stack_op": {"type": "object"},
+                        "psi_verdict": {"type": "boolean"},
+                        "psi_note": {"type": "string"},
+                        "blocked_reason": {"type": "string"},
+                    },
+                    "required": ["status", "summary_md"],
                 },
             )(submit_report_impl(req))
         )
@@ -112,9 +131,21 @@ def harness_server(sdk, req: RunRequest):
         tools.append(
             tool(
                 "ask_person",
-                "Задать человеку вопрос посреди работы и дождаться ответа "
-                "(choices — варианты ответа)",
-                {"question": str, "choices": list},
+                "Выставить человеку вопрос на карточку задачи (НЕ блокирует работу: "
+                "ответа ждать не нужно). question — суть; choices — варианты "
+                "ответа; recommended — вариант, который ты считаешь правильным. "
+                "Продолжай работу по recommended (или лучшему предположению) и "
+                "явно укажи выбор в отчёте; ответ человека доедет до следующей "
+                "сессии через карточку.",
+                {
+                    "type": "object",
+                    "properties": {
+                        "question": {"type": "string"},
+                        "choices": {"type": "array", "items": {"type": "string"}},
+                        "recommended": {"type": "string"},
+                    },
+                    "required": ["question"],
+                },
             )(ask_person_impl(req))
         )
         names.append("ask_person")
@@ -141,9 +172,15 @@ def harness_server(sdk, req: RunRequest):
     tools.append(
         tool(
             "verify_claims",
-            "Проверить доказательства (ссылки путь:строка) до отчёта: битые ссылки "
-            "чинятся сразу, а не отклоняют переход",
-            {"claims": list},
+            "Проверить доказательства до отчёта. Формат claims — список ОБЪЕКТОВ "
+            '{"text": "...", "evidence": ["путь:строка", …]}; строки и объекты '
+            "без text не проверяются — инструмент вернёт их списком skipped с "
+            "причиной, а не молчаливый пустой результат.",
+            {
+                "type": "object",
+                "properties": {"claims": {"type": "array"}},
+                "required": ["claims"],
+            },
         )(verify_claims_impl(req))
     )
     names.append("verify_claims")

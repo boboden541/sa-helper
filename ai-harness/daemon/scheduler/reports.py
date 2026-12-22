@@ -21,6 +21,7 @@ from daemon.scheduler.helpers import (
     log,
     norm_task_title,
     normalize_child_tags,
+    stage_passport_chronicle,
 )
 
 
@@ -180,19 +181,29 @@ class ReportMixin:
         await self._apply_relations(session, task, report)
         await self._apply_checklist_updates(session, task, report)
         # Комментарии отчёта — в карточку задачи (контракт: комментарии
-        # обязательны при любом исходе). Вставка ДО стражей: post-factum
-        # применение (автозеркало увело задачу посреди прогона — AH-278,
-        # 16.12) возвращалось раньше блока комментариев, и карточка теряла
-        # голос тестировщика. Лимит канона комментариев: 8 × 2000.
+        # обязательны при любом исходе; вставка ДО стражей — post-factum
+        # применение не теряет голос агента, AH-278). Дедуп (AH-374 22.12:
+        # ~40% комментариев карточки — байт-в-байт повторы из повторных
+        # проводок): текст, который агент уже публиковал здесь, не пишется.
+        existing_bodies = set(
+            (
+                await session.execute(
+                    sa.select(TaskComment.body)
+                    .where(TaskComment.task_id == task.id, TaskComment.author_id == agent.id)
+                    .order_by(TaskComment.created_at.desc())
+                    .limit(50)
+                )
+            ).scalars()
+        )
+        seen: set[str] = set()
         for comment in (str(c).strip() for c in report.comments[:8]):
-            if comment:
-                session.add(TaskComment(task_id=task.id, author_id=agent.id, body=comment[:2000]))
+            key = comment[:2000]
+            if not key or key in existing_bodies or key in seen:
+                continue
+            seen.add(key)
+            session.add(TaskComment(task_id=task.id, author_id=agent.id, body=key))
         # AH-380: страховка немого перехода — отчёт применился, а комментариев
-        # нет (гейт обошён резервным JSON-путём или отчёт без gate-валидатора):
-        # демон сам публикует итог отчёта от имени агента — тот же механизм
-        # следа, что [handoff]-комментарии при обрывах. Блок — сразу после
-        # цикла комментариев, ДО стражей: post-factum применение (AH-278)
-        # тоже не должно молчать. Лимит канона комментариев: 2000.
+        # нет: демон сам публикует итог отчёта от имени агента (лимит 2000).
         if report.summary_md.strip() and not any(str(c).strip() for c in report.comments[:8]):
             session.add(
                 TaskComment(
@@ -204,6 +215,11 @@ class ReportMixin:
                     )[:2000],
                 )
             )
+
+        # Паспорт этапа (решение владельца 22.12, AH-374): стоимость работы — в хронику сразу
+        passport = stage_passport_chronicle(task.id, run_row) if run_row is not None else None
+        if passport is not None:
+            session.add(passport)
 
         if stale:
             # уведено автоматом: артефакт/связи/чеклист применены выше,

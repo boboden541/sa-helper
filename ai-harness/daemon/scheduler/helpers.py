@@ -448,3 +448,27 @@ async def write_handoff_comment(maker, task_id, agent_id, run_id, headline: str)
         s.add(TaskComment(task_id=task_id, author_id=agent_id, body="\n".join(body)[:4000]))
         await s.commit()
         return True
+
+
+def stage_passport_chronicle(task_id, run_row):
+    """Хроника «Паспорт этапа» (решение владельца 22.12, AH-374): фактическая
+    стоимость работы — в карточку сразу при применении отчёта; перерасход
+    виден на месте. Токенов нет — запись не создаётся (None)."""
+    import datetime as dt
+
+    from daemon.scheduler.helpers import _chronicle
+
+    tok_in = int(getattr(run_row, "input_tokens", 0) or 0)
+    tok_out = int(getattr(run_row, "output_tokens", 0) or 0)
+    tok_cache = int(getattr(run_row, "cache_tokens", 0) or 0)
+    if not (tok_in or tok_out or tok_cache):
+        return None
+    mins = ""
+    if run_row.started_at is not None:
+        ended = run_row.finished_at or dt.datetime.now(dt.timezone.utc)
+        mins = f", ~{max(1, int((ended - run_row.started_at).total_seconds() // 60))} мин"
+    msg = (
+        f"Паспорт этапа: токенов {tok_in + tok_out + tok_cache} "
+        f"(вход {tok_in} / кэш {tok_cache} / выход {tok_out}){mins}"
+    )
+    return _chronicle(task_id, "agent", msg)

@@ -30,6 +30,10 @@ _DEFAULTS = {
     "daemon.context_handoff_tokens": "90000",
     "daemon.context_hard_stop_tokens": "130000",
     "daemon.grace_migration_turns": "5",
+    # Решение владельца 22.12 (AH-374): документные стадии (qa_ready — составление
+    # ПСИ, psi_review — ревизия) пишут большой артефакт посреди шага — их пороги
+    # умножаются на этот коэффициент (1.0 = как у всех)
+    "daemon.watermark_doc_scale": "1.5",
     # FNR-21 FR-6.4: стоп-краны бюджета (0 = выключен) и лимит миграций на этап
     "daemon.max_tokens_per_run": "4000000",
     "daemon.max_tokens_per_task": "15000000",
@@ -166,3 +170,31 @@ def stop_grace_seconds(cfg: dict[str, str]) -> int:
     if value < 0:
         return int(_DEFAULTS["daemon.stop_grace_seconds"])
     return value
+
+
+# Документные стадии (решение владельца 22.12, AH-374): пишут большой артефакт
+# посреди атомарного шага — пороги миграции контекста им умножаются на
+# daemon.watermark_doc_scale
+DOC_STAGE_STATUSES = frozenset({"qa_ready", "psi_review"})
+
+
+def watermark_thresholds(cfg: dict[str, str], status_key: str | None) -> dict:
+    """Пороги watermark-миграции для стадии: жёлтый/красный с масштабом
+    документных стадий (watermark_doc_scale, дефолт 1.5); мусор в настройке
+    не роняет расчёт — используется дефолт масштаба."""
+    yellow = int(cfg.get("daemon.context_handoff_tokens") or 0)
+    hard = int(cfg.get("daemon.context_hard_stop_tokens") or 0)
+    if (status_key or "") in DOC_STAGE_STATUSES:
+        try:
+            scale = float(cfg.get("daemon.watermark_doc_scale"))
+        except (TypeError, ValueError):
+            scale = 1.5
+        yellow = int(yellow * scale)
+        hard = int(hard * scale)
+    return {
+        "handoff": yellow,
+        "hard": hard,
+        "grace": int(cfg.get("daemon.grace_migration_turns") or 5),
+        "max_run_tokens": int(cfg.get("daemon.max_tokens_per_run") or 0),
+        "max_task_tokens": int(cfg.get("daemon.max_tokens_per_task") or 0),
+    }

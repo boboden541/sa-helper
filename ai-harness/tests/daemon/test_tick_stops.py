@@ -324,7 +324,7 @@ async def test_runner_without_delivery_stops_same_tick(_test_db):
                     {"r": uuid.UUID(run_id)},
                 )
             ).scalar_one()
-        assert q_status == "cancelled", "открытый вопрос прогона закрыт"
+        assert q_status == "open", "вопрос переживает прогон (решение владельца 22.12)"
     finally:
         await _finish(eng, daemon, _maker(_test_db))
 
@@ -449,7 +449,7 @@ async def test_heartbeat_lost_with_request_no_attempt_burn(_test_db):
                     {"r": uuid.UUID(run_1)},
                 )
             ).scalar_one()
-        assert q == "cancelled"
+        assert q == "open"  # вопрос переживает прогон (решение владельца 22.12)
         chron = await _chronicles(maker, tid_1)
         assert any("очисткой" in m and "попытка не списана" in m for m in chron), (
             f"хроника очистки с запросом: {chron}"

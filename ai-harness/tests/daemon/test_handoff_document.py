@@ -173,7 +173,7 @@ async def test_ac_4_3_3_1_handoff_file_and_record_close_run(_test_db, tmp_path):
         q_status = (
             await _one(eng, "SELECT status FROM task_question WHERE run_id = :r", {"r": run})
         )[0]
-        assert q_status == "cancelled"
+        assert q_status == "open"  # вопрос переживает прогон (решение владельца 22.12)
     finally:
         await eng.dispose()
 

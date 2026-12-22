@@ -150,7 +150,7 @@ async def test_force_stop_composes_fallback_handoff(_test_db, tmp_path):
                     {"r": uuid.UUID(run_id)},
                 )
             ).scalar_one()
-        assert q_status == "cancelled", "открытый вопрос прогона закрыт"
+        assert q_status == "open", "вопрос переживает прогон (решение владельца 22.12)"
         chron = await _chronicles(maker, task_id)
         assert any("Документ передачи составлен демоном" in m for m in chron), (
             f"в хронике нет пометки о документе демона: {chron}"

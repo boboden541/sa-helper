@@ -398,14 +398,13 @@ class RunMixin:
                 req_kwargs["read_output_max_chars"] = int(
                     cfg.get("daemon.read_output_max_chars") or 0
                 )
-                # FNR-21 FR-6.2: пороги watermark-миграции контекста
-                req_kwargs["watermark"] = {
-                    "handoff": int(cfg.get("daemon.context_handoff_tokens") or 0),
-                    "hard": int(cfg.get("daemon.context_hard_stop_tokens") or 0),
-                    "grace": int(cfg.get("daemon.grace_migration_turns") or 5),
-                    "max_run_tokens": int(cfg.get("daemon.max_tokens_per_run") or 0),
-                    "max_task_tokens": int(cfg.get("daemon.max_tokens_per_task") or 0),
-                }
+                # FNR-21 FR-6.2: пороги watermark-миграции контекста;
+                # документные стадии (qa_ready/psi_review) — с масштабом
+                # daemon.watermark_doc_scale (решение владельца 22.12, AH-374:
+                # жёлтая стена в 90k рвала сборку 25KB payload на середине)
+                from daemon.config import watermark_thresholds
+
+                req_kwargs["watermark"] = watermark_thresholds(cfg, status_key)
                 if profile and profile.get("allowed_tools"):
                     req_kwargs["allowed_tools"] = tuple(profile["allowed_tools"])
                 if agent_dir:  # в БД путь как на компьютере; раннеру нужен контейнерный

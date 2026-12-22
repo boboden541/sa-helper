@@ -43,11 +43,13 @@ def save_handoff_impl(req: RunRequest):
 
 def watermark_hook(req: RunRequest):
     """Хук PreToolUse на ВСЕ инструменты (FNR-21 FR-6.2): монитор заполненности
-    окна модели (last_context_tokens). Жёлтый порог — режим миграции: новые
-    исследования отклоняются с директивой зафиксировать работу и собрать
-    капсулу; красный порог или исчерпанный грейс — жёсткий запрет всего, кроме
-    финализации. Если агент успевает сдать валидный отчёт — этап применится
-    обычным порядком; иначе прогон закроется исходом context_migration и
+    окна модели (last_context_tokens). Жёлтый порог — ОДНО внятное предупреждение
+    «зафиксируй работу и собери капсулу», инструменты НЕ блокируются (решение
+    владельца 22.12: каждый отказ = оплаченный полный круг контекста, инцидент
+    AH-374 — 26 отказных ходов на 27 прогонов). Красный порог — жёсткий запрет
+    всего, кроме финализации + штатный стоп-кран: прогон закрывается механизмом
+    остановки с запасной капсулой демона. Если агент успевает сдать валидный
+    отчёт — этап применится обычным порядком; иначе исход context_migration
     продолжится в свежей сессии с капсулы. Без колбэка/порогов — fail-open."""
 
     _GIT_OK = frozenset({"status", "add", "commit", "diff", "branch", "log"})
@@ -66,22 +68,22 @@ def watermark_hook(req: RunRequest):
         if yellow <= 0:
             return {}
         red = int(thr.get("hard") or 0)
-        grace = int(thr.get("grace") or 5)
         lc = int(usage.get("last_context") or 0)
         state = req.turn_state
-        if red and lc >= red:
+        hard = bool(red and lc >= red) or bool(state.get("hard_migration"))
+        if hard:
             state["hard_migration"] = True
-        if lc >= yellow and not state.get("migration_activated"):
+        elif lc >= yellow and not state.get("migration_activated"):
             state["migration_activated"] = True
-            state["migration_grace"] = 0
             await req.emit(
                 "system",
                 text=(
                     f"миграция контекста: окно {lc} ток. ≥ порога {yellow} — "
-                    "агенту предписано зафиксировать работу и собрать капсулу"
+                    "зафиксируй работу и собери капсулу; инструменты продолжают работать"
                 ),
             )
-        if not state.get("migration_activated"):
+            return {}
+        if not hard:
             return {}
         data = input_data if isinstance(input_data, dict) else {}
         tool = str(data.get("tool_name") or "")
@@ -93,36 +95,23 @@ def watermark_hook(req: RunRequest):
             parts = first.split()
             if len(parts) >= 2 and parts[0] == "git" and parts[1] in _GIT_OK:
                 return {}  # фиксация работы разрешена всегда
-        state["migration_grace"] = int(state.get("migration_grace") or 0) + 1
-        hard = bool(state.get("hard_migration")) or (grace and state["migration_grace"] > grace)
-        if hard and req.request_stop is not None and not state.get("stop_requested"):
-            # красный порог/исчерпанный грейс — штатный стоп-кран: deny-петля
-            # лишь множила расход (каждый отказ = полное перечитывание контекста);
-            # прогон гасится механизмом остановки с запасной капсулой демона
+        if req.request_stop is not None and not state.get("stop_requested"):
+            # красный порог — штатный стоп-кран (stop_requested_at): deny-петля
+            # лишь множила расход; прогон гасится механизмом остановки с
+            # запасной капсулой демона
             state["stop_requested"] = True
             try:
                 await req.request_stop()
             except Exception:  # noqa: BLE001 — отказ стоп-крана не роняет хук
                 pass
-        if hard:
-            directive = (
-                "AI-Harness: ОКНО КОНТЕКСТА ПЕРЕПОЛНЕНО — новые чтения, правки и "
-                "команды запрещены. Немедленно завершай: 1) git add -A && git commit WIP; "
-                "2) mcp__harness__save_handoff (если ещё не собирал); 3) mcp__harness__"
-                "submit_report со status=success, ЕСЛИ этап фактически завершён; если нет — "
-                "собери капсулу и просто заверши сессию БЕЗ отчёта. status=blocked НЕ ставь: "
-                "миграция — не блокировка, свежая сессия продолжит по капсуле автоматически."
-            )
-        else:
-            directive = (
-                f"AI-Harness: РЕЖИМ МИГРАЦИИ КОНТЕКСТА (окно {lc} ток.). Прекрати новые "
-                "исследования и правки: 1) закрой выполненные пункты (checklist_sync); "
-                "2) git add -A && git commit WIP; 3) mcp__harness__save_handoff — капсула "
-                "≤6000 симв.; 4) mcp__harness__submit_report со status=success, ЕСЛИ этап "
-                "фактически завершён. Завершённая работа применится обычным порядком; "
-                "незавершённая — уедет капсулой в свежую сессию. status=blocked НЕ ставь: "
-                "миграция — не блокировка."
-            )
+        directive = (
+            "AI-Harness: ОКНО КОНТЕКСТА ПЕРЕПОЛНЕНО — новые чтения, правки и "
+            "команды запрещены. Немедленно завершай: 1) git add -A && git commit WIP; "
+            "2) mcp__harness__save_handoff (если ещё не собирал); 3) mcp__harness__"
+            "submit_report со status=success, ЕСЛИ этап фактически завершён; если нет — "
+            "собери капсулу и просто заверши сессию БЕЗ отчёта. status=blocked НЕ ставь: "
+            "миграция — не блокировка, свежая сессия продолжит по капсуле автоматически."
+        )
         await req.emit("system", text=directive[:500])
         return {
             "hookSpecificOutput": {

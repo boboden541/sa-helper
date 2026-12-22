@@ -103,14 +103,16 @@ async def test_below_threshold_noop():
 
 
 async def test_yellow_activates_and_denies_research():
+    """Жёлтый порог — ОДНО предупреждение и работа продолжается (решение
+    владельца 22.12, AH-374: 26 отказных ходов жгли полный круг контекста
+    за каждый инструмент)."""
     req = _req({"last_context": 1200})
     hook = watermark_hook(req)
-    res = await hook({"tool_name": "Read", "tool_input": {}}, "t1")
-    out = res["hookSpecificOutput"]
-    assert out["permissionDecision"] == "deny"
-    assert "МИГРАЦИИ" in out["permissionDecisionReason"]
+    assert await hook({"tool_name": "Read", "tool_input": {}}, "t1") == {}
     assert req.turn_state["migration_activated"] is True
-    # событие системы ушло в лог (emit без on_event — no-op, ошибок нет)
+    # и дальше инструменты НЕ блокируются в жёлтой зоне
+    assert await hook({"tool_name": "Grep", "tool_input": {}}, "t2") == {}
+    assert await hook({"tool_name": "Edit", "tool_input": {}}, "t3") == {}
 
 
 async def test_harness_tools_and_git_commit_allowed_in_migration():
@@ -127,16 +129,6 @@ async def test_harness_tools_and_git_commit_allowed_in_migration():
         == {}
     )
     assert await hook({"tool_name": "Bash", "tool_input": {"command": "git status"}}, "t5") == {}
-
-
-async def test_grace_exhausted_hard_directive():
-    req = _req({"last_context": 1200})
-    hook = watermark_hook(req)
-    await hook({"tool_name": "Read", "tool_input": {}}, "t1")
-    for i in range(2):  # grace=2
-        await hook({"tool_name": "Grep", "tool_input": {}}, f"g{i}")
-    res = await hook({"tool_name": "Edit", "tool_input": {}}, "e1")
-    assert "ПЕРЕПОЛНЕНО" in res["hookSpecificOutput"]["permissionDecisionReason"]
 
 
 async def test_red_threshold_hard_immediately():

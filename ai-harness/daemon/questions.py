@@ -18,6 +18,9 @@ from repository.models import TaskQuestion
 POLL_SECONDS = 2.0
 MAX_QUESTION = 2000
 MAX_CHOICES = 8
+# Неблокирующий вопрос живёт на карточке сутки: ответ может прийти после
+# конца прогона — следующая сессия прочтёт его в контексте задачи
+QUESTION_OPEN_HOURS = 24
 
 
 def _now() -> dt.datetime:
@@ -35,12 +38,23 @@ async def open_question(
     wait_minutes: float,
     kind: str = "question",
     task_code: str | None = None,
+    blocking: bool = True,
 ) -> dict:
-    """Пишет вопрос, поднимает уведомление «система ждёт человека» и ждёт
-    ответа до истечения ожидания. Возвращает словарь-ответ инструмента."""
+    """Пишет вопрос и поднимает уведомление «агент ждёт ответа».
+
+    blocking=True (легаси): ждёт ответа до wait_minutes (опрос БД); истечение —
+    «продолжай с лучшим предположением».
+
+    blocking=False (решение владельца 22.12 «не звать и не ждать»): вопрос
+    остаётся открытым на карточке на сутки, инструмент отвечает СРАЗУ — агент
+    продолжает работу по рекомендованному сценарию; ответ человека доедет до
+    следующей сессии через контекст задачи. Прогон вопросом не блокируется и
+    попытку не жжёт."""
     text = (question or "").strip()[:MAX_QUESTION]
     clean_choices = [str(c).strip()[:200] for c in (choices or []) if str(c).strip()][:MAX_CHOICES]
-    expires = _now() + dt.timedelta(minutes=max(0.0, float(wait_minutes)))
+    expires = _now() + dt.timedelta(
+        minutes=max(0.0, float(wait_minutes)) if blocking else QUESTION_OPEN_HOURS * 60
+    )
     async with maker() as s:
         row = TaskQuestion(
             task_id=task_id,
@@ -65,6 +79,8 @@ async def open_question(
             )
         await s.commit()
         qid = row.id
+        if not blocking:
+            return _answer_dict(row)
     deadline = asyncio.get_running_loop().time() + max(0.0, float(wait_minutes)) * 60
     while asyncio.get_running_loop().time() < deadline:
         await asyncio.sleep(POLL_SECONDS)
@@ -102,7 +118,7 @@ def _answer_dict(row: TaskQuestion) -> dict:
         "allow": row.allow if answered else None,
         "always": bool(row.always) if answered else False,
     }
-    if not answered:
+    if not answered and row.status == "expired":
         out["note"] = (
             "Человек не ответил вовремя. Продолжай с лучшим предположением и "
             "ЯВНО укажи его в отчёте (summary_md и claims с confidence=inferred)."
@@ -111,8 +127,13 @@ def _answer_dict(row: TaskQuestion) -> dict:
 
 
 async def close_open_questions(session, run_id) -> int:
-    """Прогон закончился — его открытые вопросы закрываются (status=cancelled),
-    уведомление «агент ждёт ответа» снимается; вопрос остаётся в истории карточки."""
+    """Прогон закончился — его открытые вопросы ПЕРЕЖИВАЮТ прогон (решение
+    владельца 22.12 «не звать и не ждать»): вопрос остаётся открытым на
+    карточке (сутки с момента постановки), уведомление «агент ждёт ответа»
+    не снимается — человек отвечает, когда готов, и ответ доедет до следующей
+    сессии через контекст задачи. Возвращает число продлённых вопросов.
+
+    Вопросы без run_id не трогаются (их переживает свой прогон)."""
     if run_id is None:
         return 0
     rows = (
@@ -128,16 +149,8 @@ async def close_open_questions(session, run_id) -> int:
     )
     if not rows:
         return 0
-    from repository.models import Task
-    from usecase.journal.notifications import resolve
-
-    codes = (
-        (await session.execute(sa.select(Task.code).where(Task.id.in_({q.task_id for q in rows}))))
-        .scalars()
-        .all()
-    )
     for q in rows:
-        q.status = "cancelled"
-    for code in codes:
-        await resolve(session, code, ["agent_question"])
+        floor = _now() + dt.timedelta(hours=QUESTION_OPEN_HOURS)
+        if q.expires_at is None or q.expires_at < floor:
+            q.expires_at = floor
     return len(rows)

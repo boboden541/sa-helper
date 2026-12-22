@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import re
+
 import sqlalchemy as sa
 from repository.models import (
     Checklist,
@@ -515,6 +517,32 @@ async def build_context_md(session: AsyncSession, task: Task, light: bool = Fals
             "\n## Куда можно предлагать переход (только эти ключи статусов)\n" + "\n".join(lines)
         )
 
+    # Открытые вопросы человеку (решение владельца 22.12 «не звать и не ждать»):
+    # вопрос живёт на карточке, ответ человека доезжает до СЛЕДУЮЩЕЙ сессии
+    # через эту секцию — ждать ответа в прогоне не нужно
+    from repository.models import TaskQuestion
+
+    open_qs = (
+        await session.execute(
+            sa.select(TaskQuestion.question, TaskQuestion.answer, TaskQuestion.status)
+            .where(TaskQuestion.task_id == task.id, TaskQuestion.status == "open")
+            .order_by(TaskQuestion.created_at.desc())
+            .limit(5)
+        )
+    ).all()
+    if open_qs:
+        lines = []
+        for q_text, q_answer, _st in open_qs:
+            line = f"- {q_text[:400]}"
+            if (q_answer or "").strip():
+                line += f" → ОТВЕТ ЧЕЛОВЕКА: {q_answer[:400]}"
+            else:
+                line += " → ответа пока нет: действуй по рекомендованному сценарию"
+            lines.append(line)
+        parts.append(
+            "\n## Открытые вопросы человеку (ответы учитывай в работе)\n" + "\n".join(lines)
+        )
+
     tail = (
         (
             await session.execute(
@@ -564,13 +592,26 @@ async def _psi_review_bundle(session: AsyncSession, task: Task) -> str:
     ).all()
     doc_lines: list[str] = []
     doc_n = 0
+    # Маркеры подстановки (<ФЕ-КЛОНА>, <КОД>, <статус>…) в КОПИИ для ревизора
+    # получают пояснение (инцидент AH-374 22.12: ревизор, которому запрещено
+    # додумывать, честно помечал шаги с маркерами «невоспроизводим» — цикл
+    # доработки обслуживал недоразумение с заглушками). В БД текст не трогается.
+    marker_re = re.compile(r"<([^<>\n]{1,60})>")
     for kind, _pos, text, expected, actual, _status in rows:
         if kind == "heading":
             doc_lines.append(f"\n## {text}")
         elif kind == "item":
             doc_n += 1
-            doc_lines.append(f"\n### П.{doc_n} {text}")
-            doc_lines.append(f"Ожидаемый результат: {expected or '(не указано)'}")
+            body = marker_re.sub(r"«\1» (значение подставится при прогоне)", text or "")
+            doc_lines.append(f"\n### П.{doc_n} {body}")
+            doc_lines.append(
+                "Ожидаемый результат: "
+                + (
+                    marker_re.sub(r"«\1» (значение подставится при прогоне)", expected)
+                    if expected
+                    else "(не указано)"
+                )
+            )
             if actual:
                 doc_lines.append(f"(прошлый факт: {actual[:200]})")
 
@@ -580,6 +621,11 @@ async def _psi_review_bundle(session: AsyncSession, task: Task) -> str:
         " проверить, что документ ПСИ ниже ПОНЯТЕН и ВОСПРОИЗВОДИМ «как написано»:",
         "- исполняй шаги документа буквально, только то, что написано; ничего не додумывай;",
         "- НЕ читай исходный код проекта, историю задачи и прочие материалы — их у тебя нет;",
+        "- пометки «(значение подставится при прогоне)» — НЕ дефект: это места, куда при"
+        " реальном прогоне подставляются конкретные значения (адрес клона из вывода"
+        " `scripts/sandbox.sh clone up`, код созданной задачи). Шаг с такой пометкой"
+        " считается воспроизводимым, если из документа ясно, ОТКУДА значение возьмётся;"
+        " невоспроизводим — только если источник значения не описан;",
         "- если шаг нельзя выполнить (не сказано, где выполнять; нет пароля; команда"
         " ссылается на то, чего нет) — фиксируй «П.N: невоспроизводим — причина»;",
         "- итог ревизии — в ОТЧЁТЕ прогона (последняя строка JSON): поля "
