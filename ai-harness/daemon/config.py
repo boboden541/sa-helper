@@ -11,8 +11,12 @@ _DEFAULTS = {
     "daemon.tick_seconds": "5",
     "daemon.timeout_start_seconds": "300",
     "daemon.timeout_work_seconds": "1800",
-    # FNR-21 FR-6.4: idle-таймаут тишины модели между сообщениями после init
-    "daemon.timeout_turn_idle_seconds": "240",
+    # FNR-21 FR-6.4: idle-таймаут тишины модели между сообщениями после init.
+    # 600 с, а не 240: длинная ЧЕСТНАЯ генерация (payload ПСИ на 20 КБ одним
+    # Write) на медленном провайдере идёт дольше 4 минут — инцидент AH-374
+    # 22.12: три прогона ПСИ-составителя убиты на 4–7 минуте, автоблок.
+    # Зависания AH-293 (8.5 ч) по-прежнему ловятся.
+    "daemon.timeout_turn_idle_seconds": "600",
     # FNR-21 FR-4.2: потолок длительности одной Bash-команды (мс → BASH_*_TIMEOUT_MS)
     "daemon.command_timeout_seconds": "300",
     # FNR-21 FR-2: параметры умного --resume (TTL часов, макс. повторов одной сессии,
