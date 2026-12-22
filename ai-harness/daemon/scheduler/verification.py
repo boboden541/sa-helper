@@ -396,13 +396,50 @@ class VerificationMixin:
         Только для историй — иначе ValueError агенту."""
 
         async def register_psi(sections, preamble_md=None) -> dict:
-            from usecase.story.psi import create_version
+            from usecase.story.psi import create_version, get_document
             from usecase.story.reference import is_story
 
             async with self._maker() as s:
                 fresh = await s.get(Task, task.id)
                 if fresh is None or not await is_story(s, fresh):
                     raise ValueError("register_psi — только у истории (тип story)")
+                # дубль-гард (инцидент AH-374: v3 — техдубль v2, целый круг
+                # составление+регистрация+ревизия сгорел впустую)
+                try:
+                    doc = await get_document(s, fresh.code)
+                    if doc is not None:
+
+                        def _sig(sections_):
+                            return [
+                                (
+                                    str(i.get("action", "")).strip(),
+                                    str(i.get("expected", "")).strip(),
+                                    str(i.get("taskCode") or "").strip(),
+                                )
+                                for sec in sections_
+                                for i in sec.get("items", [])
+                            ]
+
+                        def _doc_sig(doc_):
+                            return [
+                                (
+                                    str(i.get("text", "")).strip(),
+                                    str(i.get("expected", "")).strip(),
+                                    "",
+                                )
+                                for i in doc_.get("items", [])
+                                if i.get("kind") == "item"
+                            ]
+
+                        if _sig(sections) == _doc_sig(doc):
+                            raise ValueError(
+                                "payload идентичен последней зарегистрированной версии — "
+                                "регистрация не нужна; внеси исправления по находкам ревизии"
+                            )
+                except ValueError:
+                    raise
+                except Exception:  # noqa: BLE001 — сбой сверки не блокирует регистрацию
+                    pass
                 agent = await s.get(User, agent_id)
                 version = await create_version(
                     s, fresh.code, agent, sections, preamble_md=preamble_md
