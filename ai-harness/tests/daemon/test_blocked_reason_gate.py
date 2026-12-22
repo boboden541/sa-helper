@@ -25,18 +25,14 @@ def _daemon(maker):
 
 async def _reload(maker, code: str) -> Task:
     async with maker() as s:
-        return (
-            await s.execute(sa.select(Task).where(Task.code == code))
-        ).scalar_one()
+        return (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
 
 
 async def test_gate_prefers_blocked_reason_field(_test_db):
     """Причина на карточке — из поля blocked_reason ЦЕЛИКОМ, а не хвост summary."""
     agent_id, code = await _ready_story(_test_db, status="in_progress")
     maker = _maker(_test_db)
-    reason = (
-        "Нет доступа к БД стенда: нужен пароль от postgres и разблокировка порта 5433."
-    )
+    reason = "Нет доступа к БД стенда: нужен пароль от postgres и разблокировка порта 5433."
     summary = (
         "Сделал основную часть работы, но упёрся в доступ к базе данных стенда. "
         + "Детали прогресса и следующий шаг описаны здесь. " * 6
