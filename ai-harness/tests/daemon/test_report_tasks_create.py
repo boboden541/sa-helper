@@ -384,9 +384,7 @@ async def test_empty_comments_get_auto_summary_comment(_test_db):
             s,
             story,
             agent,
-            ar.RunReport(
-                status="blocked", summary_md="Упёрся: стенд недоступен", comments=["   "]
-            ),
+            ar.RunReport(status="blocked", summary_md="Упёрся: стенд недоступен", comments=["   "]),
             {},
         )
 

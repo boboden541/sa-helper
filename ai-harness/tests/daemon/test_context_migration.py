@@ -87,6 +87,16 @@ def _req(usage: dict | None, thresholds: dict | None = None) -> RunRequest:
     return req
 
 
+def _with_request_stop(req: RunRequest) -> list[int]:
+    calls: list[int] = []
+
+    async def request_stop() -> None:
+        calls.append(1)
+
+    req.request_stop = request_stop
+    return calls
+
+
 async def test_below_threshold_noop():
     hook = watermark_hook(_req({"last_context": 500}))
     assert await hook({"tool_name": "Read", "tool_input": {}}, "t1") == {}
@@ -165,6 +175,19 @@ def test_no_report_in_migration_becomes_migration():
     report = RunReport(status="failed", summary_md="", outcome_code="no_report")
     assert apply_migration_outcome(report, migration_activated=True) is True
     assert report.outcome_code == "context_migration"
+
+
+async def test_hard_requests_daemon_stop_once():
+    """Красный порог — штатный стоп-кран (stop_requested_at), а не deny-петля:
+    инцидент 21–22.12 (отказные ходы множили расход, кран резал на 20M)."""
+    req = _req({"last_context": 1600})
+    calls = _with_request_stop(req)
+    hook = watermark_hook(req)
+    await hook({"tool_name": "Read", "tool_input": {}}, "t1")
+    assert calls == [1]
+    await hook({"tool_name": "Grep", "tool_input": {}}, "t2")
+    await hook({"tool_name": "Glob", "tool_input": {}}, "t3")
+    assert calls == [1]  # idempotent: стоп-кран ставится один раз
 
 
 async def test_snapshot_failure_fail_open():

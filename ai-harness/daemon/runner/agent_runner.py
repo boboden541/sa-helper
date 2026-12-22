@@ -116,6 +116,9 @@ class RunRequest:
     truncation_meta: dict = field(default_factory=dict)
     # FNR-21 FR-6.2/6.3: watermark-миграция контекста и капсула передачи
     usage_snapshot: Callable[[], Awaitable[dict | None]] | None = None
+    # FR-6.2 красный порог: штатный стоп-кран (stop_requested_at) — прогон
+    # закрывается механизмом остановки с запасной капсулой, без deny-петли
+    request_stop: Callable[[], Awaitable[None]] | None = None
     save_handoff: Callable[[dict], Awaitable[dict]] | None = None
     # пороги {handoff, hard, grace, max_run_tokens, max_task_tokens}; пусто — выключено
     watermark: dict = field(default_factory=dict)
