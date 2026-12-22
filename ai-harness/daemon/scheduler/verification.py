@@ -450,7 +450,12 @@ class VerificationMixin:
         return register_psi
 
     def _ask_person_factory(self, task, agent_id, run_id, cfg):
-        """ask_person(question, choices) для раннера: вопрос в карточку, ожидание."""
+        """ask_person(question, choices) для раннера: вопрос на карточку БЕЗ
+        ожидания (решение владельца 22.12 «не звать и не ждать» — инструмент
+        сразу отвечает «продолжай по рекомендованному сценарию», ответ человека
+        доезжает до следующей сессии через контекст задачи). Прогон не стоит в
+        ожидании и не сгорает в нём (инцидент AH-374: сессии умирали в
+        timeout_work, ожидая ответа на вопрос)."""
         wait = float(cfg.get("daemon.question_wait_minutes") or 15)
 
         async def ask_person(question: str, choices: list[str] | None = None) -> dict:
@@ -463,6 +468,7 @@ class VerificationMixin:
                 choices=choices,
                 wait_minutes=wait,
                 task_code=task.code,
+                blocking=False,
             )
 
         return ask_person

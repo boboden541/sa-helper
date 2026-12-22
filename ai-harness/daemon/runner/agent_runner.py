@@ -40,11 +40,8 @@ EventFn = Callable[..., Awaitable[None]]
 # путь (options.env) работает без локи — параллелизм сохраняется.
 _ENV_LOCK = asyncio.Lock()
 
-# лимит SDK на вызов MCP-инструмента, когда прогон умеет спрашивать человека
-# (по умолчанию у CLI он короче ожидания ответа — вопрос обрывался бы таймаутом).
-# Значение в МИЛЛИСЕКУНДАХ (CLI парсит duration-строки вида «2h» как число —
-# «2» миллисекунд роняло вопрос «timed out after 1s»); 1 час покрывает
-# daemon.question_wait_minutes с запасом
+# лимит SDK на вызов MCP-инструмента при ожидании человека: МИЛЛИСЕКУНДЫ (CLI
+# парсит «2h» как число); 1 час покрывает daemon.question_wait_minutes с запасом
 ASK_TOOL_TIMEOUT = "3600000"
 
 
@@ -125,6 +122,9 @@ class RunRequest:
     register_psi: Callable[..., Awaitable[dict]] | None = None
     # пороги {handoff, hard, grace, max_run_tokens, max_task_tokens}; пусто — выключено
     watermark: dict = field(default_factory=dict)
+    # тексты отказов submit_report (предохранитель AH-374): та же ошибка дважды —
+    # резервный JSON-канал вместо кругов формы
+    submit_errors: list[str] = field(default_factory=list)
 
     async def emit(self, kind: str, text: str | None = None, data: dict | None = None) -> None:
         if self.on_event is None:

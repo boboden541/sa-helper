@@ -100,16 +100,23 @@ def validate_report_factory(maker, task_id, agent_id, status_key: str):
             }
 
         pt = payload.get("proposed_transition")
-        if pt is None or status != "success":
+        if status != "success" or pt is None or pt == {}:
+            # Пустые формы (null, {}) = «без перехода» — легальный отчёт, задача
+            # остаётся на статусе (инцидент AH-374 22.12: клиентская схема
+            # обязывала передавать поле, сервер отвергал пустоту — тупик).
             return {"ok": True}
-        if not isinstance(pt, dict) or not isinstance(pt.get("to"), str) or not pt["to"].strip():
+        if not isinstance(pt, dict):
             return {
                 "ok": False,
                 "error": (
-                    'proposed_transition должен быть объектом {"to": "<статус>", "reason": "..."}'
+                    'proposed_transition должен быть объектом {"to": "<статус>", "reason": "..."} '
+                    "ИЛИ быть опущен (пустое значение = отчёт без перехода)."
                 ),
             }
-        target = pt["to"].strip()
+        target = str(pt.get("to") or "").strip()
+        if not target:
+            # {"to": null} / {"to": ""} — тоже «без перехода»
+            return {"ok": True}
 
         from domain.transition.graph import load_graph
         from usecase.task.transition import task_flow_version_id
@@ -136,20 +143,24 @@ def validate_report_factory(maker, task_id, agent_id, status_key: str):
                     "allowed_transitions": allowed_agent,
                 }
             if edge.runner == "auto":
+                # Авто-ребро исполняет автозеркало ПОСЛЕ применения отчёта:
+                # принимать отчёт (поле игнорируется), а не отвергать — раньше
+                # это был тупик «сдай без поля ↔ поле обязательно по схеме».
                 return {
-                    "ok": False,
-                    "error": (
-                        f"Переход «{cur}» → «{target}» имеет исполнителя auto (выполняет "
-                        "автозеркало). Вызови submit_report БЕЗ proposed_transition."
+                    "ok": True,
+                    "note": (
+                        f"Переход «{cur}» → «{target}» выполняет автозеркало после "
+                        "применения отчёта — поле proposed_transition проигнорировано."
                     ),
-                    "allowed_transitions": allowed_agent,
                 }
             if edge.runner == "human" or target == "canceled":
                 return {
                     "ok": False,
                     "error": (
                         f"Переход «{cur}» → «{target}» недоступен агенту (только человек). "
-                        f"Допустимые переходы: {', '.join(allowed_agent) or 'нет'}"
+                        f"Допустимые переходы: {', '.join(allowed_agent) or 'нет'}. "
+                        "Сдай отчёт БЕЗ proposed_transition — задача останется на статусе, "
+                        "человек сделает переход."
                     ),
                     "allowed_transitions": allowed_agent,
                 }

@@ -166,15 +166,17 @@ def test_parse_report_tasks_create_tags():
 
 
 def test_report_contract_forbids_auto_edge_proposals():
-    """Контракт описывает tasks_create и запрещает предлагать переход по ребру
-    с исполнителем auto — его выполняет автозеркало (AH-194, AC-T1-2)."""
+    """Контракт описывает tasks_create и семантику auto-ребра: предложение
+    перехода по `runner=auto` не нужно — автозеркало выполнит его после
+    отчёта, предложение принимается без отказа и без сжигания попытки
+    (AH-194, AC-T1-2; решения владельца 22.12 — тупик AH-374)."""
     from daemon.runner.agent_runner import REPORT_CONTRACT
 
     assert "tasks_create" in REPORT_CONTRACT
     assert "runner=auto" in REPORT_CONTRACT
     assert "Автоматически" in REPORT_CONTRACT
     assert "автозеркало" in REPORT_CONTRACT
-    assert "сжигает попытку" in REPORT_CONTRACT
+    assert "проигнорировано" in REPORT_CONTRACT
 
 
 def test_handoff_md_field_parsed_and_bad_type_dropped():

@@ -44,11 +44,14 @@ def harness_tools_note(req: RunRequest) -> str:
         )
     if getattr(req, "validate_report", None) is not None:
         lines.append(
-            "- mcp__harness__submit_report — сдача отчёта этапа (status, summary_md, "
-            "proposed_transition, comments, artifact_kind/artifact_md/artifact_file, "
-            "claims, unknowns). Переход валидируется сразу внутри сессии. При "
-            "status='blocked' заполни blocked_reason (≤500 знаков) — короткая причина "
-            "«что мешает и что нужно от человека», она попадёт на карточку целиком."
+            "- mcp__harness__submit_report — сдача отчёта этапа. ОБЯЗАТЕЛЬНЫ только "
+            "status и summary_md; остальные поля (proposed_transition, comments, "
+            "artifact_kind/artifact_md/artifact_file, claims, unknowns) — по мере "
+            "надобности, пустые не передавай. Переход валидируется сразу внутри "
+            "сессии. При status='blocked' заполни blocked_reason (≤500 знаков) — "
+            "короткая причина «что мешает и что нужно от человека», она попадёт "
+            "на карточку целиком. Двойной отказ формы — уходи на резервный "
+            "JSON-канал (последняя строка ответа), не ретраи."
         )
     if getattr(req, "register_psi", None) is not None:
         lines.append(
@@ -65,11 +68,13 @@ def harness_tools_note(req: RunRequest) -> str:
         )
     if req.ask_person is not None:
         lines.append(
-            "- mcp__harness__ask_person — задать человеку вопрос ПОСРЕДИ работы "
-            "(question + choices). Инструмент ждёт ответа. Нет ответа — действуй с "
-            "лучшим предположением и укажи его в claims (confidence=inferred). "
-            "Не додумывай молча решения, которые принадлежат человеку: порты, удаление "
-            "данных, внешние публикации, выбор между вариантами постановки."
+            "- mcp__harness__ask_person — выставить человеку вопрос на карточку "
+            "(question + choices + recommended). НЕ ждёт ответа: продолжай работу "
+            "по recommended (или лучшему предположению) и укажи выбор в отчёте "
+            "(claims с confidence=inferred). Ответ человека доедет до следующей "
+            "сессии. Не додумывай молча решения, которые принадлежат человеку: "
+            "порты, удаление данных, внешние публикации, выбор между вариантами "
+            "постановки."
         )
     if req.self_check is not None:
         lines.append(
@@ -112,13 +117,25 @@ COMMAND_POLICY_NOTE = (
     "согласие человека в карточке задачи — ЗАПУСКАЙ команду и жди ответа хука, "
     "ask_person для команд НЕ вызывай (чтобы не спрашивать дважды). Если человек "
     "выбрал «Разрешить всегда» — команда и её варианты уже разрешены. Коммиты, "
-    "тесты, сборка, установка зависимостей, обращения к API стенда — свободно."
+    "тесты, сборка, установка зависимостей, обращения к API стенда — свободно.\n"
+    "# Свой стол — свои операции\n"
+    "Трекер конвейера — твой рабочий стол: все записи в него делай MCP-инструментами "
+    "(checklist_sync, submit_report, register_psi, create_tasks, resource_register, "
+    "save_handoff) — это санкционированный канал мимо HTTP, дубликатов и согласий. "
+    "HTTP-записи на порты живого контура (:8000/:8088) остаются закрытыми.\n"
+    "# Рабочие файлы — в досье\n"
+    "Всё, что должно пережить сессию (payload-сборщики, черновики, протоколы "
+    "самопроверки), пиши ТОЛЬКО в досье задачи (.harness/plans/<код>/). /tmp — ящик "
+    "на час: ночью его прибирают, файлы из него сессию не переживают."
 )
 
 
 def ask_person_impl(req: RunRequest):
-    """Инструмент ask_person: событие в лог прогона → вопрос в БД → ожидание
-    ответа (демон) → ответ агенту текстом."""
+    """Инструмент ask_person (решение владельца 22.12 «не звать и не ждать» +
+    автовыбор рекомендованного сценария): вопрос пишется на карточку и НЕ
+    блокирует работу — инструмент сразу отвечает «вопрос выставлен, продолжай
+    по recommended». Ответ человека доезжает до следующей сессии через
+    контекст задачи (секция «Открытые вопросы»)."""
 
     async def ask_person(args, ctx=None):
         question = str((args or {}).get("question") or "").strip()
@@ -128,13 +145,30 @@ def ask_person_impl(req: RunRequest):
         if not question:
             return {"content": [{"type": "text", "text": "question обязателен"}]}
         choices = [str(c).strip() for c in choices if str(c).strip()][:8]
-        await req.emit("question", text=question[:500], data={"choices": choices})
-        result = await req.ask_person(question, choices)
+        recommended = str((args or {}).get("recommended") or "").strip()[:200] or None
         await req.emit(
-            "answer",
-            text=str(result.get("answer") or "")[:300] or None,
-            data={"answered": bool(result.get("answered"))},
+            "question",
+            text=question[:500],
+            data={"choices": choices, "recommended": recommended},
         )
+        result = await req.ask_person(question, choices)
+        if result.get("answered"):
+            # колбэк дождался ответа (легаси-режим ожидания) — вернём как есть
+            await req.emit(
+                "answer",
+                text=str(result.get("answer") or "")[:300] or None,
+                data={"answered": True},
+            )
+            return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
+        result = {
+            **result,
+            "note": (
+                "Вопрос выставлен на карточку — ответа НЕ ждём. Продолжай работу по "
+                f"рекомендованному сценарию: {recommended or 'твоё лучшее предположение'}. "
+                "Выбор явно укажи в отчёте (summary_md/claims с confidence=inferred). "
+                "Ответ человека увидит следующая сессия в контексте задачи."
+            ),
+        }
         return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
 
     return ask_person
@@ -195,7 +229,10 @@ def create_tasks_impl(req: RunRequest):
 def verify_claims_impl(req: RunRequest):
     """Инструмент verify_claims: самопроверка доказательств ДО отчёта —
     агент чинит битые ссылки сам, вместо отказа гейта evidence_mismatch и
-    полного повтора этапа. В БД не пишет (официальная запись — у демона)."""
+    полного повтора этапа. В БД не пишет (официальная запись — у демона).
+    Неправильный формат заявки НЕ пропускается молча (инцидент AH-374:
+    строковые заявки давали «0 parsed» без объяснения) — попадает в skipped
+    с причиной и образцом формата."""
 
     async def verify_claims(args, ctx=None):
         from pathlib import Path
@@ -208,12 +245,30 @@ def verify_claims_impl(req: RunRequest):
                 "content": [
                     {
                         "type": "text",
-                        "text": 'claims обязателен: список {text, evidence: ["путь:строка", …]}',
+                        "text": "claims обязателен: список ОБЪЕКТОВ "
+                        '{"text": "...", "evidence": ["путь:строка", …]}. '
+                        "Пример: "
+                        '[{"text": "эндпоинт существует", '
+                        '"evidence": ["ai-harness/backend/src/api/controllers/x.py:97"]}]',
                     }
                 ]
             }
+        skipped: list[dict] = []
+        clean: list[dict] = []
+        for i, raw in enumerate(claims[:60]):
+            text = str((raw or {}).get("text") or "").strip() if isinstance(raw, dict) else ""
+            if not text:
+                skipped.append(
+                    {
+                        "position": i,
+                        "reason": "заявка не объект или пустой text",
+                        "expected": '{"text": "...", "evidence": ["путь:строка"]}',
+                    }
+                )
+            else:
+                clean.append(raw)
         root = str(req.cwd_path or req.worktree_path or ".")
-        verifications = verify_claims(claims[:60], Path(root))
+        verifications = verify_claims(clean, Path(root))
         payload = {
             "summary": claims_summary(verifications),
             "results": [
@@ -225,7 +280,18 @@ def verify_claims_impl(req: RunRequest):
                 for v in verifications
             ],
         }
-        await req.emit("check", text=f"самопроверка claims: {payload['summary']}", data=payload)
+        if skipped:
+            payload["skipped"] = skipped
+            payload["note"] = (
+                f"{len(skipped)} заявок пропущено из-за формата — исправь и повтори вызов; "
+                "формат: список объектов {text, evidence}."
+            )
+        await req.emit(
+            "check",
+            text=f"самопроверка claims: {payload['summary']}"
+            + (f", пропущено {len(skipped)}" if skipped else ""),
+            data=payload,
+        )
         return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]}
 
     return verify_claims
@@ -332,7 +398,10 @@ def _read_artifact_file(req: RunRequest, rel_path: str) -> tuple[str | None, str
 
 def submit_report_impl(req: RunRequest):
     """Инструмент mcp__harness__submit_report (FNR-21 FR-3.2): структурированная
-    сдача отчёта с мгновенной проверкой перехода внутри сессии."""
+    сдача отчёта с мгновенной проверкой перехода внутри сессии. Предохранитель
+    (инцидент AH-374 22.12: 7–10 попыток сдачи одной формы жгли по полному
+    кругу контекста): та же ошибка дважды или три любые за сессию — ответ
+    требует уйти на резервный JSON-канал, а не ретраить форму."""
 
     async def submit_report(args, ctx=None):
         from daemon.runner.report_contract import _report_from
@@ -352,6 +421,24 @@ def submit_report_impl(req: RunRequest):
             except Exception as err:  # noqa: BLE001
                 verdict = {"ok": False, "error": f"ошибка валидации: {str(err)[:300]}"}
             if not verdict.get("ok"):
+                error_text = str(verdict.get("error") or "")[:300]
+                req.submit_errors.append(error_text)
+                reserve_directive = ""
+                same = sum(1 for e in req.submit_errors if e == error_text)
+                if same >= 2 or len(req.submit_errors) >= 3:
+                    reserve_directive = (
+                        " ПОВТОРНЫЙ ОТКАЗ — НЕ ретраи submit_report: сдай отчёт резервным "
+                        "каналом — один JSON-объект ПОСЛЕДНЕЙ строкой ответа без markdown "
+                        "(status, summary_md, comments; при blocked ещё blocked_reason) — "
+                        "и заверши сессию. Форма уже корректна настолько, насколько нужно "
+                        "демону; разбор делает демон."
+                    )
+                    await req.emit(
+                        "system",
+                        text=f"предохранитель сдачи: {len(req.submit_errors)} отказов "
+                        "submit_report — агент направлен на резервный JSON-канал",
+                    )
+                verdict = {**verdict, "reserve": reserve_directive}
                 return {
                     "content": [{"type": "text", "text": json.dumps(verdict, ensure_ascii=False)}]
                 }

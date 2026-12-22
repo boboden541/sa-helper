@@ -96,7 +96,10 @@ async def test_open_question_times_out_honestly(_test_db):
         assert q.status == "expired" and q.answer is None
 
 
-async def test_run_end_closes_open_questions(_test_db):
+async def test_run_end_keeps_questions_open(_test_db):
+    """Прогон закончился — открытые вопросы ПЕРЕЖИВАЮТ прогон (решение
+    владельца 22.12 «не звать и не ждать»): статус остаётся open, срок
+    продлевается до суток от конца прогона, человек отвечает, когда готов."""
     agent_id, code = await _ready_task(_test_db, status="in_progress")
     maker = _maker(_test_db)
     async with maker() as s:
@@ -115,18 +118,19 @@ async def test_run_end_closes_open_questions(_test_db):
         run = TaskRun(task_id=task.id, agent_id=agent_id, status_key="in_progress")
         s.add(run)
         await s.flush()
-        closed = await close_open_questions(s, run.id)
+        touched = await close_open_questions(s, run.id)
         await s.commit()
-        assert closed == 0  # вопрос без run_id не закрыт — его закрыл бы свой прогон
+        assert touched == 0  # вопрос без run_id не трогается — его переживает свой прогон
         s.add(TaskQuestion(task_id=task.id, run_id=run.id, agent_id=agent_id, question="В прогоне"))
         await s.flush()
-        closed2 = await close_open_questions(s, run.id)
+        touched2 = await close_open_questions(s, run.id)
         await s.commit()
-        assert closed2 == 1
+        assert touched2 == 1
         q = (
             await s.execute(sa.select(TaskQuestion).where(TaskQuestion.question == "В прогоне"))
         ).scalar_one()
-        assert q.status == "cancelled"
+        assert q.status == "open"  # не cancelled: вопрос пережил прогон
+        assert q.expires_at is not None
 
 
 # ---------- инструменты harness и хук политики ----------
