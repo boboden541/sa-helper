@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 
 import sqlalchemy as sa
-from repository.models import Task
 
 from daemon.runner.psi_tools import psi_register_impl
 
@@ -31,7 +30,7 @@ def _impl(req):
 
 
 async def test_register_from_payload_file(session, tmp_path):
-    tid = (
+    (
         await session.execute(
             sa.text(
                 "INSERT INTO task (id, project_id, code, task_type_id, title, description_md, "
@@ -43,7 +42,6 @@ async def test_register_from_payload_file(session, tmp_path):
             )
         )
     ).scalar_one()
-    task = await session.get(Task, tid)
     await session.commit()
 
     (tmp_path / ".harness" / "plans" / "AH-PSIT").mkdir(parents=True)
@@ -88,7 +86,7 @@ async def test_register_missing_file_reports(session, tmp_path):
 
 
 async def test_register_callback_error_becomes_text(session, tmp_path):
-    tid = (
+    (
         await session.execute(
             sa.text(
                 "INSERT INTO task (id, project_id, code, task_type_id, title, description_md, "
@@ -100,7 +98,6 @@ async def test_register_callback_error_becomes_text(session, tmp_path):
             )
         )
     ).scalar_one()
-    task = await session.get(Task, tid)
     await session.commit()
 
     async def boom(sections, preamble_md=None):
