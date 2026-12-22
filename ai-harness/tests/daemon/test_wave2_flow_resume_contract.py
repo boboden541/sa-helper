@@ -394,6 +394,7 @@ async def test_prompt_uses_compact_brief_and_submit_report_validates(session, tm
                 {
                     "status": "success",
                     "summary_md": "готово",
+                    "comments": ["Готово, но переход предлагаю неверный"],
                     "proposed_transition": {"to": "done", "reason": "сразу"},
                 }
             )
@@ -410,6 +411,7 @@ async def test_prompt_uses_compact_brief_and_submit_report_validates(session, tm
                 {
                     "status": "success",
                     "summary_md": "готово",
+                    "comments": ["Артефакт читаю файлом"],
                     "artifact_kind": "dev_report",
                     "artifact_file": "../../etc/passwd",
                 }
@@ -463,6 +465,58 @@ async def test_prompt_uses_compact_brief_and_submit_report_validates(session, tm
     final = await runner.run(req)
     assert final.status == "success"
     assert final.summary_md == "реализовал и проверил"
+
+
+async def test_submit_report_requires_comments_on_success_and_blocked(session, tmp_path):
+    """AH-380: канон «комментарии задачи никогда не пустые» — сдача этапа
+    (success/blocked) обязана нести ≥1 комментарий первого лица: итог этапа,
+    что сделано, что дальше. Пустой/пробельный comments отклоняется гейтом с
+    подсказкой; failed гейт не трогает (пустоту закроет страховка демона);
+    строка вместо массива принимается — гейт валидирует сырой payload до
+    парсинга, а парсер разворачивает строку в один элемент."""
+    task = await _mk_task(session, "AH-REP2", status="in_progress")
+    dev = (await session.execute(sa.select(User).where(User.name == "Разработчик"))).scalar_one()
+    maker = async_sessionmaker(session.bind, expire_on_commit=False)
+    req = RunRequest(
+        task_code=task.code,
+        context_md="контекст",
+        cwd_path=str(tmp_path),
+        validate_report=validate_report_factory(maker, task.id, dev.id, "in_progress"),
+    )
+    submit_fn = submit_report_impl(req)
+
+    async def verdict(payload: dict) -> dict:
+        return json.loads((await submit_fn(payload))["content"][0]["text"])
+
+    # success без comments — отказ с подсказкой, отчёт не сохраняется
+    no_comments = await verdict({"status": "success", "summary_md": "готово"})
+    assert no_comments["ok"] is False and "comments" in no_comments["error"]
+    assert req.submitted_report is None
+
+    # blocked без comments — тот же отказ
+    blocked = await verdict({"status": "blocked", "summary_md": "упёрся в стенд"})
+    assert blocked["ok"] is False and "comments" in blocked["error"]
+
+    # пробельный comments — отказ: пустой комментарий не считается
+    blank = await verdict({"status": "success", "summary_md": "готово", "comments": ["   "]})
+    assert blank["ok"] is False and "comments" in blank["error"]
+
+    # failed без comments проходит гейт — пустоту закроет страховка демона
+    failed = await verdict({"status": "failed", "summary_md": "тесты красные"})
+    assert failed["ok"] is True
+
+    # строка вместо массива принимается и доезжает до парсера как элемент
+    as_string = await verdict(
+        {
+            "status": "success",
+            "summary_md": "готово",
+            "comments": "Сделал фичу, дальше ревью",
+            "proposed_transition": {"to": "in_review", "reason": "готово к ревью"},
+        }
+    )
+    assert as_string["ok"] is True
+    assert req.submitted_report is not None
+    assert req.submitted_report.comments == ["Сделал фичу, дальше ревью"]
 
 
 async def test_claims_policy_auto_enforces_analyse_and_warns_common_task(session):

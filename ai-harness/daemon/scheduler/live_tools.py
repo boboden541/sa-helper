@@ -52,6 +52,25 @@ def validate_report_factory(maker, task_id, agent_id, status_key: str):
         if not summary:
             return {"ok": False, "error": "summary_md обязателен (опиши итог работы)"}
 
+        # AH-380: канон «комментарии задачи никогда не пустые» — сдача этапа
+        # (success/blocked) обязана нести ≥1 комментарий первого лица: итог
+        # этапа, что сделано, что дальше. Валидируется сырой payload ДО
+        # парсинга: строка вместо массива допустима (парсер разворачивает её
+        # в один элемент). failed не трогаем — пустоту закроет страховка
+        # демона (_apply_report_txn публикует итог из summary_md).
+        raw_comments = payload.get("comments")
+        comments = [raw_comments] if isinstance(raw_comments, str) else list(raw_comments or [])
+        if status in ("success", "blocked") and not any(str(c).strip() for c in comments):
+            return {
+                "ok": False,
+                "error": (
+                    "comments обязателен при success/blocked: ≥1 комментарий от первого "
+                    "лица — итог этапа, что сделано, что дальше (карточка задачи не должна "
+                    "молчать). Комментировать нечего — продублируй выжимку summary_md "
+                    "одним элементом массива."
+                ),
+            }
+
         # AH-379 (инцидент AH-377): blocked = причина в blocked_reason, а не выжимка
         # из хвоста summary — на карточке она начиналась с оборванного полуслова.
         # Отказ сразу в сессии: агент дополняет поле за 1 ход, прогон не горит.
