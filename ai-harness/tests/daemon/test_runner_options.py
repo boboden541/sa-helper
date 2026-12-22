@@ -92,9 +92,11 @@ def test_build_prompt_with_skills():
     # скилл-первый запуск: первый скилл — вызовом первой строкой
     assert "/reviewer-methodology" in prompt
     assert prompt.index("/reviewer-methodology") < prompt.index("# Контекст задачи")
-    # первый скилл текстом НЕ дублируется, второй — приложен справочно
+    # первый скилл текстом НЕ дублируется; второй — только именем,
+    # тело грузится нативно через Skill-инструмент (оптимизация 22.12)
     assert "Тело reviewer" not in prompt
-    assert "Тело qa" in prompt
+    assert "Тело qa" not in prompt
+    assert "Skill-инструмент" in prompt
     assert "summary_md" in prompt  # контракт отчёта на месте
 
 

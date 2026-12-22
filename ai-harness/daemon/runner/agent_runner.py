@@ -58,7 +58,15 @@ class RunRequest:
     cwd_path: str | None = None
     provider: dict | None = None  # {protocol,url,model,token} расшифрован только здесь
     timeouts: dict = field(default_factory=lambda: {"start": 300, "work": 1800})
-    allowed_tools: tuple[str, ...] = ("Read", "Grep", "Glob", "Edit", "Write", "Bash")
+    allowed_tools: tuple[str, ...] = (
+        "Read",
+        "Grep",
+        "Glob",
+        "Edit",
+        "Write",
+        "Bash",
+        "Skill",
+    )
     model: str | None = None  # модель прогона (иначе модель подключения)
     mcp_servers: dict | None = None  # {имя: {url|command, …}} — MCP-серверы
     agent_dir: str | None = None  # папка агентов (.claude); путь уже в координатах контейнера
@@ -149,7 +157,16 @@ def _build_prompt(req: RunRequest) -> str:
     if req.skills:
         secondary = req.skills_md[1:]
         if secondary:
-            parts.append("# Дополнительные скиллы (справочно)\n" + "\n\n".join(secondary))
+            # Оптимизация 22.12 (FNR-21): вторичные скиллы НЕ вставляются
+            # текстом — они доступны нативно через Skill-инструмент (агент_dir
+            # смонтирован, CLI видит .claude/skills); в промт — только имена.
+            # Инцидент 21–22.12: 29 сессий × 10–15 КБ тел скиллов, перечитанных
+            # каждым ходом. Полные тела — легаси-фолбэк ниже.
+            names = ", ".join(req.skills[1:])
+            parts.append(
+                "# Дополнительные скиллы: доступны нативно через Skill-инструмент "
+                f"({names}) — вызывай по мере надобности, тексты не приложены."
+            )
     elif req.skills_md:
         parts.append("# Подключённые скиллы (реестр инструментов)\n" + "\n\n".join(req.skills_md))
     parts.append(REPORT_CONTRACT_BRIEF)
