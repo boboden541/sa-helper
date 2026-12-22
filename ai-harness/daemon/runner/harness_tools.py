@@ -27,6 +27,12 @@ if TYPE_CHECKING:
     from daemon.runner.agent_runner import RunRequest
 
 
+def _tool_reject(error: str) -> dict:
+    """Единый формат отказа MCP-инструмента: ok=False + текст ошибки в content."""
+    body = json.dumps({"ok": False, "error": error}, ensure_ascii=False)
+    return {"content": [{"type": "text", "text": body}]}
+
+
 def harness_tools_note(req: RunRequest) -> str:
     """Подсказка об инструментах прогона — только когда они реально подключены."""
     lines: list[str] = []
@@ -40,7 +46,9 @@ def harness_tools_note(req: RunRequest) -> str:
         lines.append(
             "- mcp__harness__submit_report — сдача отчёта этапа (status, summary_md, "
             "proposed_transition, comments, artifact_kind/artifact_md/artifact_file, "
-            "claims, unknowns). Переход валидируется сразу внутри сессии."
+            "claims, unknowns). Переход валидируется сразу внутри сессии. При "
+            "status='blocked' заполни blocked_reason (≤500 знаков) — короткая причина "
+            "«что мешает и что нужно от человека», она попадёт на карточку целиком."
         )
     if getattr(req, "save_handoff", None) is not None:
         lines.append(
@@ -344,17 +352,20 @@ def submit_report_impl(req: RunRequest):
 
         status = str(payload.get("status") or "").strip()
         if status not in ("success", "failed", "blocked"):
-            return {
-                "content": [
-                    {
-                        "type": "text",
-                        "text": json.dumps(
-                            {"ok": False, "error": "status должен быть success|failed|blocked"},
-                            ensure_ascii=False,
-                        ),
-                    }
-                ]
-            }
+            return _tool_reject("status должен быть success|failed|blocked")
+        # AH-379: blocked = причина в blocked_reason (канон harness-contract).
+        # Ошибка прямо в сессии — агент чинит за 1 ход, прогон не горит. Fallback
+        # «хвост summary» остаётся только отчётам мимо инструмента (легаси).
+        br = payload.get("blocked_reason")
+        if status == "blocked" and not (isinstance(br, str) and br.strip()):
+            return _tool_reject(
+                "status=blocked требует blocked_reason — короткая "
+                "человеческая причина «что мешает и что нужно от "
+                "человека» (≤500 знаков, одна связная фраза). Без поля "
+                "причина на карточке вырезается из хвоста summary и "
+                "теряет начало. Заполни blocked_reason и вызови "
+                "submit_report снова."
+            )
         raw_text = json.dumps(payload, ensure_ascii=False)
         report = _report_from(payload, raw_text)
         req.submitted_report = report
@@ -415,7 +426,9 @@ def harness_server(sdk, req: RunRequest):
                 "Сдать структурированный итог этапа (status, summary_md, proposed_transition, "
                 "comments, artifact_kind, artifact_md/artifact_file, claims, unknowns, "
                 "checklist_updates, relations_updates, tasks_create, dossier_path, "
-                "handoff_md, stack_op, psi_verdict, psi_note)",
+                "handoff_md, stack_op, psi_verdict, psi_note). При status=blocked "
+                "обязателен blocked_reason (≤500 знаков) — короткая причина «что мешает "
+                "и что нужно от человека», попадает на карточку целиком",
                 {
                     "status": str,
                     "summary_md": str,
@@ -434,6 +447,7 @@ def harness_server(sdk, req: RunRequest):
                     "stack_op": dict,
                     "psi_verdict": bool,
                     "psi_note": str,
+                    "blocked_reason": str,
                 },
             )(submit_report_impl(req))
         )

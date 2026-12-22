@@ -60,7 +60,35 @@ def validate_report_factory(maker, task_id, agent_id, status_key: str):
         # демона (_apply_report_txn публикует итог из summary_md).
         raw_comments = payload.get("comments")
         comments = [raw_comments] if isinstance(raw_comments, str) else list(raw_comments or [])
-        if status in ("success", "blocked") and not any(str(c).strip() for c in comments):
+        comments_ok = any(str(c).strip() for c in comments)
+
+        # AH-379 (инцидент AH-377): blocked = причина в blocked_reason, а не выжимка
+        # из хвоста summary — на карточке она начиналась с оборванного полуслова.
+        # Слияние с AH-380: blocked сдают с ОБА полями (blocked_reason + comments),
+        # единая ошибка называет всё недостающее — агент чинит за один повторный
+        # вызов, прогон не горит.
+        br = payload.get("blocked_reason")
+        reason_ok = isinstance(br, str) and bool(br.strip())
+        if status == "blocked" and not (reason_ok and comments_ok):
+            missing: list[str] = []
+            if not reason_ok:
+                missing.append(
+                    "blocked_reason — короткая человеческая причина «что мешает и что "
+                    "нужно от человека» (≤500 знаков, одна связная фраза); выжимка из "
+                    "хвоста summary осталась только fallback-ом легаси-отчётов"
+                )
+            if not comments_ok:
+                missing.append(
+                    "comments — ≥1 комментарий от первого лица: итог этапа, что сделано, "
+                    "что дальше (комментировать нечего — продублируй выжимку summary_md "
+                    "одним элементом массива)"
+                )
+            return {
+                "ok": False,
+                "error": "status=blocked требует оба поля: " + "; ".join(missing) + ".",
+            }
+
+        if status == "success" and not comments_ok:
             return {
                 "ok": False,
                 "error": (

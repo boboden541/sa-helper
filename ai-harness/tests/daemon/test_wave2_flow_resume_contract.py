@@ -611,3 +611,69 @@ async def test_migration_0033_preserves_custom_status_and_cleans_prep(_test_db):
             .all()
         )
         assert positions == list(range(1, len(positions) + 1)), positions
+
+
+async def test_submit_report_blocked_requires_blocked_reason_in_session(session):
+    """AH-379 (инцидент AH-377): blocked без blocked_reason отклоняется ПРЯМО
+    В СЕССИИ двойной валидацией — валидатор перехода (live_tools) и сам
+    инструмент (harness_tools) — понятной ошибкой: агент чинит за 1 ход,
+    прогон не горит. С полем отчёт принимается и причина доезжает до гейта."""
+    task = await _mk_task(session, "AH-BR1", type_key="common_task", status="in_progress")
+    dev = (await session.execute(sa.select(User).where(User.name == "Разработчик"))).scalar_one()
+    maker = async_sessionmaker(session.bind, expire_on_commit=False)
+    req = RunRequest(
+        task_code=task.code,
+        context_md="контекст",
+        validate_report=validate_report_factory(maker, task.id, dev.id, "in_progress"),
+    )
+    submit_fn = submit_report_impl(req)
+    reason = "Нет доступа к стенду: нужен токен сервис-аккаунта и разблокировка порта."
+
+    # 1) валидатор перехода: blocked без поля — отказ с внятной подсказкой
+    verdict = await req.validate_report({"status": "blocked", "summary_md": "стоп"})
+    assert verdict["ok"] is False
+    assert "blocked_reason" in verdict["error"]
+
+    # битые значения (пустая строка, пробелы, не-строка) — тоже отказ
+    for bad in ("", "   ", 42, None):
+        verdict = await req.validate_report(
+            {"status": "blocked", "summary_md": "стоп", "blocked_reason": bad}
+        )
+        assert verdict["ok"] is False, bad
+
+    # с обоими полями валидатор пропускает (после слияния AH-380 blocked сдают
+    # с blocked_reason + comments; blocked ходит без proposed_transition)
+    verdict = await req.validate_report(
+        {
+            "status": "blocked",
+            "summary_md": "стоп",
+            "blocked_reason": reason,
+            "comments": ["Упёрся в стенд: нужен токен, продолжу после разблокировки."],
+        }
+    )
+    assert verdict["ok"] is True
+
+    # 2) сам инструмент: без поля — отказ, отчёт не сохраняется
+    bad_tool = json.loads(
+        (await submit_fn({"status": "blocked", "summary_md": "стоп"}))["content"][0]["text"]
+    )
+    assert bad_tool["ok"] is False
+    assert "blocked_reason" in bad_tool["error"]
+    assert req.submitted_report is None
+
+    # 3) с обоими полями инструмент принимает, причина доезжает до отчёта для гейта
+    good = json.loads(
+        (
+            await submit_fn(
+                {
+                    "status": "blocked",
+                    "summary_md": "стоп",
+                    "blocked_reason": reason,
+                    "comments": ["Упёрся в стенд: нужен токен, продолжу после разблокировки."],
+                }
+            )
+        )["content"][0]["text"]
+    )
+    assert good["ok"] is True
+    assert req.submitted_report.status == "blocked"
+    assert req.submitted_report.blocked_reason == reason

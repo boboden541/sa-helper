@@ -102,6 +102,22 @@ describe('карточка доски: React === прежний cardHtml', () =>
     const blocked: TaskCard = { ...base, statusKey: 'blocked', blockedReason: 'нужен доступ <к API>' }
     expect(render(blocked)).toBe(dom(legacyCardHtml(blocked, false)))
   })
+  it('AH-379: длинная причина блокировки — на карточке ЦЕЛИКОМ, без обрезки', () => {
+    // Инцидент AH-377: причина вырезалась из хвоста summary и начиналась
+    // с оборванного полуслова («…очнице (одна цепочка…»). Карточка обязана
+    // показать полную связную фразу blocked_reason: и начало, и конец на
+    // месте; компонент не вставляет многоточия и не режет посреди фразы.
+    const reason =
+      'Нет доступа к БД стенда: нужен пароль от postgres и разблокировка порта 5433. ' +
+      'Работа стоит с 21.12.2026 — после доступа продолжу цепочку миграций контекста.'
+    const blocked: TaskCard = { ...base, statusKey: 'blocked', blockedReason: reason }
+    const html = render(blocked)
+    const rendered = html.split('card-sub">')[1] ?? ''
+    expect(rendered.startsWith('✕ Требуется человек: ')).toBe(true)
+    expect(rendered.startsWith(`✕ Требуется человек: ${esc(reason)}`)).toBe(true)
+    expect(rendered).toContain(esc(reason.slice(-40)))
+    expect(rendered).not.toContain('…')
+  })
   it('живой прогон — .agent.live с точкой и токенами «сейчас»', () => {
     const live: LiveTask = { code: 'AH-123', title: '', agent: 'Агент', minutes: 7,
       stale: false, input: 0, output: 0, cache: 0, total: 20481 }

@@ -379,11 +379,17 @@ class ReportMixin:
         elif report.status == "blocked":
             from usecase.task.transition import apply_blocked
 
+            # AH-379 (инцидент AH-377): причина блокировки — из поля blocked_reason
+            # отчёта НАПРЯМУЯ (полная связная фраза «что мешает и что нужно»).
+            # Выжимка из хвоста summary — fallback легаси-отчётов без поля (JSON
+            # последней строкой мимо инструмента): там начало причины обрывалось
+            # («…очнице (одна цепочка…») и не читалось на карточке.
+            reason = report.blocked_reason or blocked_reason_from_summary(report.summary_md)
             await apply_blocked(
                 session,
                 task,
                 agent,
-                blocked_reason_from_summary(report.summary_md),
+                reason,
                 subject_kind="agent",
                 rule_code="AGENT_REPORT",
                 commit=False,
