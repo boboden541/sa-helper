@@ -448,6 +448,8 @@ class RunMixin:
                 if run_id:
                     req.usage_snapshot = self._usage_snapshot_factory(task, run_id)
                 req.save_handoff = self._save_handoff_factory(task, agent_id)
+                # ПСИ регистрирует ИИ (решение владельца 22.12): без HTTP на :8000
+                req.register_psi = self._register_psi_factory(task, agent_id)
                 req.validate_report = validate_report_factory(
                     self._maker, task.id, agent_id, status_key
                 )

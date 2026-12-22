@@ -388,6 +388,30 @@ class VerificationMixin:
 
     # --- фабрики инструментов прогона (ask_person / harness_check / create_tasks / политика) ---
 
+    def _register_psi_factory(self, task, agent_id):
+        """register_psi(sections, preamble_md) для раннера (решение владельца
+        22.12 «ПСИ регистрирует ИИ»): доверенная доменная регистрация версии
+        (psi_uc.create_version) мимо защищённых портов — HTTP-путь агентам
+        запрещён политикой (щит FNR-18, инцидент AH-374: 6 отказов на curl).
+        Только для историй — иначе ValueError агенту."""
+
+        async def register_psi(sections, preamble_md=None) -> dict:
+            from usecase.story.psi import create_version
+            from usecase.story.reference import is_story
+
+            async with self._maker() as s:
+                fresh = await s.get(Task, task.id)
+                if fresh is None or not await is_story(s, fresh):
+                    raise ValueError("register_psi — только у истории (тип story)")
+                agent = await s.get(User, agent_id)
+                version = await create_version(
+                    s, fresh.code, agent, sections, preamble_md=preamble_md
+                )
+                await s.commit()
+            return {"ok": True, "version": version}
+
+        return register_psi
+
     def _ask_person_factory(self, task, agent_id, run_id, cfg):
         """ask_person(question, choices) для раннера: вопрос в карточку, ожидание."""
         wait = float(cfg.get("daemon.question_wait_minutes") or 15)

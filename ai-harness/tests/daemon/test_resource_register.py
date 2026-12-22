@@ -7,7 +7,8 @@ from __future__ import annotations
 import sqlalchemy as sa
 
 from daemon.runner.agent_runner import RunRequest
-from daemon.runner.harness_tools import harness_server, harness_tools_note
+from daemon.runner.harness_server import harness_server
+from daemon.runner.harness_tools import harness_tools_note
 from daemon.scheduler.scheduler import Daemon
 from tests.daemon.test_heartbeat_retry import _maker, _ready_task
 

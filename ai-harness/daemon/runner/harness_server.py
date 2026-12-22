@@ -1,0 +1,162 @@
+"""Сборка in-process MCP-сервера «harness» (0021): реестр инструментов прогона
+и их схемы. Сами имплементации — в harness_tools/migration_tools/psi_tools.
+Отдельный модуль — лимит 800 строк на файл (барьер)."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from daemon.runner.harness_tools import (
+    ask_person_impl,
+    checklist_sync_impl,
+    create_tasks_impl,
+    resource_register_impl,
+    self_check_impl,
+    submit_report_impl,
+    verify_claims_impl,
+)
+from daemon.runner.migration_tools import save_handoff_impl
+from daemon.runner.psi_tools import psi_register_impl
+
+if TYPE_CHECKING:
+    from daemon.runner.agent_runner import RunRequest
+
+
+def harness_server(sdk, req: RunRequest):
+    """In-process MCP-сервер «harness»; None — SDK без поддержки или без инструментов."""
+    tool = getattr(sdk, "tool", None)
+    create = getattr(sdk, "create_sdk_mcp_server", None)
+    no_tools = (
+        req.ask_person is None
+        and req.self_check is None
+        and req.create_tasks is None
+        and req.resource_register is None
+        and getattr(req, "checklist_sync", None) is None
+        and getattr(req, "validate_report", None) is None
+        and getattr(req, "save_handoff", None) is None
+        and getattr(req, "register_psi", None) is None
+    )
+    if tool is None or create is None or no_tools:
+        return None
+    tools: list = []
+    names: list[str] = []
+    if getattr(req, "checklist_sync", None) is not None:
+        tools.append(
+            tool(
+                "checklist_sync",
+                "Обновить живой чеклист этапа в БД/UI (mode: set|append|update, "
+                "kind: developer|reviewer|tester|psi, items: [{text, status, position?}])",
+                {"kind": str, "mode": str, "items": list},
+            )(checklist_sync_impl(req))
+        )
+        names.append("checklist_sync")
+    if getattr(req, "validate_report", None) is not None:
+        tools.append(
+            tool(
+                "submit_report",
+                "Сдать структурированный итог этапа (status, summary_md, proposed_transition, "
+                "comments, artifact_kind, artifact_md/artifact_file, claims, unknowns, "
+                "checklist_updates, relations_updates, tasks_create, dossier_path, "
+                "handoff_md, stack_op, psi_verdict, psi_note). При status=blocked "
+                "обязателен blocked_reason (≤500 знаков) — короткая причина «что мешает "
+                "и что нужно от человека», попадает на карточку целиком",
+                {
+                    "status": str,
+                    "summary_md": str,
+                    "proposed_transition": dict,
+                    "comments": list,
+                    "artifact_kind": str,
+                    "artifact_md": str,
+                    "artifact_file": str,
+                    "checklist_updates": list,
+                    "relations_updates": list,
+                    "tasks_create": list,
+                    "claims": list,
+                    "unknowns": list,
+                    "dossier_path": str,
+                    "handoff_md": str,
+                    "stack_op": dict,
+                    "psi_verdict": bool,
+                    "psi_note": str,
+                    "blocked_reason": str,
+                },
+            )(submit_report_impl(req))
+        )
+        names.append("submit_report")
+    if getattr(req, "save_handoff", None) is not None:
+        tools.append(
+            tool(
+                "save_handoff",
+                "Собрать Handoff-капсулу миграции контекста (FNR-21): sections с 5 "
+                "строками — goal_and_constraints (≤600), done_and_verified (≤1500), "
+                "next_step (≤1200, с файл:строка), pitfalls_and_dead_ends (≤1200), "
+                "workspace_state (≤500). Сумма ≤6000 симв. Капсула получает свежая "
+                "сессия после миграции",
+                {"sections": dict},
+            )(save_handoff_impl(req))
+        )
+        names.append("save_handoff")
+    if getattr(req, "register_psi", None) is not None:
+        tools.append(
+            tool(
+                "register_psi",
+                "Зарегистрировать версию ПСИ истории (ПСИ регистрирует агент — "
+                "решение владельца 22.12). Аргументы: payload_file — путь к json из "
+                ".harness/plans/<код>/, записанный при составлении документа, ИЛИ "
+                "sections[] + preamble_md инлайн. Возвращает версию документа.",
+                {"payload_file": str, "sections": list, "preamble_md": str},
+            )(psi_register_impl(req))
+        )
+        names.append("register_psi")
+    if req.ask_person is not None:
+        tools.append(
+            tool(
+                "ask_person",
+                "Задать человеку вопрос посреди работы и дождаться ответа "
+                "(choices — варианты ответа)",
+                {"question": str, "choices": list},
+            )(ask_person_impl(req))
+        )
+        names.append("ask_person")
+    if req.self_check is not None:
+        tools.append(
+            tool(
+                "harness_check",
+                "Запустить программные проверки проекта (сборка/тесты/линт) перед отчётом",
+                {},
+            )(self_check_impl(req))
+        )
+        names.append("harness_check")
+    if req.create_tasks is not None:
+        tools.append(
+            tool(
+                "create_tasks",
+                "Создать подзадачи истории по ходу работы (список {title, description_md, "
+                "priority, type_key, tags}); теги — до 8 меток по правилу Планировщика "
+                "(needs_e2e, ui/backend/db); возвращает коды созданных задач",
+                {"tasks": list},
+            )(create_tasks_impl(req))
+        )
+        names.append("create_tasks")
+    tools.append(
+        tool(
+            "verify_claims",
+            "Проверить доказательства (ссылки путь:строка) до отчёта: битые ссылки "
+            "чинятся сразу, а не отклоняют переход",
+            {"claims": list},
+        )(verify_claims_impl(req))
+    )
+    names.append("verify_claims")
+    if req.resource_register is not None:
+        tools.append(
+            tool(
+                "resource_register",
+                "Зарегистрировать ресурс, созданный тобой в ходе пробы (контейнер, "
+                "стек, база, образ, демо-данные): по реестру демон сам убирает "
+                "созданное при любом исходе прогона. Незарегистрированное остаётся "
+                "мусором в системе",
+                {"kind": str, "ref": str, "note": str},
+            )(resource_register_impl(req))
+        )
+        names.append("resource_register")
+    return create("harness", tools=tools), names

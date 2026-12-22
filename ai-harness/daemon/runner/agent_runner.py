@@ -120,6 +120,9 @@ class RunRequest:
     # закрывается механизмом остановки с запасной капсулой, без deny-петли
     request_stop: Callable[[], Awaitable[None]] | None = None
     save_handoff: Callable[[dict], Awaitable[dict]] | None = None
+    # ПСИ регистрирует ИИ (решение владельца 22.12): register_psi(sections,
+    # preamble_md) -> {version}; доверенный колбэк домена, без HTTP на :8000
+    register_psi: Callable[..., Awaitable[dict]] | None = None
     # пороги {handoff, hard, grace, max_run_tokens, max_task_tokens}; пусто — выключено
     watermark: dict = field(default_factory=dict)
 

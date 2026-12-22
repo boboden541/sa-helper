@@ -17,7 +17,8 @@ from repository.models import Chronicle, Task
 
 from daemon.runner import agent_runner as ar
 from daemon.runner.agent_runner import RunRequest
-from daemon.runner.harness_tools import harness_server, harness_tools_note
+from daemon.runner.harness_server import harness_server
+from daemon.runner.harness_tools import harness_tools_note
 from daemon.scheduler.scheduler import Daemon
 from tests.daemon.test_heartbeat_retry import _maker, _ready_task
 from tests.daemon.test_report_tasks_create import _children, _ready_story

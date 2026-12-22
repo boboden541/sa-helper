@@ -129,8 +129,8 @@ async def build_context_md(session: AsyncSession, task: Task, light: bool = Fals
         if plan_ref is None:
             parts.append(
                 "\n⚠ PSI-ПЛАНА НЕТ: документ ПСИ не зарегистрирован. "
-                "Составь документ и зарегистрируй версию "
-                "(POST /stories/{код}/psi через host.docker.internal:8000) — "
+                "Составь документ и зарегистрируй версию инструментом "
+                "mcp__harness__register_psi (payload_file из .harness/plans/<код>/) — "
                 "чеклист psi станет планом прогона. Методология psi-methodology."
             )
         elif plan_ref < task.ref_version:
