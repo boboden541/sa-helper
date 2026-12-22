@@ -1,6 +1,9 @@
 .venv/
 .env
 .env.sandbox
+# профили клона (генерит scripts/sandbox.sh clone up; шаблон example — трекенный)
+.env.clone.*
+!.env.clone.example
 .pgdata/
 node_modules/
 dist/
