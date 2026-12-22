@@ -58,15 +58,7 @@ class RunRequest:
     cwd_path: str | None = None
     provider: dict | None = None  # {protocol,url,model,token} расшифрован только здесь
     timeouts: dict = field(default_factory=lambda: {"start": 300, "work": 1800})
-    allowed_tools: tuple[str, ...] = (
-        "Read",
-        "Grep",
-        "Glob",
-        "Edit",
-        "Write",
-        "Bash",
-        "Skill",
-    )
+    allowed_tools: tuple[str, ...] = ("Read", "Grep", "Glob", "Edit", "Write", "Bash", "Skill")
     model: str | None = None  # модель прогона (иначе модель подключения)
     mcp_servers: dict | None = None  # {имя: {url|command, …}} — MCP-серверы
     agent_dir: str | None = None  # папка агентов (.claude); путь уже в координатах контейнера
