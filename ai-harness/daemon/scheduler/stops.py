@@ -2,9 +2,11 @@
 
 Единый механизм, которым обе паузы и удаление проекта останавливают агентов:
 
-- фаза A (разметка): незавершённым не-чат прогонам трёх зон — все при глобальной
+- фаза A (разметка): незавершённым не-чат прогонам зон остановки — все при глобальной
   паузе `daemon.paused`, прогоны задач паузного проекта (`project.paused`),
-  прогоны с признаком `project_deleting` (пишет сценарий удаления 4.7.3) —
+  прогоны с признаком `project_deleting` (пишет сценарий удаления 4.7.3),
+  прогоны задач в блокирующем статусе (flow_status.is_blocking; инцидент AH-374:
+  форс-блок не гасил активный прогон) —
   ставится запрос на остановку `task_run.stop_requested_at` (миграция 0025) и
   пишется хроника «Работа остановлена человеком: <причина>». Повторные тики
   время и хронику не дублируют.
@@ -196,11 +198,22 @@ class StopsMixin:
                 sa.text("SELECT value FROM app_setting WHERE key = 'daemon.paused'")
             )
         ).scalar_one_or_none() == "true"
+        from repository.models import FlowStatus, FlowVersion
+
         stmt = (
-            sa.select(TaskRun, Task, Project)
+            sa.select(TaskRun, Task, Project, FlowStatus.is_blocking)
             .join(Task, Task.id == TaskRun.task_id)
             .join(Project, Project.id == Task.project_id)
             .join(User, User.id == TaskRun.agent_id)
+            .join(FlowVersion, FlowVersion.id == Task.flow_version_id, isouter=True)
+            .join(
+                FlowStatus,
+                sa.and_(
+                    FlowStatus.flow_version_id == FlowVersion.id,
+                    FlowStatus.status_key == Task.status_key,
+                ),
+                isouter=True,
+            )
             .where(TaskRun.finished_at.is_(None), User.is_chat_bot.is_(False))
         )
         if not paused:  # глобальная зона — все не-чат; иначе — только конкретные
@@ -208,20 +221,20 @@ class StopsMixin:
                 sa.or_(
                     Project.paused.is_(True),
                     TaskRun.project_deleting.is_(True),
-                    Task.status_key == "blocked",
+                    FlowStatus.is_blocking.is_(True),
                 )
             )
         now = dt.datetime.now(dt.timezone.utc)
         marked = 0
         chronicled: set = set()  # хроника — на задачу, не на прогон
-        for run, task, project in (await session.execute(stmt)).all():
+        for run, task, project, status_blocking in (await session.execute(stmt)).all():
             if run.stop_requested_at is not None:
                 continue  # запрос уже стоит — время и хронику не трогаем
             if run.project_deleting:
                 reason = f"удаление проекта {project.mnemonic}"
             elif project.paused:
                 reason = f"пауза проекта {project.mnemonic}"
-            elif task.status_key == "blocked":
+            elif status_blocking:
                 reason = "задача заблокирована"
             else:
                 reason = "пауза конвейера"  # глобальная зона
