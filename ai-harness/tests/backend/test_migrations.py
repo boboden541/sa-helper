@@ -172,8 +172,9 @@ async def test_upgrade_downgrade_reupgrade():
     assert up1.returncode == 0, up1.stderr
     # AC-4.1.1.4: после подъёма столбцы состояния и новые ограничения на месте
     state = await _conveyor_state()
-    # голова цепочки — 0033 (FNR-21 Wave 2: упрощение flow, матрица, колонки)
-    assert state.version == "0033", state.version
+    # голова цепочки — 0034 (AH-383: GIN trgm на телах отчётов и комментариев;
+    # до неё — 0033, FNR-21 Wave 2: упрощение flow, матрица, колонки)
+    assert state.version == "0034", state.version
     assert await _pg_column_default("task_run", "last_context_tokens") is not None
     assert await _pg_column_default("connection", "context_window_tokens") is not None
     assert state.missing_columns == [], state.missing_columns
@@ -220,7 +221,7 @@ async def test_upgrade_downgrade_reupgrade():
     up3 = run("upgrade", "head")
     assert up3.returncode == 0, up3.stderr
     state = await _conveyor_state()
-    assert state.version == "0033" and state.missing_columns == []
+    assert state.version == "0034" and state.missing_columns == []
     actions = await _fk_deletion_actions()
     assert all(actions[name] == "c" for name in CASCADE_FKS), actions
     assert all(actions[name] == "n" for name in SET_NULL_FKS), actions
@@ -228,6 +229,72 @@ async def test_upgrade_downgrade_reupgrade():
     assert down.returncode == 0, down.stderr
     up3 = run("upgrade", "head")
     assert up3.returncode == 0, up3.stderr
+
+    await _pg_exec(f'DROP DATABASE IF EXISTS "{MIG_DB}"')
+
+
+# AH-383 AC-5: GIN trgm-индексы тел поиска — имена из 0034_search_body_trgm.py
+SEARCH_BODY_INDEXES = ("idx_task_artifact_body_trgm", "idx_task_comment_body_trgm")
+
+
+async def _body_indexes_present() -> set[str]:
+    """Имена двух индексов 0034, найденные в pg_indexes базы MIG_DB."""
+    import asyncpg
+
+    conn = await asyncpg.connect(MIG_URL.replace("+asyncpg", ""))
+    try:
+        rows = await conn.fetch(
+            "SELECT indexname FROM pg_indexes "
+            "WHERE schemaname='public' AND indexname = ANY($1::text[])",
+            list(SEARCH_BODY_INDEXES),
+        )
+        return {r["indexname"] for r in rows}
+    finally:
+        await conn.close()
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("alembic") is None, reason="alembic недоступен интерпретатору"
+)
+async def test_migrations_search_indexes():
+    """AH-383 AC-5: upgrade→down→up на отдельной БД; pg_indexes: после up оба
+    индекса есть, после down нет. Down 0034 НЕ трогает расширение pg_trgm —
+    его down живёт в 0002_ext_trgm.py."""
+    import asyncpg
+
+    await _pg_exec(f'DROP DATABASE IF EXISTS "{MIG_DB}"')
+    await _pg_exec(f'CREATE DATABASE "{MIG_DB}"')
+    env = {**os.environ, "TEST_DATABASE_URL": MIG_URL}
+
+    def run(*args):
+        # python -m alembic — см. комментарий в test_upgrade_downgrade_reupgrade
+        return subprocess.run(
+            [sys.executable, "-m", "alembic", *args],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    up = run("upgrade", "head")
+    assert up.returncode == 0, up.stderr
+    assert await _body_indexes_present() == set(SEARCH_BODY_INDEXES)
+
+    down = run("downgrade", "0033")
+    assert down.returncode == 0, down.stderr
+    assert await _body_indexes_present() == set()
+
+    conn = await asyncpg.connect(MIG_URL.replace("+asyncpg", ""))
+    try:
+        assert await conn.fetchval("SELECT 1 FROM pg_extension WHERE extname='pg_trgm'") == 1, (
+            "down 0034 не должен снимать расширение pg_trgm (его down — в 0002)"
+        )
+    finally:
+        await conn.close()
+
+    up = run("upgrade", "head")
+    assert up.returncode == 0, up.stderr
+    assert await _body_indexes_present() == set(SEARCH_BODY_INDEXES)
 
     await _pg_exec(f'DROP DATABASE IF EXISTS "{MIG_DB}"')
 
