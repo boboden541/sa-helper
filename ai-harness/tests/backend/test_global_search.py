@@ -47,9 +47,7 @@ async def _artifact(
     session, task_id, actor_id, body: str, kind: str = "dev_report", version: int = 1
 ):
     session.add(
-        TaskArtifact(
-            task_id=task_id, kind=kind, version=version, body_md=body, created_by=actor_id
-        )
+        TaskArtifact(task_id=task_id, kind=kind, version=version, body_md=body, created_by=actor_id)
     )
     await session.commit()
 
