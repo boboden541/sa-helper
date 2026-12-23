@@ -647,10 +647,11 @@ def bash_hook(req: RunRequest, policy: dict):
 
 
 def turn_guard_hook(req: RunRequest, threshold: int, soft: int):
-    """Хук PreToolUse на ВСЕ инструменты (matcher ".*"): счёт вызовов; на пороге
-    (~80 % мягкого лимита) — ОДИН deny с требованием зафиксировать прогресс и
-    вернуть отчёт. Раньше сессия обрывалась лимитом без предупреждения и
-    исследование (30–86 минут чтения) умирало без единого артефакта."""
+    """Хук PreToolUse на ВСЕ инструменты (matcher ".*"): на пороге (~80 % мягкого
+    лимита) — ОДИН deny с требованием зафиксировать прогресс и вернуть отчёт.
+    Ходы — из счётчика раннера (turn_state["turns"], те же единицы, что у
+    мягкого лимита): прежний счёт вызовов инструментов не доходил до порога
+    раньше лимита, и сессии обрывались без предупреждения (AH-383, 23.12)."""
 
     async def hook(input_data, tool_use_id=None, context=None):
         data = input_data if isinstance(input_data, dict) else {}
@@ -658,20 +659,19 @@ def turn_guard_hook(req: RunRequest, threshold: int, soft: int):
         if tool_name.startswith("mcp__harness__"):
             return {}  # инструменты конвейера не блокируем: отчёт и проверки — ими
         state = req.turn_state
-        state["calls"] = int(state.get("calls") or 0) + 1
-        if state["calls"] == threshold and not state.get("warned"):
+        turns = int(state.get("turns") or 0)
+        if turns >= threshold and not state.get("warned"):
             state["warned"] = True
             await req.emit(
                 "system",
-                text=f"предупреждение о лимите ходов: {state['calls']} вызовов инструментов "
-                f"(мягкий лимит {soft})",
+                text=f"предупреждение о лимите ходов: {turns} ходов (мягкий лимит {soft})",
             )
             return {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
                     "permissionDecision": "deny",
                     "permissionDecisionReason": (
-                        f"AI-Harness: сессия близка к лимиту ходов ({state['calls']} из {soft}). "
+                        f"AI-Harness: сессия близка к лимиту ходов ({turns} из {soft}). "
                         "Зафиксируйте прогресс СЕЙЧАС: запишите находки в досье задачи, "
                         "закоммитьте работу, закройте выполненные пункты чеклиста и верните "
                         "итоговый отчёт — на дальнейшие инструменты места почти нет."
