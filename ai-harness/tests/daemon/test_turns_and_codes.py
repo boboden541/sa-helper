@@ -8,6 +8,7 @@ UserMessage с ToolResultBlock контент непуст), сессия тра
 
 from __future__ import annotations
 
+import pytest
 import sqlalchemy as sa
 from repository.models import Task
 
@@ -224,12 +225,6 @@ def test_result_message_usage_is_not_turn_context():
     """Итог сессии несёт usage за ВСЮ сессию — окном последнего хода он не
     считается. AH-383 23.12: у штатно завершённых прогонов контекст 200000
     (потолок) при реальных 47K — resume отказывал как «раздутой сессии»."""
-    from claude_agent_sdk.types import AssistantMessage, ResultMessage
-
-    # признак итога — поле num_turns: есть у ResultMessage, нет у AssistantMessage
-    assert "num_turns" in {f.name for f in dataclasses.fields(ResultMessage)}
-    assert "num_turns" not in {f.name for f in dataclasses.fields(AssistantMessage)}
-
     acc = {"input": 0, "output": 0, "cache": 0, "total": 0, "last_context": 0}
     turn = {"input_tokens": 1000, "cache_read_input_tokens": 46000, "output_tokens": 300}
     ar._accumulate_usage(_Msg(usage=turn), acc)
@@ -237,6 +232,14 @@ def test_result_message_usage_is_not_turn_context():
     session = {"input_tokens": 130000, "cache_read_input_tokens": 520000, "output_tokens": 9000}
     ar._accumulate_usage(_Msg(num_turns=18, usage=session), acc)
     assert acc["last_context"] == 47000
+
+
+def test_sdk_result_marker_is_num_turns():
+    """Признак итога сессии в раннере — поле num_turns: есть у ResultMessage,
+    нет у AssistantMessage (в CI SDK не ставится — там тест пропускается)."""
+    types = pytest.importorskip("claude_agent_sdk.types")
+    assert "num_turns" in {f.name for f in dataclasses.fields(types.ResultMessage)}
+    assert "num_turns" not in {f.name for f in dataclasses.fields(types.AssistantMessage)}
 
 
 class _BlockPerMessageSDK:
