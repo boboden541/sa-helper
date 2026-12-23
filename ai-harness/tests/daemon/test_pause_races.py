@@ -624,9 +624,9 @@ async def test_manual_interrupt_keeps_longest_pause(_test_db):
 
 
 async def test_interrupted_without_reason_code_keeps_previous_pause(_test_db):
-    """«Прерван» без кода причины и с чужим кодом (soft_turns) — прежняя
-    максимальная пауза; 4-элементный кортеж (обратная совместимость чтения)
-    читается как прежде."""
+    """«Прерван» без кода причины — прежняя максимальная пауза; soft_turns —
+    плановая смена сессии, первый шаг лестницы (AH-381/383, 23.12.2026);
+    4-элементный кортеж (обратная совместимость чтения) читается как прежде."""
     eng = create_async_engine(URL)
     try:
         await _reset(eng)
@@ -638,10 +638,11 @@ async def test_interrupted_without_reason_code_keeps_previous_pause(_test_db):
         row4 = (now, 1, "interrupted", "in_progress")
         nxt = _retry_at_from_run(row4, "in_progress", dict(LAUNCH_CFG))
         assert nxt is not None and nxt > now + dt.timedelta(minutes=pauses[-1] - 1)
-        # чужой код причины (soft_turns) — НЕ снимает паузу
+        # soft_turns — плановая ротация: первый шаг лестницы, не максимум
         row5 = (now, 1, "interrupted", "in_progress", "soft_turns")
         nxt5 = _retry_at_from_run(row5, "in_progress", dict(LAUNCH_CFG))
-        assert nxt5 is not None and nxt5 > now + dt.timedelta(minutes=pauses[-1] - 1)
+        assert nxt5 is not None and nxt5 > now + dt.timedelta(minutes=pauses[0] - 1)
+        assert nxt5 < now + dt.timedelta(minutes=pauses[1])
         # БД: задача с «прерван» без кода не стартует раньше паузы
         daemon = Daemon(_maker(eng), runner=None)
         async with _maker(eng)() as s:

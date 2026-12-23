@@ -82,13 +82,17 @@ def test_turn_guard_denies_once_at_threshold():
 
     async def scenario():
         req = ar.RunRequest(task_code="AH-T", context_md="к", soft_turns=10)
-        hook = turn_guard_hook(req, 4, 10)
-        for _ in range(3):
+        hook = turn_guard_hook(req, 8, 10)
+        # ходы считает раннер: ниже порога вызовы проходят, сколько бы их ни было
+        req.turn_state["turns"] = 7
+        for _ in range(12):
             assert await hook({"tool_name": "Bash", "tool_input": {"command": "ls"}}) == {}
+        req.turn_state["turns"] = 8
         denied = await hook({"tool_name": "Bash", "tool_input": {"command": "ls"}})
         assert denied["hookSpecificOutput"]["permissionDecision"] == "deny"
-        assert "лимит" in denied["hookSpecificOutput"]["permissionDecisionReason"]
+        assert "8 из 10" in denied["hookSpecificOutput"]["permissionDecisionReason"]
         # после предупреждения — пропускает, и один раз на всю сессию
+        req.turn_state["turns"] = 9
         assert await hook({"tool_name": "Bash", "tool_input": {}}) == {}
         assert await hook({"tool_name": "Read", "tool_input": {}}) == {}
         # инструменты конвейера не блокируются никогда
@@ -214,6 +218,49 @@ async def test_soft_limit_without_report_stays_soft_turns():
     report = await runner.run(req)
     assert report.status == "failed"
     assert report.outcome_code == "soft_turns"
+
+
+class _BlockPerMessageSDK:
+    """Как настоящий SDK: каждый блок ответа модели — отдельное сообщение
+    с общим message_id ответа; после ответа — tool-результат."""
+
+    ClaudeAgentOptions = _Opts
+
+    @staticmethod
+    async def query(*, prompt, options):
+        for turn in range(6):
+            for block in range(3):
+                yield _Msg(
+                    subtype=None,
+                    usage=None,
+                    message=None,
+                    result=None,
+                    message_id=f"msg_{turn}",
+                    content=[_Msg(thinking=f"ответ {turn}, блок {block}", text=None, name=None)],
+                )
+            yield _Msg(
+                subtype=None,
+                usage=None,
+                message=None,
+                result=None,
+                content=[_Msg(content="результат инструмента", text=None, name=None)],
+            )
+
+
+async def test_soft_limit_counts_model_responses_not_blocks():
+    """AH-383 23.12: 60 «ходов» мягкого лимита оказывались 20 ответами модели —
+    счёт шёл по блокам. 6 ответов × 3 блока: лимит 7 не срабатывает, лимит 6 —
+    на шестом ответе, а не на шестом блоке."""
+    runner = ar.ClaudeCodeRunner(sdk_module=_BlockPerMessageSDK())
+    req = ar.RunRequest(task_code="AH-T", context_md="к", soft_turns=7)
+    report = await runner.run(req)
+    assert report.outcome_code != "soft_turns"
+    assert req.turn_state["turns"] == 6
+
+    req = ar.RunRequest(task_code="AH-T", context_md="к", soft_turns=6)
+    report = await runner.run(req)
+    assert report.outcome_code == "soft_turns"
+    assert req.turn_state["turns"] == 6
 
 
 class _TrickleSDK:
