@@ -34,6 +34,7 @@ from repository.models.task import (
     TaskRelation,
     TaskRun,
     TaskRunLog,
+    TaskSearchToken,
     TaskStamp,
     TaskTag,
 )
@@ -78,6 +79,7 @@ __all__ = [
     "TaskRelation",
     "TaskRun",
     "TaskRunLog",
+    "TaskSearchToken",
     "TaskStamp",
     "Tag",
     "TaskTag",

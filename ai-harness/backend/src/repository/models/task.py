@@ -340,3 +340,18 @@ class TaskRunLog(Base):
     text: Mapped[str | None] = mapped_column(Text)
     data: Mapped[dict | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class TaskSearchToken(Base):
+    """Слово тела отчёта/комментария для нечёткой ветки поиска (AH-383, AC-3).
+
+    Пишется ТОЛЬКО триггерами (миграция 0035: fn_task_search_token_sync на
+    task_artifact.body_md и task_comment.body) и бэкфиллом миграции — ORM-записей
+    сюда нет; поиск читает их кандидатским подзапросом `q <% token` (GIN trgm по
+    коротким словам — селективно, в отличие от `q <% body` по длинным телам)."""
+
+    __tablename__ = "task_search_token"
+
+    etype: Mapped[str] = mapped_column(String(16), primary_key=True)  # artifact | comment
+    eid: Mapped[uuid.UUID] = mapped_column(primary_key=True)  # id строки-источника
+    token: Mapped[str] = mapped_column(String(64), primary_key=True)

@@ -144,6 +144,14 @@ async def test_typo_same_script_finds(session, actor_id):
     assert result.artifacts, "нечёткий поиск не нашёл отчёт по «канвеер»"
     assert result.comments, "нечёткий поиск не нашёл комментарий по «канвеер»"
 
+    # регистр нечёткой ветки: оператор pg_trgm НЕчувствителен к регистру —
+    # word_similarity('КАНВЕЕР','конвейер') = 0.214 = значению нижнего регистра
+    # (проба dev_perf_diag.py). Наблюдение QA о «регистрочувствительности»
+    # было артефактом серверного порога 0.6, а не регистра
+    result_upper = await global_search(session, "КАНВЕЕР")
+    assert result_upper.artifacts, "«КАНВЕЕР» (верхний регистр) не найден нечёткой веткой"
+    assert result_upper.comments, "«КАНВЕЕР» (верхний регистр): комментарии не найдены"
+
 
 # ---------- AC-3: лимиты и короткий запрос ----------
 
@@ -213,3 +221,97 @@ async def test_artifacts_exclude_handoff(client, session, actor_id):
     kinds = [a["kind"] for a in res.json()["artifacts"]]
     assert "handoff" not in kinds, kinds
     assert kinds == ["dev_report"], kinds
+
+
+# ---------- Advisory A1: экранирование ILIKE-wildcard ----------
+
+
+async def test_search_wildcard_chars_escaped(client, session, actor_id):
+    """`%` и `_` в q — литералы, а не ILIKE-wildcard (advisory A1 ревью AH-383).
+
+    До фикса q='__' матччит все тела (underscore = любой символ), q с '%'
+    превращался в шаблон. Экранированный q ищется как подстрока; обычный поиск
+    со служебными символами в тексте (task_search_token) продолжает работать.
+    """
+    task = await _task(session, actor_id)
+    await _comment(session, task.id, actor_id, "Успеваемость 100% готово, проверено")
+    await _comment(session, task.id, actor_id, "Смотри таблицу task_search_token в схеме")
+    await _comment(session, task.id, actor_id, "Двойное подчёркивание __ в тексте")
+
+    # '__' — литеральное двойное подчёркивание: ровно один комментарий,
+    # «обычные» тела не подтягиваются wildcard-семантикой
+    res = await client.get("/api/v1/search", params={"q": "__"})
+    assert res.status_code == 200, res.text
+    comments = res.json()["comments"]
+    assert len(comments) == 1, comments
+    assert comments[0]["snippet"]["hit"] == "__"
+    assert "Двойное подчёркивание" in (
+        comments[0]["snippet"]["before"] + comments[0]["snippet"]["after"]
+    )
+
+    # '%' в q — литеральный процент (не короткий q: длина ≥ 2)
+    res = await client.get("/api/v1/search", params={"q": "100%"})
+    assert res.status_code == 200, res.text
+    hits = [c["snippet"]["hit"] for c in res.json()["comments"]]
+    assert "100%" in hits and len(hits) == 1, hits
+
+    # подчёркивания в обычном запросе работают как литералы
+    res = await client.get("/api/v1/search", params={"q": "task_search_token"})
+    assert res.status_code == 200, res.text
+    comments = res.json()["comments"]
+    assert len(comments) == 1, comments
+    assert comments[0]["snippet"]["hit"] == "task_search_token"
+
+
+# ---------- Миграция 0035: токен-таблица — источник кандидатов AC-3 ----------
+
+
+async def _entity_tokens(session, etype: str, eid) -> set[str]:
+    rows = await session.execute(
+        sa.text("SELECT token FROM task_search_token WHERE etype = :e AND eid = :id"),
+        {"e": etype, "id": str(eid)},
+    )
+    return {r[0] for r in rows}
+
+
+async def test_search_token_table_syncs_with_bodies(session, actor_id):
+    """Слова тел в task_search_token синхронизируются триггерами 0035:
+    INSERT добавляет токены, UPDATE пересобирает, DELETE убирает —
+    по этому набору работает кандидатский подзапрос нечёткой ветки."""
+    from repository.models import TaskArtifact
+
+    task = await _task(session, actor_id)
+    art = TaskArtifact(
+        task_id=task.id,
+        kind="dev_report",
+        version=1,
+        body_md="Разбор инцидента: слово конвейер упомянуто в тексте",
+        created_by=actor_id,
+    )
+    session.add(art)
+    await session.commit()
+
+    tokens = await _entity_tokens(session, "artifact", art.id)
+    assert "конвейер" in tokens, tokens
+    assert "инцидента" in tokens, tokens
+
+    # UPDATE: тело переписали — старые слова ушли, новые появились
+    art.body_md = "Другой отчёт про pipeline после правки"
+    await session.commit()
+    tokens = await _entity_tokens(session, "artifact", art.id)
+    assert "конвейер" not in tokens and "pipeline" in tokens, tokens
+
+    # DELETE: токены строки сняты
+    await session.delete(art)
+    await session.commit()
+    assert await _entity_tokens(session, "artifact", art.id) == set()
+
+    # комментарий — вторая ветка триггера (etype='comment')
+    await _comment(session, task.id, actor_id, COMMENT_WITH_TOKEN)
+    rows = await session.execute(
+        sa.text(
+            "SELECT DISTINCT t.token FROM task_search_token t "
+            "WHERE t.etype = 'comment' AND t.token = 'конвейер'"
+        )
+    )
+    assert rows.scalars().all(), "токены комментария не появились"

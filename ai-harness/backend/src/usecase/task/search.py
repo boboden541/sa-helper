@@ -11,14 +11,23 @@
 
 Ранжирование artifacts/comments («название бьёт тело»): выше — результат, у
 которого с q совпадает ещё и код/название ЕГО задачи, ниже — совпадение только
-в теле; внутри уровня — по позиции первого вхождения. Для нечётких совпадений
-без буквального вхождения hit = слово с максимальным similarity.
+в теле; внутри уровня — по позиции первого вхождения (у нечётких совпадений
+позиции нет — они замыкают свой уровень; детерминизм — по id строки).
+Для нечётких совпадений без буквального вхождения hit = слово с максимальным
+similarity (считается в Python только для отобранных строк, не для всех).
 
-Нечёткая ветка — оператор `q <% body` (word_similarity): сравнение идёт с
-лучшим СЛОВОМ тела, поэтому значение не разбавляется длиной тела — в отличие
-от similarity(длинное_тело, q), который здесь не используется. Оператор
-ускоряется GIN trgm-индексами (0002 — task.title, 0034 — task_artifact.body_md
-и task_comment.body).
+Стоимость (AC-3, ≤300 мс на объёме стенда): буквальная ветка — ILIKE по телам
+(замер ~30 мс), нечёткая ветка — кандидатский подзапрос по ТОКЕНАМ (словам
+тел из task_search_token, миграция 0035): `q <% token` по коротким словам
+селективен, GIN trgm работает (Bitmap Index Scan, 4–11 мс на копии объёма
+стенда — замер .harness/plans/AH-383/dev_perf_diag.py). Прямой предикат
+`q <% body` по длинным телам НЕ используется: при пороге 0.2 он матчит
+86% строк (471/550 отчётов) — ни GIN-индексы 0034, ни порог этот Seq Scan
+не лечат (замер QA: 220–530 мс только на task_artifact). Двухступенчатое
+ранжирование (направление «(а)» из отчёта QA): дорогие функции (word_similarity
+по телу) не участвуют ни в WHERE, ни в ORDER BY — кандидатов отбирают
+дешёвые предикаты (ILIKE, membership по токенам, strpos), тяжёлые вычисления
+(similarity, лучший токен) — только по отобранным строкам.
 
 Порог FUZZY_THRESHOLD = 0.2 — решение по замеру pg_trgm 1.6 / PostgreSQL 16 на
 стенде: word_similarity('канвеер','конвейер') = 0.214, что ниже и стартовых
@@ -29,6 +38,11 @@ pg_trgm.word_similarity_threshold = 0.6 (не дефолтные 0.3), поэт�
 выставляется SET-ом в сессии перед запросами — без этого нечёткая ветка мертва.
 SET живёт на соединении пула до следующего SET: этим GUC больше никто в проекте
 не пользуется, повторный вызов перезатирает значение.
+
+Ограничение нечёткой ветки (осознанное, AH-383): кандидаты нечёткого уровня —
+топ-FUZZY_ENTITY_LIMIT сущностей по максимальному similarity токена; строка,
+нечётко совпавшая только «хвостом» тела за пределами этого топа, может не
+попасть в выдачу. Буквальный поиск (ILIKE-подстрока) этим не ограничен.
 """
 
 from __future__ import annotations
@@ -39,7 +53,16 @@ from typing import Any
 
 import sqlalchemy as sa
 from repository.flow_queries import current_flow_version_sq
-from repository.models import FlowStatus, Project, Task, TaskArtifact, TaskComment, TaskType, User
+from repository.models import (
+    FlowStatus,
+    Project,
+    Task,
+    TaskArtifact,
+    TaskComment,
+    TaskSearchToken,
+    TaskType,
+    User,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 # Порог нечёткого ветки поиска (word_similarity); см. докстринг модуля
@@ -54,6 +77,19 @@ SNIPPET_RADIUS = 60
 MIN_QUERY_LEN = 2
 # Виды отчётов, тела которых участвуют в поиске (handoff НЕ ищем)
 SEARCH_ARTIFACT_KINDS = ("dev_report", "review_report", "qa_report")
+# Сколько сущностей максимум берём в нечёткий уровень: топ по similarity
+# лучшего токена тела (GROUP BY eid), см. докстринг «Ограничение»
+FUZZY_ENTITY_LIMIT = 60
+# Escape-символ ILIKE-паттерна: q экранируется от wildcard (% _ \) — без
+# этого q='__' матччит все тела (advisory A1 ревью AH-383)
+ILIKE_ESCAPE = "\\"
+
+
+def _ilike_pattern(needle: str) -> str:
+    """ILIKE-паттерн `%q%` с экранированием wildcard-символов (% _ \\):
+    экранированный q ищется как литеральная подстрока (advisory A1)."""
+    escaped = needle.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
+    return f"%{escaped}%"
 
 
 @dataclass
@@ -174,8 +210,8 @@ async def _search_tasks(session: AsyncSession, needle: str) -> list[TaskHit]:
     fs_t, fs_on = _status_label_join()
 
     exact_code = Task.code == needle.upper()
-    ilike_code = Task.code.ilike(f"%{needle}%")
-    ilike_title = Task.title.ilike(f"%{needle}%")
+    ilike_code = Task.code.ilike(_ilike_pattern(needle), escape=ILIKE_ESCAPE)
+    ilike_title = Task.title.ilike(_ilike_pattern(needle), escape=ILIKE_ESCAPE)
     fuzzy_title = sa.literal(needle).op("<%")(Task.title)
     word_sim = sa.func.word_similarity(sa.literal(needle), Task.title)
     rank = sa.case((exact_code, 0), (sa.or_(ilike_code, ilike_title), 1), else_=2)
@@ -213,24 +249,48 @@ async def _search_tasks(session: AsyncSession, needle: str) -> list[TaskHit]:
     ]
 
 
+def _fuzzy_entity_ids(entity_type: str, needle: str):
+    """Кандидаты нечёткой ветки: до FUZZY_ENTITY_LIMIT id строк-источников,
+    чей ЛУЧШИЙ токен наиболее похож на q (оператор `q <% token` селективен по
+    GIN trgm на коротких словах — в отличие от `q <% body`, см. докстринг)."""
+    tok = TaskSearchToken.__table__
+    return (
+        sa.select(tok.c.eid)
+        .where(
+            tok.c.etype == entity_type,
+            sa.literal(needle).op("<%")(tok.c.token),
+        )
+        .group_by(tok.c.eid)
+        .order_by(sa.func.max(sa.func.word_similarity(sa.literal(needle), tok.c.token)).desc())
+        .limit(FUZZY_ENTITY_LIMIT)
+    )
+
+
 async def _search_bodies(
     session: AsyncSession,
     needle: str,
     body_col,
+    entity_id_col,
+    entity_type: str,
     task_join,
     extra_cols=(),
     extra_where=None,
     author_join=None,
 ) -> list[Any]:
-    """Общая механика группы «тело» (отчёты/комментарии): совпадение в теле
-    (ILIKE или нечёткий `<%`), уровень «название бьёт тело», позиция первого
-    вхождения, сниппет. Возвращает строки запроса до сборки в DTO-хиты."""
+    """Общая механика группы «тело» (отчёты/комментарии): буквальная ветка —
+    ILIKE-подстрока в теле, нечёткая — membership по токен-кандидатам
+    (_fuzzy_entity_ids); уровень «название бьёт тело», позиция первого
+    вхождения, сниппет. Дорогие trgm-функции по длинным телам в WHERE/ORDER BY
+    не участвуют (двухступенчатое ранжирование — см. докстринг модуля).
+    Возвращает строки запроса до сборки в DTO-хиты."""
     fs_t, fs_on = _status_label_join()
-    pos = sa.func.strpos(sa.func.lower(body_col), sa.literal(needle.lower()))
-    title_hit = sa.or_(Task.code.ilike(f"%{needle}%"), Task.title.ilike(f"%{needle}%"))
-    body_ilike = body_col.ilike(f"%{needle}%")
-    body_fuzzy = sa.literal(needle).op("<%")(body_col)
-    word_sim = sa.func.word_similarity(sa.literal(needle), body_col)
+    low_needle = needle.lower()
+    pos = sa.func.strpos(sa.func.lower(body_col), sa.literal(low_needle))
+    title_hit = sa.or_(
+        Task.code.ilike(_ilike_pattern(needle), escape=ILIKE_ESCAPE),
+        Task.title.ilike(_ilike_pattern(needle), escape=ILIKE_ESCAPE),
+    )
+    body_ilike = body_col.ilike(_ilike_pattern(needle), escape=ILIKE_ESCAPE)
     # «название бьёт тело»: уровень 0 — совпадает и код/название задачи
     level = sa.case((title_hit, 0), else_=1)
     literal_first = sa.case((pos > 0, 0), else_=1)
@@ -243,22 +303,19 @@ async def _search_bodies(
             fs_t.c.label.label("status_label"),
             body_col.label("body"),
             pos.label("pos"),
-            word_sim.label("word_sim"),
+            entity_id_col.label("entity_id"),
         )
         .select_from(task_join)
         .outerjoin(fs_t, fs_on)
         .where(
             sa.and_(
-                sa.or_(body_ilike, body_fuzzy),
+                sa.or_(body_ilike, entity_id_col.in_(_fuzzy_entity_ids(entity_type, needle))),
                 *([extra_where] if extra_where is not None else []),
             )
         )
-        .order_by(
-            level.asc(),
-            literal_first.asc(),
-            pos.asc(),
-            word_sim.desc(),
-        )
+        # внутри уровня — по позиции первого вхождения; нечёткие строки (pos=0)
+        # замыкают уровень, между собой — детерминированно по id
+        .order_by(level.asc(), literal_first.asc(), pos.asc(), entity_id_col.asc())
         .limit(PER_GROUP_LIMIT)
     )
     if extra_cols:
@@ -272,7 +329,7 @@ async def _search_bodies(
     hits: list[Any] = []
     for row in rows:
         body = row.body or ""
-        idx = body.lower().find(needle.lower())
+        idx = body.lower().find(low_needle)
         if idx < 0 and row.pos > 0:
             # расхождение lower() PG и Python — срезаем по позиции SQL
             idx = int(row.pos) - 1
@@ -289,6 +346,8 @@ async def _search_artifacts(session: AsyncSession, needle: str) -> list[Artifact
         session,
         needle,
         TaskArtifact.body_md,
+        TaskArtifact.id,
+        "artifact",
         task_join,
         extra_cols=(TaskArtifact.kind.label("kind"), TaskArtifact.version.label("version")),
         extra_where=TaskArtifact.kind.in_(SEARCH_ARTIFACT_KINDS),
@@ -316,6 +375,8 @@ async def _search_comments(session: AsyncSession, needle: str) -> list[CommentHi
         session,
         needle,
         TaskComment.body,
+        TaskComment.id,
+        "comment",
         task_join,
         extra_cols=(TaskComment.created_at.label("created_at"),),
         author_join=User.__table__,

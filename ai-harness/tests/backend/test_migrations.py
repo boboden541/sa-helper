@@ -172,9 +172,9 @@ async def test_upgrade_downgrade_reupgrade():
     assert up1.returncode == 0, up1.stderr
     # AC-4.1.1.4: после подъёма столбцы состояния и новые ограничения на месте
     state = await _conveyor_state()
-    # голова цепочки — 0034 (AH-383: GIN trgm на телах отчётов и комментариев;
-    # до неё — 0033, FNR-21 Wave 2: упрощение flow, матрица, колонки)
-    assert state.version == "0034", state.version
+    # голова цепочки — 0035 (AH-383 доработка AC-3: токен-таблица слов тел;
+    # до неё — 0034, GIN trgm на телах отчётов и комментариев)
+    assert state.version == "0035", state.version
     assert await _pg_column_default("task_run", "last_context_tokens") is not None
     assert await _pg_column_default("connection", "context_window_tokens") is not None
     assert state.missing_columns == [], state.missing_columns
@@ -221,7 +221,7 @@ async def test_upgrade_downgrade_reupgrade():
     up3 = run("upgrade", "head")
     assert up3.returncode == 0, up3.stderr
     state = await _conveyor_state()
-    assert state.version == "0034" and state.missing_columns == []
+    assert state.version == "0035" and state.missing_columns == []
     actions = await _fk_deletion_actions()
     assert all(actions[name] == "c" for name in CASCADE_FKS), actions
     assert all(actions[name] == "n" for name in SET_NULL_FKS), actions
@@ -253,13 +253,46 @@ async def _body_indexes_present() -> set[str]:
         await conn.close()
 
 
+async def _search_token_state() -> dict:
+    """Объекты 0035 в базе MIG_DB: таблица, GIN на токенах, оба триггера."""
+    import asyncpg
+
+    conn = await asyncpg.connect(MIG_URL.replace("+asyncpg", ""))
+    try:
+        return {
+            "table": await conn.fetchval(
+                "SELECT 1 FROM information_schema.tables "
+                "WHERE table_schema='public' AND table_name='task_search_token'"
+            )
+            == 1,
+            "gin": await conn.fetchval(
+                "SELECT 1 FROM pg_indexes WHERE schemaname='public' "
+                "AND indexname='idx_task_search_token_trgm'"
+            )
+            == 1,
+            "triggers": await conn.fetchval(
+                "SELECT count(*) FROM pg_trigger WHERE tgname IN ("
+                "'trg_artifact_search_tokens', 'trg_comment_search_tokens')"
+            )
+            == 2,
+            "token_fn": await conn.fetchval(
+                "SELECT 1 FROM pg_proc WHERE proname='fn_search_tokens'"
+            )
+            == 1,
+        }
+    finally:
+        await conn.close()
+
+
 @pytest.mark.skipif(
     importlib.util.find_spec("alembic") is None, reason="alembic недоступен интерпретатору"
 )
 async def test_migrations_search_indexes():
     """AH-383 AC-5: upgrade→down→up на отдельной БД; pg_indexes: после up оба
     индекса есть, после down нет. Down 0034 НЕ трогает расширение pg_trgm —
-    его down живёт в 0002_ext_trgm.py."""
+    его down живёт в 0002_ext_trgm.py. 0035 (токен-таблица AC-3): после up
+    таблица/GIN/триггеры на месте, downgrade снимает ТОЛЬКО их — индексы 0034
+    и pg_trgm остаются."""
     import asyncpg
 
     await _pg_exec(f'DROP DATABASE IF EXISTS "{MIG_DB}"')
@@ -279,10 +312,20 @@ async def test_migrations_search_indexes():
     up = run("upgrade", "head")
     assert up.returncode == 0, up.stderr
     assert await _body_indexes_present() == set(SEARCH_BODY_INDEXES)
+    token_state = await _search_token_state()
+    assert token_state == {"table": True, "gin": True, "triggers": True, "token_fn": True}, (
+        token_state
+    )
 
-    down = run("downgrade", "0033")
+    down = run("downgrade", "0034")
     assert down.returncode == 0, down.stderr
-    assert await _body_indexes_present() == set()
+    # 0035 down снимает только свои объекты…
+    token_state = await _search_token_state()
+    assert token_state == {"table": False, "gin": False, "triggers": False, "token_fn": False}, (
+        token_state
+    )
+    # …а индексы 0034 и расширение pg_trgm не трогает
+    assert await _body_indexes_present() == set(SEARCH_BODY_INDEXES)
 
     conn = await asyncpg.connect(MIG_URL.replace("+asyncpg", ""))
     try:
@@ -295,6 +338,10 @@ async def test_migrations_search_indexes():
     up = run("upgrade", "head")
     assert up.returncode == 0, up.stderr
     assert await _body_indexes_present() == set(SEARCH_BODY_INDEXES)
+    token_state = await _search_token_state()
+    assert token_state == {"table": True, "gin": True, "triggers": True, "token_fn": True}, (
+        token_state
+    )
 
     await _pg_exec(f'DROP DATABASE IF EXISTS "{MIG_DB}"')
 
