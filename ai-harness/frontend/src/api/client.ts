@@ -220,6 +220,49 @@ export interface DeleteResult {
   deleted: { mnemonic: string; tasks: number; runs: number; stoppedRuns: number; exportFile: string }
 }
 
+// Глобальный поиск (AH-382, контракт GET /api/v1/search истории AH-381 BE):
+// три группы результатов, сниппеты с готовой нарезкой before/hit/after.
+// q короче 2 символов бэкенд отвечает пустыми группами (не ошибкой)
+export interface SearchSnippet { before: string; hit: string; after: string }
+
+export interface SearchTaskHit {
+  code: string
+  title: string
+  statusKey: string
+  statusLabel: string
+  project: string
+  storyCode?: string
+  type: string
+}
+
+export interface SearchArtifactHit {
+  taskCode: string
+  taskTitle: string
+  statusKey: string
+  statusLabel: string
+  kind: string
+  version: number
+  snippet: SearchSnippet
+}
+
+export interface SearchCommentHit {
+  taskCode: string
+  taskTitle: string
+  statusKey: string
+  statusLabel: string
+  author: string
+  authorType: string          // human | agent — «агент» помечается на фронте
+  createdAt: string
+  snippet: SearchSnippet
+}
+
+export interface SearchResponse {
+  tasks: SearchTaskHit[]
+  artifacts: SearchArtifactHit[]
+  comments: SearchCommentHit[]
+  tookMs: number
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     headers: { 'Content-Type': 'application/json' },
@@ -252,6 +295,9 @@ export const api = {
   toolContent: (kind: string, name: string) => request<{ kind: string; name: string; relPath: string; description?: string; content: string; changed: boolean }>(`/api/v1/tools/${kind}/${name}`),
   toolWrite: (kind: string, name: string, content: string) => request<{ ok: boolean; hash: string }>(`/api/v1/tools/${kind}/${name}`, { method: 'PUT', body: JSON.stringify({ content }) }),
   users: () => request<{ id: string; name: string; userType: string }[]>('/api/v1/users'),
+  // глобальный поиск по задачам, отчётам и комментариям (AH-382, образец — users)
+  search: (q: string) =>
+    request<SearchResponse>(`/api/v1/search?q=${encodeURIComponent(q)}`),
   createColumn: (payload: { label: string; color?: string }) =>
     request<{ id: string }>('/api/v1/alias-columns', { method: 'POST', body: JSON.stringify(payload) }),
   updateColumn: (id: string, payload: { label?: string; color?: string; position?: number }) =>

@@ -25,6 +25,7 @@ import { canceledOnly } from '../features/board/canceledFeed'
 import { currentLiveProjects, subscribeLive } from '../shared/live'
 import { mergeProjectStates, sameProjectStates } from '../features/projects/projectRowModel'
 import { ProjectRow } from '../features/projects/ProjectRow'
+import { GlobalSearch } from '../features/search/GlobalSearch'
 
 const TYPE_FILTERS = [
   ['', 'Все'], ['story', 'Истории'], ['common_task', 'Задачи'],
@@ -343,12 +344,10 @@ export function App() {
             <button className={view === 'board' ? 'active' : ''} onClick={() => navigate('#board')}>Доска</button>
             <button className={view === 'list' ? 'active' : ''} onClick={() => navigate('#list')}>Список</button>
           </div>
-          <label className="search">
-            <svg width="14" height="14" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.6" fill="none" stroke="currentColor" strokeWidth="1.5"/><path d="M10.5 10.5L14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/></svg>
-            <input type="search" placeholder="Поиск по названию или коду…"
-              value={query} onChange={(e) => setQuery(e.target.value)} aria-label="Поиск задач" />
-            <kbd>поиск</kbd>
-          </label>
+          {/* Глобальный поиск (AH-382): тот же .search-инпут — второе поле не
+              заводилось; value/onChange по-прежнему query/setQuery, так что
+              «фильтр доски по q» (reload выше) работает как раньше */}
+          <GlobalSearch value={query} onChange={setQuery} navigate={navigate} />
           {connInfo !== null ? (
             <span className="conn" title={`Активное ИИ-подключение: ${connInfo?.name} (${connInfo?.model})`}>
               <span className="dot" style={{ background: '#25935b' }} /> <span className="conn-label">{connInfo?.name}</span>
