@@ -92,7 +92,7 @@ class RunRequest:
     # guard bash_hook не зависит от порядка вызова хуков SDK
     stop_state: dict = field(default_factory=lambda: {"active": False, "instruction": None})
     # состояние счётчика ходов для turn_guard-хука (ведёт раннер, читает хук)
-    turn_state: dict = field(default_factory=lambda: {"calls": 0, "warned": False})
+    turn_state: dict = field(default_factory=lambda: {"turns": 0, "warned": False})
     # FNR-21 FR-4.2/FR-6.1: id прогона и потолок одной Bash-команды (секунды)
     run_id: str | None = None
     command_timeout_seconds: int | None = None
@@ -330,6 +330,7 @@ class ClaudeCodeRunner:
         gen = self._sdk.query(prompt=prompt, options=options)
         started = False
         turns = 0
+        last_turn_id = None
         try:
             async with asyncio.timeout_at(deadline):
                 while True:
@@ -350,14 +351,13 @@ class ClaudeCodeRunner:
                             raise RunnerTimeout("turn_idle") from None
                         raise RunnerTimeout("start") from None
                     started = True
-                    # ход = сообщение АССИСТЕНТА; tool-результаты (UserMessage с
-                    # ToolResultBlock) и служебные сообщения ходами не считаются.
-                    # Прежняя проверка bool(content) считала и tool-результаты —
-                    # лимит тратился вдвое быстрее (аудит 09.12: в оборванных
-                    # прогонах thinking+tool+tool_result = ровно soft_turns)
-                    turns += await self._emit_message(
-                        req, message, collected, collected_think, usage
-                    )
+                    # ход = ответ модели, как в max_turns SDK: его блоки приходят отдельными
+                    # сообщениями с общим message_id (AH-383 23.12: 60 «ходов» = 20 ответов)
+                    if await self._emit_message(req, message, collected, collected_think, usage):
+                        mid = getattr(message, "message_id", None)
+                        turns += int(mid is None or mid != last_turn_id)
+                        req.turn_state["turns"] = turns
+                        last_turn_id = mid
                     if req.soft_turns and turns >= req.soft_turns:
                         # мягкий лимит: сессия длинная — ход дорожает (кэш = ходы x
                         # префикс), внимание размывается. Завершаем; прогресс — в

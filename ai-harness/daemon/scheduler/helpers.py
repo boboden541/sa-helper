@@ -190,13 +190,18 @@ def _retry_at_from_run(run, status_key: str, cfg: dict[str, str]) -> dt.datetime
 
     None — паузы нет (СТ §4.4.1.5, AH-290): последний прогон закрыт передачей
     работы (interrupted + handoff/paused). Прочие interrupted (ручной перехват
-    без кода, soft_turns, stale_status) — прежняя максимальная пауза
-    (ФТ-ah-32, AC-4.4.1.7/8)."""
+    без кода, stale_status) — прежняя максимальная пауза (ФТ-ah-32,
+    AC-4.4.1.7/8). Исключение — soft_turns: плановая смена сессии, не сбой;
+    с FNR-21 (soft_turns=60) ротации штатны, и 15 минут на критическом пути
+    истории дороже спасаемого контекста — первый шаг лестницы как debounce
+    (AH-381/383, 23.12.2026)."""
     pauses = retry_pauses_minutes(cfg)
     finished_at, attempt_no, outcome, run_sk = run[0], run[1], run[2], run[3]
     reason = run[4] if len(run) > 4 else None
     if outcome == "interrupted" and reason in HANDOFF_CONTEXT_CODES:
         return None
+    if outcome == "interrupted" and reason == "soft_turns":
+        return finished_at + dt.timedelta(minutes=pauses[0])
     # «success на той же стадии»: сравнение ключей остаётся (хелпер синхронный,
     # kind-запрос требует async) — перенесено в baseline grep-барьера (ФНР-16)
     if outcome in ("interrupted", "success") and (outcome == "interrupted" or run_sk == status_key):
