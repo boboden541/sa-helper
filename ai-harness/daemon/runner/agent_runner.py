@@ -351,16 +351,12 @@ class ClaudeCodeRunner:
                             raise RunnerTimeout("turn_idle") from None
                         raise RunnerTimeout("start") from None
                     started = True
-                    # ход = ОТВЕТ модели, как его считает жёсткий max_turns SDK.
-                    # Блоки одного ответа (thinking, text, tool_use) приходят
-                    # отдельными AssistantMessage с общим message_id — счёт по
-                    # сообщениям тратил лимит втрое быстрее (AH-383, 23.12: 60
-                    # «ходов» = 20 ответов). Tool-результаты ходами не считаются.
+                    # ход = ответ модели, как в max_turns SDK: его блоки приходят отдельными
+                    # сообщениями с общим message_id (AH-383 23.12: 60 «ходов» = 20 ответов)
                     if await self._emit_message(req, message, collected, collected_think, usage):
                         mid = getattr(message, "message_id", None)
-                        if mid is None or mid != last_turn_id:
-                            turns += 1
-                            req.turn_state["turns"] = turns
+                        turns += int(mid is None or mid != last_turn_id)
+                        req.turn_state["turns"] = turns
                         last_turn_id = mid
                     if req.soft_turns and turns >= req.soft_turns:
                         # мягкий лимит: сессия длинная — ход дорожает (кэш = ходы x
