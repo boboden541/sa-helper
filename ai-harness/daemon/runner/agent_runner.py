@@ -684,8 +684,8 @@ def _uget(usage, key: str) -> int:
 
 
 def _accumulate_usage(message, acc: dict) -> None:
-    """Прибавляет usage хода к накопителю; сумма — input+output+cache («потрачено токенов»).
-    Также фиксирует `last_context` (input + cache последнего хода) для контроля окна."""
+    """Прибавляет usage к накопителю; `last_context` — input+cache последнего ХОДА. Итог сессии
+    (ResultMessage, есть num_turns) несёт usage за всю сессию — окно им не задаётся (AH-383)."""
     u = getattr(message, "usage", None)
     if u is None:  # у AssistantMessage usage внутри исходного Message (message.message)
         u = getattr(getattr(message, "message", None), "usage", None)
@@ -698,7 +698,7 @@ def _accumulate_usage(message, acc: dict) -> None:
     acc["output"] += raw_out
     acc["cache"] += raw_cache
     acc["total"] = acc["input"] + acc["output"] + acc["cache"]
-    if raw_in or raw_cache:
+    if (raw_in or raw_cache) and not hasattr(message, "num_turns"):
         acc["last_context"] = raw_in + raw_cache
 
 

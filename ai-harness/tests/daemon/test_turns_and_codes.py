@@ -220,6 +220,25 @@ async def test_soft_limit_without_report_stays_soft_turns():
     assert report.outcome_code == "soft_turns"
 
 
+def test_result_message_usage_is_not_turn_context():
+    """Итог сессии несёт usage за ВСЮ сессию — окном последнего хода он не
+    считается. AH-383 23.12: у штатно завершённых прогонов контекст 200000
+    (потолок) при реальных 47K — resume отказывал как «раздутой сессии»."""
+    from claude_agent_sdk.types import AssistantMessage, ResultMessage
+
+    # признак итога — поле num_turns: есть у ResultMessage, нет у AssistantMessage
+    assert "num_turns" in {f.name for f in dataclasses.fields(ResultMessage)}
+    assert "num_turns" not in {f.name for f in dataclasses.fields(AssistantMessage)}
+
+    acc = {"input": 0, "output": 0, "cache": 0, "total": 0, "last_context": 0}
+    turn = {"input_tokens": 1000, "cache_read_input_tokens": 46000, "output_tokens": 300}
+    ar._accumulate_usage(_Msg(usage=turn), acc)
+    assert acc["last_context"] == 47000
+    session = {"input_tokens": 130000, "cache_read_input_tokens": 520000, "output_tokens": 9000}
+    ar._accumulate_usage(_Msg(num_turns=18, usage=session), acc)
+    assert acc["last_context"] == 47000
+
+
 class _BlockPerMessageSDK:
     """Как настоящий SDK: каждый блок ответа модели — отдельное сообщение
     с общим message_id ответа; после ответа — tool-результат."""
