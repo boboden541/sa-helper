@@ -17,6 +17,12 @@ import { currentToasts } from '../shared/toast'
 const { apiMock } = vi.hoisted(() => ({ apiMock: { search: vi.fn() } }))
 vi.mock('../api/client', () => ({ api: apiMock }))
 
+// В node localStorage без файла нерабочий и затирает jsdom-овский — даём пустой.
+vi.stubGlobal('localStorage', {
+  getItem: () => null,
+  setItem: () => {},
+  removeItem: () => {},
+})
 vi.stubGlobal('matchMedia', vi.fn(() => ({
   matches: false, media: '',
   addEventListener: () => {}, removeEventListener: () => {},
