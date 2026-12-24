@@ -69,6 +69,32 @@ async def dossier_line(session: AsyncSession, task: Task) -> str:
     )
 
 
+async def branch_line(session: AsyncSession, task: Task, type_key: str) -> str | None:
+    """Строка про ветки (политика 24.12.2026): куда вливается работа задачи.
+    Только для задач, у которых ветка уже заведена (строка task_branch)."""
+    from usecase.task.git_refs import branch_names, stored_branch
+
+    if type_key not in ("story", "common_task", "bug"):
+        return None
+    if await stored_branch(session, task.id) is None:
+        return None
+    names = await branch_names(session, task)
+    if type_key == "story":
+        return (
+            f"Ветка истории: `{names.branch}` — в неё демон вливает задачи истории; "
+            "в базовую ветку её вливает человек через PR"
+        )
+    if names.story_branch:
+        return (
+            f"Ветка задачи: `{names.branch}`, родитель — ветка истории `{names.story_branch}`: "
+            "догон перед прогоном и слияние перед «Готово» идут в ветку истории, не в main"
+        )
+    return (
+        f"Ветка задачи: `{names.branch}` от базовой ветки проекта; в базовую её вливает "
+        "человек через PR — сам не вливай и не пушь"
+    )
+
+
 async def build_context_md(session: AsyncSession, task: Task, light: bool = False) -> str:
     # FNR-21 FR-6.3: light=True — «лёгкий старт» после миграции контекста
     # (жёсткий бюджет ≤ 15K токенов на первый ход): постановка сжимается,
@@ -105,10 +131,11 @@ async def build_context_md(session: AsyncSession, task: Task, light: bool = Fals
         f"Задача {task.code} [{type_key}] — {task.title}",
         f"Статус: {task.status_key}; приоритет: {task.priority}; теги: {', '.join(tags)}",
         *(
-            [f"Репозиторий доработки: {task.repo_path} (worktree и ветка task/<код> — в нём)"]
+            [f"Репозиторий доработки: {task.repo_path} (рабочая копия и ветка задачи — в нём)"]
             if task.repo_path
             else []
         ),
+        *([line] if (line := await branch_line(session, task, type_key)) else []),
         *([await dossier_line(session, task)] if task.dossier_path else []),
         "\n## Постановка\n"
         + _squeeze(task.description_md or "(описание пусто)", 4000 if light else 6000),

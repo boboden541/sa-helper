@@ -67,6 +67,10 @@ class TaskCardOut(BaseModel):
     # worktree прогона, репо-ссылка — у git-проектов с origin
     repo_url: str | None = Field(default=None, alias="repoUrl")
     branch: str | None = None
+    # политика веток 24.12.2026: ветка истории — родитель задачи истории;
+    # prUrl — страница создания PR, когда ветка в «Готово» ждёт человека
+    branch_parent: str | None = Field(default=None, alias="branchParent")
+    pr_url: str | None = Field(default=None, alias="prUrl")
     tags: list[str] = []
     agent: dict | None = None
     tokens_used: int = Field(default=0, alias="tokensUsed")

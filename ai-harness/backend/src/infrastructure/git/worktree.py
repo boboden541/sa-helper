@@ -1,4 +1,5 @@
-"""Git-контур: ветки задач, worktree, слияние перед done (СТ §4.3.2, ФТ-ah-37).
+"""Git-контур: ветки задач, worktree, слияние в ветку истории перед done
+(СТ §4.3.2, ФТ-ah-37; политика веток 24.12.2026 — infrastructure/git/branches.py).
 
 Кроссплатформенно: только pathlib + subprocess со списком аргументов;
 worktree внутри пути проекта (тот же диск — требование git worktree).
@@ -37,6 +38,17 @@ class GitError(Exception):
 
 
 _GIT_TIMEOUT = 300  # зависший git не держит прогон вечность
+
+_wt_locks: dict[tuple[int, str], asyncio.Lock] = {}
+
+
+def _lock_for(path: Path) -> asyncio.Lock:
+    """Копия ветки истории общая для её задач: создание, догон и слияние в
+    одной рабочей копии — строго по очереди (параллельные задачи истории
+    иначе обрывали бы чужой merge своим merge --abort)."""
+    key = (id(asyncio.get_running_loop()), str(path))
+    return _wt_locks.setdefault(key, asyncio.Lock())
+
 
 # longpaths/autocrlf — флагом на каждый вызов, а не записью в config
 # репозитория: запись берёт .git/config.lock (убитый прогон оставлял lock —
@@ -77,19 +89,30 @@ def worktree_path_for(project_path: str, task_code: str) -> Path:
 
 
 async def ensure_task_worktree(
-    project_path: str, task_code: str, base_branch: str = "main", repo_path: str | None = None
+    project_path: str,
+    task_code: str,
+    base_branch: str = "main",
+    repo_path: str | None = None,
+    *,
+    branch: str | None = None,
 ) -> Path:
-    """Создаёт ветку task/<code> от базовой при первом входе в работу;
-    повторный вход продолжает ту же ветку (ФТ-ah-37). repo_path — целевой
-    репозиторий в мультирепозитории проекта (решение владельца 29.10.2026)."""
+    """Создаёт ветку (по умолчанию task/<code>) от base_branch при первом входе
+    в работу; повторный вход продолжает ту же ветку (ФТ-ah-37). base_branch —
+    любая ссылка: origin/main, ветка истории. repo_path — целевой репозиторий
+    в мультирепозитории проекта (решение владельца 29.10.2026)."""
     from infrastructure.paths import host_to_container
 
     root = Path(
         host_to_container(str(Path(project_path) / repo_path if repo_path else project_path))
     )
-    branch = f"task/{task_code}"
+    branch = branch or f"task/{task_code}"
     wt = worktree_path_for(str(root), worktree_code(task_code))
     wt.parent.mkdir(parents=True, exist_ok=True)
+    async with _lock_for(wt):
+        return await _ensure_worktree_locked(root, wt, branch, base_branch)
+
+
+async def _ensure_worktree_locked(root: Path, wt: Path, branch: str, base_branch: str) -> Path:
     if wt.exists() and (wt / ".git").exists():
         return wt
     exists = await _git(["branch", "--list", branch], cwd=root)
@@ -100,10 +123,10 @@ async def ensure_task_worktree(
         base = base_branch
         try:
             head = await _git(
-                ["rev-parse", "--verify", "--quiet", f"refs/heads/{base_branch}"], cwd=root
+                ["rev-parse", "--verify", "--quiet", f"{base_branch}^{{commit}}"], cwd=root
             )
         except GitError:
-            head = ""  # ветки нет в целевом репо — фолбэк на дефолт репо
+            head = ""  # ссылки нет в целевом репо — фолбэк на дефолт репо
         if not head.strip():
             base = await _git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=root)
         await _git(["branch", branch, base], cwd=root)
@@ -175,18 +198,20 @@ async def _tracked_dirty_paths(root, keep_paths: list[str] | None = None) -> lis
     return out
 
 
-async def merge_task_branch(
+async def merge_into_branch(
     project_path: str,
     task_code: str,
-    base_branch: str = "main",
+    target_branch: str,
+    target_code: str,
     repo_path: str | None = None,
     keep_paths: list[str] | None = None,
 ) -> dict[str, str | dict | None]:
-    """Слияние task/<code> в базовую перед done; конфликт → GitError (→ blocked).
-    Возвращает словарь с head_commit, merge_commit, diff_stats (ФТ-FNR14-03).
-    Ветки задачи нет → {"skipped": "no_branch"}: работа велась в основной
-    ветке (общий checkout), сливать нечего — раньше отсутствие ветки падало
-    «not something we can merge» и сжигало попытку тестирования."""
+    """Слияние task/<code> в ветку истории перед done — в рабочей копии ветки
+    истории (.harness/worktrees/<target_code>), основной checkout человека не
+    трогается (политика 24.12.2026: в базовую ветку вливает только человек).
+    Возвращает head_commit, merge_commit, diff_stats (ФТ-FNR14-03); конфликт
+    или грязная копия истории → GitError (→ очередь отложенных слияний).
+    Ветки задачи нет → {"skipped": "no_branch"}: сливать нечего."""
     root = Path(task_repo_root(project_path, repo_path))
     branch = f"task/{task_code}"
     # не-репозиторий — честная диагностика до ветки и чистоты: «не репозиторий»
@@ -202,58 +227,41 @@ async def merge_task_branch(
         exists = ""
     if not exists.strip():
         return {"skipped": "no_branch"}
-    # Слияние идёт в живой checkout человека — проверяем чистоту
-    # отслеживаемых файлов: грязная рабочая копия превращала checkout/merge
-    # в ложный «конфликт слияния» и сжигала попытки без вины агента
-    # (анализ 30.10.2026). Untracked (в т.ч. .harness/worktrees внутри репо)
-    # грязью не считаем.
-    if not await _tracked_status_clean(root, keep_paths=keep_paths):
-        dirty = await _tracked_dirty_paths(root, keep_paths)
+    target_wt = worktree_path_for(str(root), worktree_code(target_code))
+    async with _lock_for(target_wt):
+        return await _merge_locked(root, branch, target_branch, target_wt, keep_paths)
+
+
+async def _merge_locked(
+    root: Path, branch: str, target_branch: str, target_wt: Path, keep_paths: list[str] | None
+) -> dict[str, str | dict | None]:
+    if not (target_wt / ".git").exists():
+        raise GitError(f"Нет рабочей копии ветки {target_branch} ({target_wt})")
+    # копию истории пишут только демон и ПСИ-агент; untracked грязью не считаем
+    if not await _tracked_status_clean(target_wt, keep_paths=keep_paths):
+        dirty = await _tracked_dirty_paths(target_wt, keep_paths)
         listing = ", ".join(dirty[:5])
         more = f" (и ещё {len(dirty) - 5})" if len(dirty) > 5 else ""
         raise GitError(
-            "Рабочая копия проекта не чиста"
+            f"Рабочая копия ветки {target_branch} не чиста"
             + (f": {listing}{more}" if listing else "")
             + " — закоммитьте или уберите изменения, автомат повторит слияние"
         )
-    # слияние через временный checkout базовой ветки в основном репозитории.
-    # Мультирепозиторий: базовой ветки проекта может не быть в целевом репо
-    # (tc-admin@develop при base_branch=main) — тогда интеграция идёт в
-    # текущую (дефолтную) ветку репозитория
-    current = await _git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=root)
-    base = base_branch
-    try:
-        head = await _git(
-            ["rev-parse", "--verify", "--quiet", f"refs/heads/{base_branch}"], cwd=root
-        )
-    except GitError:
-        head = ""
-    if not head.strip():
-        base = current
 
-    # фиксируем коммит ветки задачи и diff_stats до слияния
-    head_commit = ""
-    try:
-        head_commit = await _git(["rev-parse", f"refs/heads/{branch}"], cwd=root)
-    except GitError:
-        try:
-            head_commit = await _git(["rev-parse", branch], cwd=root)
-        except GitError:
-            head_commit = ""
-
+    head_commit = await _git(["rev-parse", f"refs/heads/{branch}"], cwd=root)
     diff_stat = ""
     try:
-        diff_stat = await _git(["diff", "--stat", f"{base}...{branch}"], cwd=root)
+        diff_stat = await _git(["diff", "--stat", f"{target_branch}...{branch}"], cwd=root)
     except GitError:
         diff_stat = ""
 
     # повторное слияние смёрженной ветки не выполняем: HEAD после «Already up
-    # to date» — это tip базы (возможно ЧУЖОЙ merge-коммит), и перезапись им
+    # to date» — это tip цели (возможно ЧУЖОЙ merge-коммит), и перезапись им
     # tb.merge_commit портила прослеживаемость (анализ 06.11.2026).
     # merge-base --is-ancestor — locale-независимый детект (вывод git локален)
     already_merged = False
     try:
-        await _git(["merge-base", "--is-ancestor", branch, base], cwd=root)
+        await _git(["merge-base", "--is-ancestor", branch, target_branch], cwd=root)
         already_merged = True
     except GitError:
         already_merged = False
@@ -265,22 +273,22 @@ async def merge_task_branch(
             "diff_stats": {"stat": diff_stat.strip()} if diff_stat.strip() else None,
         }
 
-    if current != base:
-        await _git(["checkout", base], cwd=root)
     try:
-        await _git(["merge", "--no-ff", "-m", f"Merge {branch}", branch], cwd=root)
-        merge_commit = await _git(["rev-parse", "HEAD"], cwd=root)
+        await _git(
+            ["merge", "--no-ff", "-m", f"Merge {branch} into {target_branch}", branch],
+            cwd=target_wt,
+        )
+        merge_commit = await _git(["rev-parse", "HEAD"], cwd=target_wt)
     except GitError:
         try:
-            await _git(["merge", "--abort"], cwd=root)
+            await _git(["merge", "--abort"], cwd=target_wt)
         except GitError:
             log.warning(
-                "merge --abort не удался; репозиторий может требовать ручной очистки", exc_info=True
+                "merge --abort не удался в %s; копия может требовать ручной очистки",
+                target_wt,
+                exc_info=True,
             )
         raise
-    finally:
-        if current != base:
-            await _git(["checkout", current], cwd=root)
 
     return {
         "head_commit": head_commit.strip() if head_commit else None,
@@ -294,10 +302,13 @@ async def sync_task_branch(
     task_code: str,
     base_branch: str = "main",
     repo_path: str | None = None,
+    *,
+    branch: str | None = None,
 ) -> dict:
-    """Свежий код в ветке задачи: слияние базовой ветки В ветку задачи
-    (в worktree) перед запуском агента. Ревьюер/тестировщик проверяют
-    актуальное состояние main, а не срез на момент старта задачи.
+    """Свежий код в ветке задачи: слияние родительской ветки (base_branch —
+    origin/main, main или ветка истории) В ветку задачи (в worktree) перед
+    запуском агента. Ревьюер/тестировщик проверяют актуальное состояние
+    родителя, а не срез на момент старта задачи.
 
     up-to-date / нет worktree → {"synced": False, "reason": ...};
     грязная копия догону НЕ мешает, если незакоммиченные файлы не
@@ -310,8 +321,13 @@ async def sync_task_branch(
     разрешение отдаётся агенту (прицельный блок в контексте);
     успех → {"synced": True, "commit": "<sha>"}."""
     root = Path(task_repo_root(project_path, repo_path))
-    branch = f"task/{task_code}"
+    branch = branch or f"task/{task_code}"
     wt = worktree_path_for(str(root), worktree_code(task_code))
+    async with _lock_for(wt):
+        return await _sync_locked(root, wt, branch, base_branch)
+
+
+async def _sync_locked(root: Path, wt: Path, branch: str, base_branch: str) -> dict:
     if not (wt / ".git").exists():
         return {"synced": False, "reason": "no_worktree"}
     try:

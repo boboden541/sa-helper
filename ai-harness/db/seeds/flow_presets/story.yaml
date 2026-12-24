@@ -21,6 +21,7 @@ statuses:
     label: Готово к тестированию
     alias: testing
     kind: review
+    behaviors: [ensure_worktree]
     stage_desc: "Все дочерние закрыты; ПСИ-составитель актуализирует план (дельта)"
   - key: psi_review
     label: На ревизии ПСИ
@@ -32,7 +33,7 @@ statuses:
     label: На тестировании
     alias: testing
     kind: acceptance
-    behaviors: [verify_stand]
+    behaviors: [verify_stand, ensure_worktree]
     stage_desc: "Сквозное тестирование, составление ПСИ и его прогон; зачёт по ПСИ (M6)"
   - key: done
     label: Готово

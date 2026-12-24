@@ -101,10 +101,18 @@ export function TaskHead({ code, card, liveRun, reload }: {
         {card.repoUrl && (
           <span className="meta-item">
             <a href={card.repoUrl} target="_blank" rel="noreferrer" className="story-link"
-               title={'Репозиторий проекта на GitHub' + (card.branch ? ` — ветка ${card.branch} (создаётся конвейером при входе в работу; на GitHub попадёт после слияния)` : '')}>
+               title={'Репозиторий проекта на GitHub' + (card.branch ? ` — ветка ${card.branch}` : '')}>
               <span className="code">GitHub ↗</span>
             </a>
-            {card.branch && <span className="muted mono" style={{ marginLeft: 4 }}>{card.branch}</span>}
+            {card.branch && (
+              <span className="muted mono" style={{ marginLeft: 4 }}
+                title={card.branchParent
+                  ? `Задача вливается в ветку истории ${card.branchParent}; в основную ветку историю вливает человек через PR`
+                  : 'Ветка создаётся конвейером при входе в работу; в основную ветку её вливает человек через PR'}>
+                {card.branch}{card.branchParent ? ` → ${card.branchParent}` : ''}
+              </span>
+            )}
+            {card.prUrl && card.branch && <PrReady branch={card.branch} url={card.prUrl} />}
           </span>
         )}
         <span className="meta-item"><span className="lbl">Создана</span> <time>{card.createdAt?.slice(0, 16).replace('T', ' ')}</time></span>
@@ -208,5 +216,25 @@ function StoryPicker({ code, current, onDone }: { code: string; current: string 
       ))}
       {q && !found.length && <div className="muted" style={{ fontSize: 12 }}>Истории не найдены</div>}
     </div>
+  )
+}
+
+// Ветка в «Готово» ждёт человека (политика веток 24.12.2026): push и PR в
+// основную ветку конвейер не делает — даём команду и страницу создания PR
+function PrReady({ branch, url }: { branch: string; url: string }) {
+  const cmd = `git push -u origin ${branch}`
+  return (
+    <span className="pr-ready" style={{ marginLeft: 8 }}>
+      <span className="lbl">Готово к PR</span>
+      <button className="btn small" title={cmd} onClick={() => {
+        void navigator.clipboard.writeText(cmd)
+          .then(() => toast('Команда push скопирована', 'ok'))
+          .catch(() => toast(cmd, 'ok'))
+      }}>Скопировать push</button>
+      <a href={url} target="_blank" rel="noreferrer" className="story-link" style={{ marginLeft: 6 }}
+        title="Страница создания Pull Request на GitHub (откроется после push ветки)">
+        <span className="code">Создать PR ↗</span>
+      </a>
+    </span>
   )
 }

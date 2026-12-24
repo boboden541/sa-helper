@@ -301,15 +301,12 @@ class VerificationMixin:
             async with maker() as s:
                 project_root, _ = await self._task_cwd(s, task)
                 kind, has_gate = await _status_meta(s, task)
-                base_branch = (
-                    await s.execute(
-                        sa.text(
-                            "SELECT p.base_branch FROM project p "
-                            "JOIN task t ON t.project_id = p.id WHERE t.id = :t"
-                        ),
-                        {"t": str(task.id)},
-                    )
-                ).scalar_one_or_none() or "main"
+                # скоуп проверок — дельта от родителя (ветка истории или база),
+                # иначе задача истории «видела» в своей дельте работу соседей
+                from usecase.task.git_refs import task_git_refs
+
+                refs = await task_git_refs(s, task)
+                base_branch = refs.parent if refs else "main"
                 from usecase.task.verify_stamp import CHECKS_STAMP_KIND, active_stamp
 
                 stamp = await active_stamp(s, task.id, CHECKS_STAMP_KIND)

@@ -32,7 +32,8 @@ def _git_repo(tmp_path, origin: str | None = None):
 
 async def test_migration_adds_worktree_behavior_to_working_statuses(session, actor_id):
     """0024: у common_task/bug все рабочие статусы получили ensure_worktree;
-    story не расширялась (её досье живёт в главном checkout)."""
+    0036: у истории — статусы ПСИ (код истории живёт в её ветке), кроме
+    изолированной ревизии psi_review."""
     rows = (
         await session.execute(
             sa.text(
@@ -49,18 +50,22 @@ async def test_migration_adds_worktree_behavior_to_working_statuses(session, act
         if type_key in ("common_task", "bug"):
             assert "ensure_worktree" in (behaviors or []), f"{type_key}/{status_key}"
     story_review = (
-        await session.execute(
-            sa.text(
-                "SELECT count(*) FROM flow_status fs "
-                "JOIN flow_version fv ON fv.id = fs.flow_version_id "
-                "JOIN task_type tt ON tt.id = fv.task_type_id "
-                "WHERE fv.is_current AND tt.key = 'story' "
-                "AND fs.status_key IN ('qa_ready', 'psi_review') "
-                "AND fs.behaviors @> '[\"ensure_worktree\"]'::jsonb"
+        (
+            await session.execute(
+                sa.text(
+                    "SELECT fs.status_key FROM flow_status fs "
+                    "JOIN flow_version fv ON fv.id = fs.flow_version_id "
+                    "JOIN task_type tt ON tt.id = fv.task_type_id "
+                    "WHERE fv.is_current AND tt.key = 'story' "
+                    "AND fs.behaviors @> '[\"ensure_worktree\"]'::jsonb"
+                )
             )
         )
-    ).scalar_one()
-    assert story_review == 0, "story не тронута миграцией"
+        .scalars()
+        .all()
+    )
+    assert {"qa_ready", "in_testing"} <= set(story_review)
+    assert "psi_review" not in story_review, "ревизия «на дурака» без кода"
 
 
 async def test_common_task_gets_branch_and_worktree_before_dev(_test_db, tmp_path, actor_id):

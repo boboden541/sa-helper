@@ -280,34 +280,72 @@ async def test_fast_path_requires_green_batch(_test_db, repo):
         assert refreshed.status_key == "in_testing"
 
 
-async def test_merge_deferred_then_queue_applies_done(_test_db, repo):
+async def test_standalone_stamp_done_needs_no_merge(_test_db, repo):
+    """Одиночная задача (политика веток 24.12.2026): печать QA ведёт в done без
+    слияния — в main вливает человек через PR, грязный checkout не задерживает."""
     _branch_commit(repo, "AH-ST", "feature.py", "x = 1", "work")
-    maker, task_id, _agent, _code = await _stamp_task(_test_db, repo, "in_testing")
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=repo, check=True, capture_output=True)
+    maker, _task_id, _agent, _code = await _stamp_task(_test_db, repo, "in_testing")
     async with maker() as s:
+        await mint_stamp(s, await _task_by_code(s, "AH-ST"), "qa")
+        await s.commit()
+    (repo / "README.md").write_text("dirty\n", encoding="utf-8")
+    daemon = Daemon(maker, runner=None)
+    async with maker() as s:
+        moved = await daemon._tick_stamp_fast_path(s)
+        await s.commit()
+        assert moved == 1
+        refreshed = await _task_by_code(s, "AH-ST")
+        assert refreshed.status_key == "done"
+        assert refreshed.merge_pending_since is None
+    count = subprocess.run(
+        ["git", "rev-list", "--count", "main"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert count == "1", "main не двигался"
+
+
+async def test_story_child_merge_deferred_then_queue_applies_done(_test_db, repo):
+    """Задача истории вливается в ветку истории: грязная копия истории
+    откладывает слияние (прогон не сгорает), очередь демона применяет done."""
+    from infrastructure.git.worktree import ensure_task_worktree
+
+    _branch_commit(repo, "AH-ST", "feature.py", "x = 1", "work")
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=repo, check=True, capture_output=True)
+    maker, _task_id, _agent, _code = await _stamp_task(_test_db, repo, "in_testing")
+    async with maker() as s:
+        await s.execute(
+            sa.text(
+                "INSERT INTO task (id, project_id, code, task_type_id, title, description_md, "
+                "status_key, flow_version_id, priority, author_id) "
+                "SELECT gen_random_uuid(), p.id, 'AH-SS', t.id, 'Т', '', 'in_progress', fv.id, "
+                "'medium', u.id FROM project p, task_type t, flow_version fv, \"user\" u "
+                "WHERE p.mnemonic='AH' AND t.key='story' AND fv.task_type_id = t.id "
+                "AND fv.is_current AND u.name = 'Алексей' LIMIT 1"
+            )
+        )
+        story = await _task_by_code(s, "AH-SS")
         task = await _task_by_code(s, "AH-ST")
+        task.story_id = story.id
         await mint_stamp(s, task, "qa")
         await s.commit()
+    swt = await ensure_task_worktree(str(repo), "AH-SS", "main", branch="story/AH-SS")
+    (swt / "README.md").write_text("dirty\n", encoding="utf-8")
     daemon = Daemon(maker, runner=None)
-    # грязный основной checkout: merge невозможен — печать откладывает слияние,
-    # статус и прогон не страдают
-    (repo / "README.md").write_text("dirty\n", encoding="utf-8")
     async with maker() as s:
-        task = await _task_by_code(s, "AH-ST")
         moved = await daemon._tick_stamp_fast_path(s)
         await s.commit()
         assert moved == 0
         refreshed = await _task_by_code(s, "AH-ST")
         assert refreshed.status_key == "in_testing"
         assert refreshed.merge_pending_since is not None
-    # checkout чист: очередь демона применяет слияние и done
-    subprocess.run(["git", "checkout", "--", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "--", "."], cwd=swt, check=True, capture_output=True)
     async with maker() as s:
-        task = await _task_by_code(s, "AH-ST")
         merged = await daemon._tick_merge_queue(s)
         assert merged == 1
         refreshed = await _task_by_code(s, "AH-ST")
         assert refreshed.status_key == "done"
         assert refreshed.merge_pending_since is None
+    assert (swt / "feature.py").exists(), "задача влита в ветку истории"
 
 
 async def _task_by_code(s, code: str):

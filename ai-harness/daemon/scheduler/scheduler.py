@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from daemon.bridge import sync_bridge
 from daemon.config import load_daemon_settings
+from daemon.scheduler.branch_flow import BranchFlowMixin
 from daemon.scheduler.handoff import HandoffMixin
 from daemon.scheduler.helpers import (
     _chronicle,
@@ -55,6 +56,7 @@ class Daemon(
     LaunchMixin,
     RunMixin,
     SupportMixin,
+    BranchFlowMixin,
     ReportMixin,
     StackOpsMixin,
     VerificationMixin,

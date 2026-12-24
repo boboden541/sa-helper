@@ -106,6 +106,33 @@ async def build_task_card(session: AsyncSession, code: str, actor: User) -> Task
     ).scalar_one_or_none()
     branch = tb_row.branch_name if tb_row else None
     repo_url = await origin_web_url(session, task.project_id, task.repo_path)
+    # политика веток 24.12.2026: задача истории вливается в ветку истории;
+    # история и одиночная задача в «Готово» ждут PR человека в базовую ветку
+    branch_parent = None
+    pr_url = None
+    if branch:
+        from urllib.parse import quote
+
+        from repository.models import Project
+
+        from usecase.task.git_refs import branch_names, stored_branch
+
+        names = await branch_names(session, task)
+        # родитель — только реально заведённая ветка истории: старые задачи,
+        # влитые в main до политики, не получают вымышленного родителя
+        if names.story_branch:
+            branch_parent = await stored_branch(session, task.story_id)
+        # merge_commit есть — ветку уже влили (старая схема): PR не нужен
+        pr_ready = not names.story_branch and not tb_row.merge_commit
+        if repo_url and pr_ready and task.status_key == "done":
+            base = (
+                await session.execute(
+                    sa.select(Project.base_branch).where(Project.id == task.project_id)
+                )
+            ).scalar_one_or_none() or "main"
+            pr_url = (
+                f"{repo_url}/compare/{quote(base, safe='/')}...{quote(branch, safe='/')}?expand=1"
+            )
 
     from api.controllers.journal.verification import card_verification
 
@@ -133,6 +160,8 @@ async def build_task_card(session: AsyncSession, code: str, actor: User) -> Task
         dossierPath=task.dossier_path,
         repoUrl=repo_url,
         branch=branch,
+        branchParent=branch_parent,
+        prUrl=pr_url,
         tokensUsed=tokens_used,
         tokensInput=tokens_in,
         tokensOutput=tokens_out,

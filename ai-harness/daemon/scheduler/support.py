@@ -12,72 +12,10 @@ import json
 from pathlib import Path
 
 import sqlalchemy as sa
-from domain.model.enums import GIT_TASK_TYPES
-from repository.models import TaskBranch, TaskRun
+from repository.models import TaskRun
 
 
 class SupportMixin:
-    async def _ensure_worktree(self, session, task):
-        # ФНР-16: worktree — поведение статуса (ensure_worktree), не ключ
-        from domain.flow.behaviors import ENSURE_WORKTREE, has_behavior
-        from repository.models import Project
-
-        if not await has_behavior(session, task, ENSURE_WORKTREE):
-            return None
-        type_key = (
-            await session.execute(
-                sa.text("SELECT key FROM task_type WHERE id = :i"), {"i": str(task.task_type_id)}
-            )
-        ).scalar_one()
-        if type_key not in GIT_TASK_TYPES:
-            return None
-        project = await session.get(Project, task.project_id)
-
-        # ФТ-FNR15-09, сценарий А: корень-контейнер (не git) без repo_path —
-        # ветки/worktree не заводим, прогон работает в корне
-        from infrastructure.paths import host_to_container
-
-        if not project.path:
-            return None
-        if not task.repo_path and not (Path(host_to_container(project.path)) / ".git").exists():
-            return None
-
-        from infrastructure.git.worktree import ensure_task_worktree
-
-        wt = await ensure_task_worktree(
-            project.path, task.code, project.base_branch, repo_path=task.repo_path
-        )
-        await self._upsert_task_branch(session, project, task, wt_path=str(wt))
-        return wt
-
-    async def _upsert_task_branch(self, session, project, task, wt_path: str | None = None) -> None:
-        """Writer строки task_branch (ФТ-FNR14-03): в живом потоке строку не
-        писал никто — только legacy-миграция, поэтому «story git delta» всю
-        дорогу был мёртв (анализ 06.11.2026). Пишем при создании worktree и
-        добиваем при слиянии; idempotent по uq task_branch.task_id."""
-        from infrastructure.git.worktree import worktree_path_for
-        from infrastructure.paths import host_to_container
-
-        if task.repo_path:
-            root = host_to_container(str(Path(project.path) / task.repo_path))
-        else:
-            root = host_to_container(project.path)
-        path = wt_path or str(worktree_path_for(root, task.code))
-        tb = (
-            await session.execute(sa.select(TaskBranch).where(TaskBranch.task_id == task.id))
-        ).scalar_one_or_none()
-        if tb is None:
-            session.add(
-                TaskBranch(
-                    task_id=task.id,
-                    branch_name=f"task/{task.code}",
-                    worktree_path=path[:500],
-                )
-            )
-        elif tb.worktree_path != path[:500]:
-            tb.worktree_path = path[:500]
-        # коммит делает вызывающий (тиковая транзакция/merge-блок уже с ним)
-
     async def _verify_stand(self, run_session, task) -> None:
         """Телеметрия стенда (ФТ-FNR14-05): перед стартом прогона демон опрашивает
         сервисы манифеста .harness/stand.json → task.stand_verified_at /

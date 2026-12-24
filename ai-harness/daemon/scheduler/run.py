@@ -17,7 +17,6 @@ from daemon.scheduler.handoff import handoff_document_block, last_interrupt_run_
 from daemon.scheduler.helpers import (
     GATE_RETRY_CODES,
     HANDOFF_OUTCOMES,
-    _chronicle,
     acceptance_work_timeout,
     active_run_id,
     git_diff_stat_summary,
@@ -130,68 +129,24 @@ class RunMixin:
                     or None
                 )
                 # cwd прогона: worktree этапа разработки, иначе целевой репозиторий
-                # (мультирепозиторий: task.repo_path, как в merge_task_branch) —
-                # агент не должен блуждать по /app контейнера в поисках кода
-                proj_row = (
+                # (мультирепозиторий: task.repo_path) — агент не должен блуждать
+                # по /app контейнера в поисках кода
+                project_path = (
                     await session.execute(
-                        sa.text("SELECT path, base_branch FROM project WHERE id = :i"),
+                        sa.text("SELECT path FROM project WHERE id = :i"),
                         {"i": str(task.project_id)},
                     )
-                ).first()
-                project_path = proj_row[0] if proj_row else None
-                base_branch = (proj_row[1] if proj_row else None) or "main"
+                ).scalar_one_or_none()
                 root = task_repo_root(project_path, task.repo_path)
-                # свежий код (решение владельца 11.12.2026): перед прогоном
-                # базовая ветка сливается В ветку задачи — ревьюер и тестировщик
-                # работают с актуальным main, а не со срезом на момент старта
-                # задачи. Конфликт слияния разрешает сам агент (блок в контексте
-                # ниже); грязная копия не трогается — в ней незакоммиченный след.
-                from infrastructure.git.worktree import sync_task_branch
-
                 from daemon.scheduler.verification import _status_meta
 
                 kind, has_gate = await _status_meta(session, task)
-                sync_conflict: list[str] = []
-                if worktree and project_path and kind in ("work", "review", "acceptance"):
-                    sync = await sync_task_branch(
-                        host_to_container(str(project_path)),
-                        task.code,
-                        base_branch,
-                        task.repo_path,
-                    )
-                    if sync.get("synced"):
-                        session.add(
-                            _chronicle(
-                                task.id,
-                                "auto",
-                                f"Ветка задачи синхронизирована с «{base_branch}» "
-                                f"(auto-sync, {str(sync.get('commit'))[:10]})",
-                            )
-                        )
-                    elif sync.get("reason") == "conflict":
-                        sync_conflict = sync.get("files") or []
-                        session.add(
-                            _chronicle(
-                                task.id,
-                                "auto",
-                                f"Догон «{base_branch}» в ветку задачи: конфликт — "
-                                f"разрешение передано агенту "
-                                f"({', '.join(sync_conflict[:5]) or 'файлы недоступны'})",
-                            )
-                        )
-                    elif sync.get("reason") == "dirty":
-                        # видимая причина пропуска: раньше тихий пропуск
-                        # отключал автодогон незаметно (AH-301, 14.12.2026)
-                        session.add(
-                            _chronicle(
-                                task.id,
-                                "auto",
-                                f"Догон «{base_branch}» пропущен: незакоммиченные "
-                                f"изменения копии пересекаются с {base_branch} — "
-                                f"сливание отклонил git (в ветке останется устаревший "
-                                f"срез, конфликт возможен при слиянии в main)",
-                            )
-                        )
+                # свежий код (решение владельца 11.12.2026): перед прогоном
+                # родительская ветка (ветка истории или базовая) сливается В
+                # ветку задачи; конфликт разрешает сам агент (блок в контексте)
+                parent_branch, sync_conflict = await self._sync_before_run(
+                    session, task, worktree, kind
+                )
                 # resume: прошлый прогон той же задачи оборвался лимитом ходов
                 # или таймаутом — продолжаем его SDK-сессию (наработка в разговоре
                 # сохраняется; бюджет ходов у запроса свой, лестница ретраев
@@ -231,7 +186,7 @@ class RunMixin:
                 if mig_prev:
                     diff_stat = await git_diff_stat_summary(
                         str(worktree) if worktree else (host_to_container(root) if root else None),
-                        base_branch,
+                        parent_branch,
                     )
                     if diff_stat:
                         base_ctx += (
@@ -280,13 +235,13 @@ class RunMixin:
                         base_ctx = base_ctx + "\n\n" + denied_block
                 if sync_conflict:
                     base_ctx += (
-                        "\n\n## Синхронизация ветки с основной — конфликт (важно)\n"
-                        f"Перед прогоном демон не смог слить «{base_branch}» в ветку "
+                        "\n\n## Синхронизация ветки с родительской — конфликт (важно)\n"
+                        f"Перед прогоном демон не смог слить «{parent_branch}» в ветку "
                         f"задачи — конфликт в файлах: "
                         f"{', '.join(sync_conflict) or '(список недоступен)'}.\n"
                         "Разреши конфликт сам и продолжай работу этапа на объединённом "
-                        "коде: `git merge main`, устрани маркеры `<<<<<<<` (ЧУЖИЕ секции "
-                        "из main не выбрасывай — объединяй обе стороны), `git add`, "
+                        f"коде: `git merge {parent_branch}`, устрани маркеры `<<<<<<<` "
+                        "(ЧУЖИЕ секции не выбрасывай — объединяй обе стороны), `git add`, "
                         "`git commit` с осмысленным сообщением."
                     )
 
@@ -338,7 +293,7 @@ class RunMixin:
                         resume_plan,
                         denied_block=denied_block,
                         sync_conflict=sync_conflict,
-                        base_branch=base_branch,
+                        base_branch=parent_branch,
                     )
                     if resume_plan
                     else None
@@ -431,7 +386,7 @@ class RunMixin:
                     kind,
                     cfg,
                     has_gate,
-                    base_branch=base_branch,
+                    base_branch=parent_branch,
                 )
                 # создание подзадач истории по ходу работы (AH-196): инструмент
                 # «harness» подключается раннером только при непустом колбэке

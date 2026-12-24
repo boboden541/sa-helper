@@ -1,0 +1,279 @@
+"""Ветки задач по релизной политике 24.12.2026 (infrastructure/git/branches.py):
+рабочие копии, догон родителя перед прогоном, слияние перед done. Агент
+никогда не пишет в базовую ветку: задача истории вливается в ветку истории,
+история и одиночная задача ждут PR человека.
+
+Миксин BranchFlowMixin подключается в Daemon (core).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import sqlalchemy as sa
+from domain.model.enums import GIT_TASK_TYPES
+from infrastructure.paths import host_to_container, task_repo_root
+from repository.models import Project, Task, TaskBranch
+
+from daemon.scheduler.helpers import _chronicle, log
+
+
+class BranchFlowMixin:
+    async def _ensure_worktree(self, session, task):
+        """worktree — поведение статуса (ensure_worktree, ФНР-16). Задача
+        истории ответвляется от ветки истории (рабочая копия истории
+        заводится здесь же), история и одиночная задача — от базовой ссылки."""
+        from domain.flow.behaviors import ENSURE_WORKTREE, has_behavior
+        from infrastructure.git.branches import branch_exists
+        from infrastructure.git.worktree import ensure_task_worktree
+        from usecase.task.git_refs import task_git_refs
+
+        if not await has_behavior(session, task, ENSURE_WORKTREE):
+            return None
+        type_key = (
+            await session.execute(
+                sa.text("SELECT key FROM task_type WHERE id = :i"), {"i": str(task.task_type_id)}
+            )
+        ).scalar_one()
+        if type_key not in GIT_TASK_TYPES:
+            return None
+        project = await session.get(Project, task.project_id)
+        # ФТ-FNR15-09, сценарий А: корень-контейнер (не git) без repo_path —
+        # ветки/worktree не заводим, прогон работает в корне
+        if not project.path:
+            return None
+        if not task.repo_path and not (Path(host_to_container(project.path)) / ".git").exists():
+            return None
+        refs = await task_git_refs(session, task, fetch=True)
+        if refs is None:
+            return None
+        if type_key == "story":
+            # ветка истории появляется с первой дочерней задачей; история
+            # без кода проходит ПСИ в корне, как раньше
+            if not await branch_exists(Path(refs.root), refs.branch):
+                return None
+            wt = await ensure_task_worktree(
+                project.path, task.code, refs.base, repo_path=task.repo_path, branch=refs.branch
+            )
+            await self._upsert_task_branch(session, project, task, str(wt), refs.branch)
+            return wt
+        if refs.story_code and refs.story_branch:
+            story = await session.get(Task, task.story_id)
+            swt = await ensure_task_worktree(
+                project.path,
+                story.code,
+                refs.base,
+                repo_path=task.repo_path,
+                branch=refs.story_branch,
+            )
+            await self._upsert_task_branch(session, project, story, str(swt), refs.story_branch)
+        wt = await ensure_task_worktree(
+            project.path, task.code, refs.parent, repo_path=task.repo_path, branch=refs.branch
+        )
+        await self._upsert_task_branch(session, project, task, str(wt), refs.branch)
+        return wt
+
+    async def _upsert_task_branch(
+        self, session, project, task, wt_path: str | None = None, branch: str | None = None
+    ) -> None:
+        """Writer строки task_branch (ФТ-FNR14-03): пишем при создании worktree
+        и добиваем при слиянии; idempotent по uq task_branch.task_id. Имя
+        ветки фиксируется первой записью и дальше не меняется."""
+        from infrastructure.git.worktree import worktree_path_for
+
+        root = host_to_container(task_repo_root(project.path, task.repo_path))
+        path = (wt_path or str(worktree_path_for(root, task.code)))[:500]
+        tb = (
+            await session.execute(sa.select(TaskBranch).where(TaskBranch.task_id == task.id))
+        ).scalar_one_or_none()
+        if tb is None:
+            session.add(
+                TaskBranch(
+                    task_id=task.id,
+                    branch_name=(branch or f"task/{task.code}")[:64],
+                    worktree_path=path,
+                )
+            )
+        elif tb.worktree_path != path:
+            tb.worktree_path = path
+        # коммит делает вызывающий (тиковая транзакция/merge-блок уже с ним)
+
+    async def _sync_before_run(self, session, task, worktree, kind) -> tuple[str, list[str]]:
+        """Догон родителя перед прогоном (решение владельца 11.12.2026): задача
+        истории — сперва базовая ссылка → ветка истории (в её рабочей копии),
+        затем ветка истории → ветка задачи; остальные — база → своя ветка.
+        Возвращает (родительская ссылка, конфликтные файлы для агента)."""
+        from infrastructure.git.worktree import sync_task_branch
+        from usecase.task.git_refs import task_git_refs
+
+        project = await session.get(Project, task.project_id)
+        refs = await task_git_refs(session, task) if project and project.path else None
+        parent = refs.parent if refs else ((project.base_branch if project else None) or "main")
+        if not (worktree and refs and kind in ("work", "review", "acceptance")):
+            return parent, []
+        proj = host_to_container(project.path)
+        if refs.story_code and refs.story_branch:
+            st = await sync_task_branch(
+                proj, refs.story_code, refs.base, task.repo_path, branch=refs.story_branch
+            )
+            if st.get("synced"):
+                session.add(
+                    _chronicle(
+                        task.story_id,
+                        "auto",
+                        f"Ветка истории догнала «{refs.base}» "
+                        f"(auto-sync, {str(st.get('commit'))[:10]})",
+                    )
+                )
+            elif st.get("reason") in ("conflict", "dirty"):
+                session.add(
+                    _chronicle(
+                        task.id,
+                        "auto",
+                        f"Догон «{refs.base}» в ветку истории {refs.story_branch} не выполнен "
+                        f"({st.get('reason')}) — задача работает на текущей ветке истории, "
+                        "конфликт с базовой разрешает этап ПСИ истории",
+                    )
+                )
+        sync = await sync_task_branch(proj, task.code, parent, task.repo_path, branch=refs.branch)
+        conflict: list[str] = []
+        if sync.get("synced"):
+            session.add(
+                _chronicle(
+                    task.id,
+                    "auto",
+                    f"Ветка задачи синхронизирована с «{parent}» "
+                    f"(auto-sync, {str(sync.get('commit'))[:10]})",
+                )
+            )
+        elif sync.get("reason") == "conflict":
+            conflict = sync.get("files") or []
+            session.add(
+                _chronicle(
+                    task.id,
+                    "auto",
+                    f"Догон «{parent}» в ветку задачи: конфликт — разрешение передано агенту "
+                    f"({', '.join(conflict[:5]) or 'файлы недоступны'})",
+                )
+            )
+        elif sync.get("reason") == "dirty":
+            # видимая причина пропуска: раньше тихий пропуск отключал
+            # автодогон незаметно (AH-301, 14.12.2026)
+            session.add(
+                _chronicle(
+                    task.id,
+                    "auto",
+                    f"Догон «{parent}» пропущен: незакоммиченные изменения копии "
+                    f"пересекаются с {parent} — слияние отклонил git (в ветке останется "
+                    "устаревший срез, конфликт возможен при слиянии)",
+                )
+            )
+        return parent, conflict
+
+    async def _merge_before_done(self, session, task) -> None:
+        """Перед done (ФТ-ah-37, политика 24.12.2026): задача истории вливается
+        в ветку истории; история и одиночная задача не вливаются никуда —
+        ветка готова к PR, в базовую вливает человек. GitError (конфликт,
+        грязная копия истории) уходит вызывающему — очередь отложенных слияний."""
+        from infrastructure.git.branches import branch_exists
+        from infrastructure.git.worktree import cleanup_task_worktree
+        from usecase.task.git_refs import task_git_refs
+
+        project = await session.get(Project, task.project_id)
+        if not project.path:
+            return  # seed-задачи тестов без проекта-пути: слияния нет по определению
+        # ФТ-FNR15-09, сценарий А: корень проекта — контейнер репозиториев (не git)
+        if not task.repo_path and not (Path(host_to_container(project.path)) / ".git").exists():
+            session.add(
+                _chronicle(
+                    task.id,
+                    "agent",
+                    "Слияние не требуется: корень проекта не git-репозиторий "
+                    "(документация и задачи без repo_path живут без веток)",
+                )
+            )
+            await session.commit()
+            return
+        refs = await task_git_refs(session, task)
+        if refs is None or not await branch_exists(Path(refs.root), refs.branch):
+            session.add(
+                _chronicle(
+                    task.id,
+                    "agent",
+                    f"Слияние не требуется: репозиторий {task.repo_path} не git"
+                    if refs is None
+                    else "Слияние не требуется: у задачи нет ветки — работа в основной ветке",
+                )
+            )
+            await session.commit()
+            return
+        if refs.story_code and refs.story_branch:
+            await self._merge_into_story(session, project, task, refs)
+        else:
+            await self._mark_pr_ready(session, project, task, refs)
+        # уборка: чистый worktree больше не нужен (ветка сохраняется)
+        try:
+            await cleanup_task_worktree(
+                host_to_container(project.path), task.code, repo_path=task.repo_path
+            )
+        except Exception:  # noqa: BLE001 - неуспешная уборка не роняет переход
+            log.info("worktree cleanup skipped for %s", task.code, exc_info=True)
+
+    async def _branch_row(self, session, project, task, branch: str) -> TaskBranch:
+        await self._upsert_task_branch(session, project, task, branch=branch)
+        return (
+            await session.execute(sa.select(TaskBranch).where(TaskBranch.task_id == task.id))
+        ).scalar_one()
+
+    async def _merge_into_story(self, session, project, task, refs) -> None:
+        from infrastructure.git.worktree import ensure_task_worktree, merge_into_branch
+
+        story = await session.get(Task, task.story_id)
+        await ensure_task_worktree(
+            project.path, story.code, refs.base, repo_path=task.repo_path, branch=refs.story_branch
+        )
+        git_info = await merge_into_branch(
+            host_to_container(project.path),
+            task.code,
+            refs.story_branch,
+            story.code,
+            repo_path=task.repo_path,
+            keep_paths=[story.psi_path or "", ".harness"],
+        )
+        tb = await self._branch_row(session, project, task, refs.branch)
+        tb.head_commit = git_info.get("head_commit") or tb.head_commit
+        tb.diff_stats = git_info.get("diff_stats") or tb.diff_stats
+        merge_commit = git_info.get("merge_commit")
+        # None = «уже смёржено» — метаданные прошлого слияния не перезаписываем
+        if merge_commit:
+            tb.merge_commit = merge_commit
+            tb.merged_at = sa.func.now()
+            session.add(
+                _chronicle(
+                    task.id,
+                    "agent",
+                    f"Ветка {refs.branch} влита в ветку истории {refs.story_branch} "
+                    f"({str(merge_commit)[:10]}); в базовую ветку историю вливает человек через PR",
+                )
+            )
+        await session.commit()
+
+    async def _mark_pr_ready(self, session, project, task, refs) -> None:
+        from infrastructure.git.branches import branch_summary
+
+        summary = await branch_summary(Path(refs.root), refs.branch, refs.base)
+        tb = await self._branch_row(session, project, task, refs.branch)
+        tb.head_commit = summary.head_commit or tb.head_commit
+        if summary.diff_stat:
+            tb.diff_stats = {"stat": summary.diff_stat}
+        base_name = project.base_branch or "main"
+        session.add(
+            _chronicle(
+                task.id,
+                "agent",
+                f"Ветка {refs.branch} готова к PR в {base_name}: коммитов поверх {refs.base} — "
+                f"{summary.ahead}. В {base_name} вливает человек: "
+                f"git push -u origin {refs.branch} → Pull Request",
+            )
+        )
+        await session.commit()

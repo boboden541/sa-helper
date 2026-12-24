@@ -67,6 +67,8 @@ export interface TaskCard {
   dossierPath?: string | null
   repoUrl?: string | null
   branch?: string | null
+  branchParent?: string | null
+  prUrl?: string | null
   tags?: string[]
   agent?: { name: string } | null
   tokensUsed?: number

@@ -6,8 +6,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import sqlalchemy as sa
 from repository.models import Project, Task
 
@@ -709,83 +707,6 @@ class ReportMixin:
                     )
                 )
             await s.commit()
-
-    async def _merge_before_done(self, session, task) -> None:
-        """Слияние перед done (ФТ-ah-37). GitError (конфликт, грязная копия)
-        уходит вызывающему — тот блокирует задачу MERGE_FAILED вместо сжигания
-        попытки на ретрай-лестнице."""
-        from infrastructure.git.worktree import merge_task_branch
-        from infrastructure.paths import host_to_container
-        from repository.models import Project
-
-        project = await session.get(Project, task.project_id)
-        # ФТ-FNR15-09, сценарий А: корень проекта — контейнер репозиториев (не git).
-        # Для задачи без собственного repo_path сливать нечего — пропускаем слияние
-        # без отказа перехода (раньше «не репозиторий» маскировалось под «копия
-        # не чиста» и сжигало попытки; VITRINA-1 06.11.2026)
-        if not project.path:
-            # seed-задачи тестов без проекта-пути: слияния нет по определению
-            return
-        if not task.repo_path and not (Path(host_to_container(project.path)) / ".git").exists():
-            session.add(
-                _chronicle(
-                    task.id,
-                    "agent",
-                    "Слияние не требуется: корень проекта не git-репозиторий "
-                    "(документация и задачи без repo_path живут без веток)",
-                )
-            )
-            await session.commit()
-            return
-        # путь проекта в БД хранится как на хосте; git-операции идут в контейнере
-        git_info = await merge_task_branch(
-            host_to_container(project.path),
-            task.code,
-            project.base_branch,
-            repo_path=task.repo_path,
-            # ФТ-FNR15-09, сценарий Б: документация конвейера не блокирует слияние
-            keep_paths=[task.psi_path or "", ".harness"],
-        )
-        if git_info.get("skipped") == "no_branch":
-            # ветки нет: разработка велась в основной ветке (общий checkout) —
-            # раньше это падало «not something we can merge» и повторяло этап
-            session.add(
-                _chronicle(
-                    task.id,
-                    "agent",
-                    "Слияние не требуется: у задачи нет ветки task/ — работа в основной ветке",
-                )
-            )
-            await session.commit()
-            return
-        if git_info:
-            # строка task_branch обязана существовать: раньше строку
-            # создавала только legacy-миграция (анализ 06.11 — «story git
-            # delta» была мёртва); теперь upsert и при слиянии
-            await self._upsert_task_branch(session, project, task)
-            from repository.models import TaskBranch
-
-            tb = (
-                await session.execute(sa.select(TaskBranch).where(TaskBranch.task_id == task.id))
-            ).scalar_one()
-            tb.head_commit = git_info.get("head_commit") or tb.head_commit
-            tb.diff_stats = git_info.get("diff_stats") or tb.diff_stats
-            merge_commit = git_info.get("merge_commit")
-            # None = «уже смёржено» — метаданные прошлого слияния не
-            # перезаписываем (иначе приходил чужой HEAD базы)
-            if merge_commit:
-                tb.merge_commit = merge_commit
-                tb.merged_at = sa.func.now()
-            await session.commit()
-        # уборка: чистый worktree после слияния больше не нужен (ветка сохраняется)
-        try:
-            from infrastructure.git.worktree import cleanup_task_worktree
-
-            await cleanup_task_worktree(
-                host_to_container(project.path), task.code, repo_path=task.repo_path
-            )
-        except Exception:  # noqa: BLE001 - неуспешная уборка не роняет переход
-            log.info("worktree cleanup skipped for %s", task.code, exc_info=True)
 
     async def _mint_stamp_safe(self, session, task, kind: str) -> None:
         """Печать верификации (концепт «печать» 13.12): зачёт привязывается к

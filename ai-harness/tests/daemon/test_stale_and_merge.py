@@ -9,7 +9,6 @@ task/<код> валило слияние «not something we can merge» и сж
 from __future__ import annotations
 
 import subprocess
-from pathlib import Path
 
 import sqlalchemy as sa
 from repository.models import (
@@ -154,12 +153,15 @@ def _mk_conflict_repo(tmp_path, branch: str):
 
 
 async def test_merge_conflict_hands_over_to_agent(_test_db, tmp_path):
-    """Конфликт слияния перед done — отложенное слияние (концепт «печать»
-    13.12): VERIFIED-отчёт принят, прогон УСПЕШЕН (работа этапа и попытка не
-    сгорают), merge_pending ставится — очередь демона ретраит каждый тик;
-    затянувшееся ожидание уведомляет человека; после разрешения конфликта
-    очередь применяет done."""
+    """Конфликт слияния задачи истории в ветку истории перед done — отложенное
+    слияние (концепт «печать» 13.12, политика веток 24.12): VERIFIED-отчёт
+    принят, прогон УСПЕШЕН, merge_pending ставится — очередь демона ретраит
+    каждый тик; затянувшееся ожидание уведомляет человека; после разрешения
+    конфликта в копии истории очередь применяет done."""
+    from infrastructure.git.worktree import ensure_task_worktree
+
     agent_id, code = await _ready_task(_test_db, status="in_testing")
+    story_code = code.split("-")[0] + "-990"
     maker = _maker(_test_db)
     daemon = Daemon(maker, runner=None)
     repo = _mk_conflict_repo(tmp_path, f"task/{code}")
@@ -167,6 +169,19 @@ async def test_merge_conflict_hands_over_to_agent(_test_db, tmp_path):
         task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
         project = await s.get(Project, task.project_id)
         project.path = str(repo)
+        await s.execute(
+            sa.text(
+                "INSERT INTO task (id, project_id, code, task_type_id, title, description_md, "
+                "status_key, flow_version_id, priority, author_id) "
+                "SELECT gen_random_uuid(), t.project_id, :sc, tt.id, 'Т', '', 'in_progress', "
+                "fv.id, 'medium', t.author_id FROM task t, task_type tt, flow_version fv "
+                "WHERE t.code = :c AND tt.key = 'story' AND fv.task_type_id = tt.id "
+                "AND fv.is_current LIMIT 1"
+            ),
+            {"sc": story_code, "c": code},
+        )
+        story = (await s.execute(sa.select(Task).where(Task.code == story_code))).scalar_one()
+        task.story_id = story.id
         # гасим чеклист-гейт: сцена теста — только отказ слияния
         await s.execute(
             sa.text(
@@ -180,6 +195,10 @@ async def test_merge_conflict_hands_over_to_agent(_test_db, tmp_path):
         from domain.transition.graph import invalidate_cache
 
         invalidate_cache()  # граф закэширован прошлыми тестами процесса
+        # ветка истории растёт от main («main side») — ветка задачи с ней конфликтует
+        swt = await ensure_task_worktree(
+            str(repo), story_code, "main", branch=f"story/{story_code}"
+        )
         run = await _run_row(s, task, agent_id, "in_testing")
         agent = await s.get(User, agent_id)
         report = ar.RunReport(
@@ -213,19 +232,7 @@ async def test_merge_conflict_hands_over_to_agent(_test_db, tmp_path):
             )
         ).scalar_one_or_none()
         assert note and "отложено" in note.lower()
-    # конфликт разрешён (человек): очередь применяет слияние и done
-    async with maker() as s:
-        repo_ = Path(str((await s.get(Project, task.project_id)).path))
-    subprocess.run(["git", "merge", "--abort"], cwd=repo_, capture_output=True)
-    (repo_ / "f.txt").write_text("resolved\n", encoding="utf-8")
-    subprocess.run(["git", "add", "."], cwd=repo_, check=True, capture_output=True)
-    subprocess.run(
-        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "resolve"],
-        cwd=repo_,
-        check=True,
-        capture_output=True,
-    )
-    # -X ours: человек разрешает конфликт в пользу main — merge завершается
+    # конфликт разрешён человеком в копии истории (-X ours — в пользу истории)
     subprocess.run(
         [
             "git",
@@ -239,7 +246,7 @@ async def test_merge_conflict_hands_over_to_agent(_test_db, tmp_path):
             "--no-edit",
             f"task/{code}",
         ],
-        cwd=repo_,
+        cwd=swt,
         check=True,
         capture_output=True,
     )
@@ -249,6 +256,10 @@ async def test_merge_conflict_hands_over_to_agent(_test_db, tmp_path):
         task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
         assert task.status_key == "done"
         assert task.merge_pending_since is None
+    main_log = subprocess.run(
+        ["git", "log", "--format=%s", "main"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout
+    assert "Merge" not in main_log, "main не тронут — в него вливает человек через PR"
 
 
 async def test_merge_without_branch_skips_and_done(_test_db, tmp_path):
