@@ -225,7 +225,7 @@ function PrReady({ branch, url }: { branch: string; url: string }) {
   const cmd = `git push -u origin ${branch}`
   return (
     <span className="pr-ready" style={{ marginLeft: 8 }}>
-      <span className="lbl">Готово к PR</span>
+      <span className="lbl" style={{ marginRight: 6 }}>Готово к PR</span>
       <button className="btn small" title={cmd} onClick={() => {
         void navigator.clipboard.writeText(cmd)
           .then(() => toast('Команда push скопирована', 'ok'))
