@@ -319,6 +319,14 @@ class RunMixin:
                     if resume_plan
                     else None
                 )
+                # стенд и среда пробы — и в дельта-промте продолжения сессии:
+                # иначе продолженная сессия не узнаёт адресов стенда (25.12.2026)
+                if resume_prompt:
+                    for marker in ("\n## Стенд задачи", "\n## Готовая среда пробы"):
+                        idx = base_ctx.find(marker)
+                        if idx >= 0:
+                            end = base_ctx.find("\n## ", idx + len(marker))
+                            resume_prompt += "\n" + base_ctx[idx : end if end > 0 else None]
                 provider = await self._provider_for(session, agent_id)
                 if provider and run_id:
                     # FNR-21 FR-7.3: фиксируем фактическую модель и подключение прогона
