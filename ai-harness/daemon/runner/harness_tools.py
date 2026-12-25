@@ -20,8 +20,13 @@ from domain.verification.command_policy import (
     normalize_command,
 )
 
-from daemon.runner.migration_tools import watermark_hook
-from daemon.runner.tool_truncator import output_truncator_hook
+from daemon.runner.migration_tools import (
+    _migration_allowed,
+    migration_stop_instruction,
+    turn_guard_hook,
+    watermark_hook,
+)
+from daemon.runner.tool_truncator import output_truncator_hook, read_guard_hook
 
 if TYPE_CHECKING:
     from daemon.runner.agent_runner import RunRequest
@@ -63,7 +68,8 @@ def harness_tools_note(req: RunRequest) -> str:
         lines.append(
             "- mcp__harness__save_handoff — капсула передачи свежей сессии (sections: "
             "goal_and_constraints/done_and_verified/next_step/pitfalls_and_dead_ends/"
-            "workspace_state, сумма ≤6000 симв.). Вызывай по сигналу миграции контекста "
+            "workspace_state, сумма ≤6000 симв.; плюс code_map ≤2500 — карта кода "
+            "«файл:строки — что там»). Вызывай по сигналу миграции контекста "
             "или при завершении большого этапа."
         )
     if req.ask_person is not None:
@@ -85,11 +91,14 @@ def harness_tools_note(req: RunRequest) -> str:
     if req.create_tasks is not None:
         lines.append(
             "- mcp__harness__create_tasks — создать подзадачи истории по ходу работы "
-            "(список {title, description_md, priority, type_key, tags}); демон вернёт "
-            "коды — используй их для relations_updates. Теги — до 8 меток на "
-            "подзадачу по правилу Планировщика (needs_e2e — в AC ребёнка есть "
-            "e2e/смок/прогон в среде; ui/backend/db — по затронутому контуру), "
-            "другие лейблы не выдумывай."
+            "(список {title, description_md, priority, type_key, tags, depends_on}); "
+            "демон вернёт коды. description_md — ПОЛНАЯ постановка по шаблону "
+            "decomposer-methodology (разделы: как сейчас/как будет, что сделать, "
+            "контракты, эталон интерфейса для ui, затрагиваемые компоненты, критерии "
+            "приёмки, границы) — неполная вернётся в failed с перечнем недостающего. "
+            "tags: обязателен контур ui|backend|db (+ needs_e2e для e2e в AC). "
+            "depends_on: заголовки соседей этого вызова или коды задач — демон заведёт "
+            "связь «заблокирована до», и автостарт подождёт."
         )
     lines.append(
         "- mcp__harness__verify_claims — ПРОВЕРЬ доказательства (claims) этим "
@@ -111,13 +120,17 @@ def harness_tools_note(req: RunRequest) -> str:
 
 COMMAND_POLICY_NOTE = (
     "# Политика команд\n"
-    "Bash-команды проверяет программа: разрушительные (принудительный push, сброс "
-    "истории, удаление вне проекта) отклоняются; на редкие рискованные (push, "
-    "публикация, привилегии, запросы на недоверенные хосты) хук сам запросит "
-    "согласие человека в карточке задачи — ЗАПУСКАЙ команду и жди ответа хука, "
-    "ask_person для команд НЕ вызывай (чтобы не спрашивать дважды). Если человек "
-    "выбрал «Разрешить всегда» — команда и её варианты уже разрешены. Коммиты, "
-    "тесты, сборка, установка зависимостей, обращения к API стенда — свободно.\n"
+    "Bash-команды проверяет программа. Человека на командах НЕ ждём (владелец не "
+    "дежурит): в своей зоне — досье .harness/plans/<код>/, рабочая копия задачи, "
+    "свой стенд harness-<код>-* — можно всё, включая rm -rf и docker. Разрушительное "
+    "вне зоны, push, живой конвейер (:8000/:8088/:5433, контейнеры ai-harness-*) — "
+    "отказ сразу, без вопроса: выбери путь в своей зоне или опиши нужное действие в "
+    "отчёте. ask_person для команд не вызывай. Коммиты, тесты, сборка, установка "
+    "зависимостей, API стенда задачи — свободно.\n"
+    "# Чтение файлов — адресно\n"
+    "Каждый ход оплачивает весь накопленный контекст: большой файл целиком не читай "
+    "(Read отклонит его с картой файла) — найди место Grep'ом и читай диапазон "
+    "Read(offset, limit). Независимые чтения делай одним ходом (несколько вызовов).\n"
     "# Свой стол — свои операции\n"
     "Трекер конвейера — твой рабочий стол: все записи в него делай MCP-инструментами "
     "(checklist_sync, submit_report, register_psi, create_tasks, resource_register, "
@@ -385,9 +398,20 @@ def _read_artifact_file(req: RunRequest, rel_path: str) -> tuple[str | None, str
     from pathlib import Path
 
     root = Path(str(req.cwd_path or req.worktree_path or ".")).resolve()
-    target = (root / rel_path.strip()).resolve()
-    if root != target and root not in target.parents:
-        return None, f"artifact_file выходит за пределы рабочей копии: {rel_path}"
+    raw = rel_path.strip()
+    target = (root / raw).resolve()
+    # досье задачи — в главной копии (канон «рабочие файлы — в досье»), а
+    # рабочая копия — .harness/worktrees/<код>: прежняя проверка отклоняла
+    # досье как «вне рабочей копии» (AH-387/390 25.12 — отчёты не сдавались)
+    roots = [root]
+    if req.outputs_agent_root:
+        roots.append(Path(str(req.outputs_agent_root)) / ".harness" / "plans" / req.task_code)
+        if not target.is_file():
+            alt = (Path(str(req.outputs_agent_root)) / raw).resolve()
+            if alt.is_file():
+                target = alt
+    if not any(r.resolve() == target or r.resolve() in target.parents for r in roots):
+        return None, f"artifact_file выходит за пределы рабочей копии и досье задачи: {rel_path}"
     if not target.is_file():
         return None, f"artifact_file не найден: {rel_path}"
     try:
@@ -579,11 +603,20 @@ def stop_hook(req: RunRequest):
     остановки (СТ §4.3.2): пока у прогона есть запрос на остановку, ЛЮБОЙ вызов
     инструмента отклоняется с инструкцией и 4 фактами; каждый следующий вызов —
     снова. Канал работает независимо от политики команд. Без запроса, без
-    колбэка или при сбое опроса — {} : ничего не блокируется (fail-open)."""
+    колбэка или при сбое опроса — {} : ничего не блокируется (fail-open).
+    Исключение — стоп-кран окна контекста (turn_state.stop_requested ставит
+    watermark-хук): коммит и капсула разрешены, причина — честная."""
 
     async def hook(input_data, tool_use_id=None, context=None):
         if not await _stop_requested(req):
             return {}
+        if req.turn_state.get("stop_requested"):
+            if _migration_allowed(input_data):
+                return {}
+            instruction = migration_stop_instruction()
+            req.stop_state["instruction"] = instruction
+            await req.emit("stop", text=instruction, data={"cause": "context_window"})
+            return _stop_denial(instruction)
         facts = await _stop_facts_safe(req)
         instruction = stop_instruction(facts)
         req.stop_state["instruction"] = instruction
@@ -606,6 +639,8 @@ def bash_hook(req: RunRequest, policy: dict):
         # инструкцией остановки, вопрос человеку не создаётся. Порядок вызова
         # хуков SDK не гарантирован — опрос здесь свой, а не надежда на stop_hook
         if await _stop_requested(req):
+            if req.turn_state.get("stop_requested") and _migration_allowed(input_data):
+                return {}  # перенос контекста: коммит разрешён
             instruction = req.stop_state.get("instruction")
             if not instruction:
                 instruction = stop_instruction(await _stop_facts_safe(req))
@@ -618,7 +653,16 @@ def bash_hook(req: RunRequest, policy: dict):
             if reason.startswith("auto_mode:"):
                 await req.emit("policy", text=f"auto_mode разрешил: {cmd[:200]} — {reason}")
             return {}
-        if verdict == ASK and req.command_ask is not None:
+        if verdict == ASK and policy.get("no_wait"):
+            # решение владельца 25.12: конвейер не ждёт человека на командах —
+            # синхронный вопрос ночью сжигал попытки (turn_idle) и блокировал
+            # задачи. Рискованное вне своей зоны — отказ с причиной и обходом
+            reason = (
+                f"{reason}; конвейер не ждёт человека на командах — выбери путь в "
+                "своей зоне (досье .harness/plans/<код>, рабочая копия, свой стенд "
+                "harness-<код>) или опиши нужное действие в отчёте"
+            )
+        elif verdict == ASK and req.command_ask is not None:
             await req.emit("policy", text=f"запрос согласия на команду: {cmd[:200]}")
             res = await req.command_ask(cmd)
             if res.get("allow"):
@@ -642,43 +686,6 @@ def bash_hook(req: RunRequest, policy: dict):
                 ),
             }
         }
-
-    return hook
-
-
-def turn_guard_hook(req: RunRequest, threshold: int, soft: int):
-    """Хук PreToolUse на ВСЕ инструменты (matcher ".*"): на пороге (~80 % мягкого
-    лимита) — ОДИН deny с требованием зафиксировать прогресс и вернуть отчёт.
-    Ходы — из счётчика раннера (turn_state["turns"], те же единицы, что у
-    мягкого лимита): прежний счёт вызовов инструментов не доходил до порога
-    раньше лимита, и сессии обрывались без предупреждения (AH-383, 23.12)."""
-
-    async def hook(input_data, tool_use_id=None, context=None):
-        data = input_data if isinstance(input_data, dict) else {}
-        tool_name = str(data.get("tool_name") or "")
-        if tool_name.startswith("mcp__harness__"):
-            return {}  # инструменты конвейера не блокируем: отчёт и проверки — ими
-        state = req.turn_state
-        turns = int(state.get("turns") or 0)
-        if turns >= threshold and not state.get("warned"):
-            state["warned"] = True
-            await req.emit(
-                "system",
-                text=f"предупреждение о лимите ходов: {turns} ходов (мягкий лимит {soft})",
-            )
-            return {
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": (
-                        f"AI-Harness: сессия близка к лимиту ходов ({turns} из {soft}). "
-                        "Зафиксируйте прогресс СЕЙЧАС: запишите находки в досье задачи, "
-                        "закоммитьте работу, закройте выполненные пункты чеклиста и верните "
-                        "итоговый отчёт — на дальнейшие инструменты места почти нет."
-                    ),
-                }
-            }
-        return {}
 
     return hook
 
@@ -741,6 +748,13 @@ def attach_harness(sdk, req: RunRequest, options, fields: set[str]) -> None:
         additions.append(
             matcher_cls(
                 matcher=".*", hooks=[turn_guard_hook(req, threshold, req.soft_turns)], timeout=30
+            )
+        )
+    if int(getattr(req, "read_full_max_lines", 0) or 0) > 0:
+        # B-5.4: адресное чтение — Read большого файла целиком отклоняется
+        additions.append(
+            matcher_cls(
+                matcher="Read", hooks=[read_guard_hook(req, req.read_full_max_lines)], timeout=15
             )
         )
     existing["PreToolUse"] = additions + list(existing.get("PreToolUse", []))

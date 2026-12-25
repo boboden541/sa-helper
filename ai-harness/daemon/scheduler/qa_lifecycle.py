@@ -89,7 +89,138 @@ async def wait_ports_open(
         await asyncio.sleep(3)
 
 
+_STAND_TAGS = ("ui", "backend", "needs_e2e", "e2e")
+_STAND_KINDS = ("work", "review", "acceptance")
+_STAND_KEYS = ("AH_BACKEND_PORT", "AH_POSTGRES_PORT", "AH_PREVIEW_PORT", "POSTGRES_DB")
+
+
+def stand_env_block(code: str, env: dict) -> str:
+    """Секция контекста «Стенд задачи» (решение владельца 25.12.2026)."""
+    be, pg, pv = env.get("AH_BACKEND_PORT"), env.get("AH_POSTGRES_PORT"), env.get("AH_PREVIEW_PORT")
+    return "\n".join(
+        [
+            "\n## Стенд задачи (поднят демоном, твой на всё время задачи)",
+            f"- backend стенда: http://host.docker.internal:{be} (API трекера, копия живой БД)",
+            f"- БД стенда: host.docker.internal:{pg}/{env.get('POSTGRES_DB')} (harness/harness)",
+            f"- превью фронтенда своей ветки: `npm run build && E2E_API_TARGET="
+            f"http://host.docker.internal:{be} E2E_PREVIEW_PORT={pv} npx vite preview "
+            f"--config vite.preview.e2e.mjs &`, затем PLAYWRIGHT_BASE_URL=http://localhost:{pv}",
+            "- на стенде можно ВСЁ: создавать и удалять задачи, публиковать схему, "
+            "править колонки, гонять e2e с мутациями. Пересобрать — "
+            f"`bash scripts/sandbox.sh stand down {code} && "
+            f"bash scripts/sandbox.sh stand up {code}`",
+            "- живой трекер :8000/:8088 — ТОЛЬКО чтение: записи из агентской зоны "
+            "отклоняются (403). Тесты и прокси направляй на стенд",
+            "- уборку стенда делает демон после закрытия задачи",
+        ]
+    )
+
+
 class QaLifecycleMixin:
+    # --- стенд задачи (25.12.2026): до прогона ui/backend-задачи ------------
+
+    async def _ensure_task_stand(self, session: AsyncSession, task, cwd: str | None) -> str | None:
+        """Стенд задачи поднимается один раз (идемпотентно) до прогона этапов
+        работа/ревью/приёмка у задач с тегами ui|backend|needs_e2e. Сбой подъёма
+        прогон не роняет: секции нет — агент работает без стенда."""
+        from domain.flow.behaviors import status_def
+
+        sdef = await status_def(session, task)
+        if sdef is None or sdef.kind not in _STAND_KINDS:
+            return None
+        type_key = (
+            await session.execute(
+                sa.text("SELECT key FROM task_type WHERE id = :t"), {"t": str(task.task_type_id)}
+            )
+        ).scalar_one_or_none()
+        if type_key == "story":
+            return None
+        tagged = (
+            await session.execute(
+                sa.text(
+                    "SELECT count(*) FROM task_tag tt JOIN tag tg ON tg.id = tt.tag_id "
+                    "WHERE tt.task_id = :t AND tg.label = ANY(:lbl)"
+                ),
+                {"t": str(task.id), "lbl": list(_STAND_TAGS)},
+            )
+        ).scalar_one()
+        if not tagged:
+            return None
+        await session.commit()
+        rc, out = await self._run_sandbox_script(["stand", "up", task.code], cwd)
+        if rc != 0:
+            await self._chronicle_lifecycle_note(
+                session, task, f"Стенд задачи не поднялся — агент работает без него: {out[-240:]}"
+            )
+            return None
+        code = task.code.lower().replace("-", "")
+        path = Path(cwd or ".") / "ai-harness" / f".env.stand.{code}"
+        try:
+            env = {}
+            for line in path.read_text(encoding="utf-8").splitlines():
+                key, _, val = line.partition("=")
+                if key.strip() in _STAND_KEYS:
+                    env[key.strip()] = val.strip()
+        except OSError:
+            return None
+        project = f"harness-{code}-stand"
+        await session.execute(
+            sa.text(
+                "INSERT INTO qa_resource (id, run_id, task_id, kind, ref, note) "
+                "VALUES (gen_random_uuid(), NULL, :t, 'stack', :ref, :n) "
+                "ON CONFLICT (kind, ref) DO UPDATE SET task_id = :t, note = :n, "
+                "reaped_at = NULL, reaped_by = NULL"
+            ),
+            {"t": str(task.id), "ref": project, "n": "стенд задачи: живёт до закрытия задачи"},
+        )
+        await session.commit()
+        return stand_env_block(task.code, env)
+
+    async def _reap_closed_task_stands(self, session: AsyncSession) -> int:
+        """Стенды закрытых задач (done/canceled/zaversheno) сносятся демоном."""
+        # стенд — compose-проект «harness-<код>-stand»; уборка по реестру, не по
+        # шаблону имён: незарегистрированное демон не трогает
+        rows = (
+            await session.execute(
+                sa.text(
+                    "SELECT qr.id, qr.ref, t.code FROM qa_resource qr JOIN task t "
+                    "ON t.id = qr.task_id WHERE qr.reaped_at IS NULL AND qr.kind = 'stack' "
+                    "AND qr.ref LIKE 'harness-%-stand' "
+                    "AND t.status_key IN ('done', 'canceled', 'zaversheno', 'completed')"
+                )
+            )
+        ).all()
+        reaped = 0
+        for rid, ref, _code in rows:
+            proc = await asyncio.create_subprocess_exec(
+                "docker",
+                "compose",
+                "-p",
+                ref,
+                "down",
+                "-v",
+                "--remove-orphans",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=120)
+            except asyncio.TimeoutError:
+                proc.kill()
+                continue
+            if proc.returncode == 0:
+                await session.execute(
+                    sa.text(
+                        "UPDATE qa_resource SET reaped_at = now(), reaped_by = 'run_close', "
+                        "note = 'стенд снят: задача закрыта' WHERE id = :i"
+                    ),
+                    {"i": str(rid)},
+                )
+                reaped += 1
+        if reaped:
+            await session.commit()
+        return reaped
+
     # --- FR-5.3: пробная среда до прогона тестировщика ----------------------
 
     async def _qa_lifecycle_mode(

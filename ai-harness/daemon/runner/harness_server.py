@@ -109,8 +109,10 @@ def harness_server(sdk, req: RunRequest):
                 "Собрать Handoff-капсулу миграции контекста (FNR-21): sections с 5 "
                 "строками — goal_and_constraints (≤600), done_and_verified (≤1500), "
                 "next_step (≤1200, с файл:строка), pitfalls_and_dead_ends (≤1200), "
-                "workspace_state (≤500). Сумма ≤6000 симв. Капсула получает свежая "
-                "сессия после миграции",
+                "workspace_state (≤500). Сумма ≤6000 симв. Плюс code_map (≤2500, "
+                "сверх суммы) — КАРТА КОДА «файл:строки — что там»: следующая сессия "
+                "читает нужное адресно, а не перечитывает файлы целиком. Капсулу "
+                "получает свежая сессия после миграции",
                 {"sections": dict},
             )(save_handoff_impl(req))
         )
@@ -162,9 +164,11 @@ def harness_server(sdk, req: RunRequest):
         tools.append(
             tool(
                 "create_tasks",
-                "Создать подзадачи истории по ходу работы (список {title, description_md, "
-                "priority, type_key, tags}); теги — до 8 меток по правилу Планировщика "
-                "(needs_e2e, ui/backend/db); возвращает коды созданных задач",
+                "Создать подзадачи истории (список {title, description_md, priority, "
+                "type_key, tags, depends_on}); description_md — полная постановка по "
+                "шаблону Планировщика (неполная вернётся в failed с перечнем); tags — "
+                "контур ui|backend|db обязателен; depends_on — заголовки соседей или "
+                "коды: связь «заблокирована до»; возвращает коды созданных задач",
                 {"tasks": list},
             )(create_tasks_impl(req))
         )

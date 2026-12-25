@@ -109,6 +109,7 @@ class RunRequest:
     outputs_root_host: str | None = None  # корень проекта как на хосте (путь в БД)
     tool_output_max_chars: int = 0  # Bash/MCP; 0 — обрезка выключена
     read_output_max_chars: int = 0  # Read
+    read_full_max_lines: int = 0  # Read целиком длиннее — отказ с картой (0 — выкл)
     # метаданные обрезки {tool_use_id: {...}} — подхватывает запись tool_result
     truncation_meta: dict = field(default_factory=dict)
     # FNR-21 FR-6.2/6.3: watermark-миграция контекста и капсула передачи
@@ -454,15 +455,12 @@ class ClaudeCodeRunner:
         except RunnerTimeout as err:
             kind = err.args[0] if err.args else "work"
             await req.emit("system", text=f"timeout: {kind}")
-            phase = (
-                "старт"
-                if kind == "start"
-                else ("ожидание ответа модели" if kind == "turn_idle" else "работа")
-            )
+            phase = {"start": "старт", "turn_idle": "ожидание ответа модели"}.get(kind, "работа")
+            code = {"start": "timeout_start", "turn_idle": "timeout_idle"}.get(kind, "timeout_work")
             return RunReport(
                 status="failed",
                 summary_md=f"Таймаут прогона ({phase}) — процесс агента остановлен демоном",
-                outcome_code="timeout_start" if kind == "start" else "timeout_work",
+                outcome_code=code,
             )
         except RunnerSoftLimit as err:
             # Урожай смене сессии не пережить (collected живёт только здесь):

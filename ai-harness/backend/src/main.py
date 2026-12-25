@@ -42,6 +42,10 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    from api.middleware.live_guard import LiveGuardMiddleware
+
+    # охрана живого конвейера от записей из агентской зоны (25.12.2026)
+    app.add_middleware(LiveGuardMiddleware)
     app.add_exception_handler(ApiError, api_error_handler)
     app.add_exception_handler(DomainError, domain_error_handler)
     from api.controllers import auth, bridge, journal, search, settings, tasks, transitions

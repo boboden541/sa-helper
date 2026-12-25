@@ -29,6 +29,10 @@ _DEFAULTS = {
     # красный = запрет исследований, только финализация
     "daemon.context_handoff_tokens": "90000",
     "daemon.context_hard_stop_tokens": "130000",
+    # доли окна модели подключения (25.12.2026): при окне 200k — 150k/180k;
+    # абсолютные ключи выше — нижняя граница
+    "daemon.context_handoff_ratio": "0.75",
+    "daemon.context_hard_ratio": "0.9",
     "daemon.grace_migration_turns": "5",
     # Решение владельца 22.12 (AH-374): документные стадии (qa_ready — составление
     # ПСИ, psi_review — ревизия) пишут большой артефакт посреди шага — их пороги
@@ -127,6 +131,19 @@ _DEFAULTS = {
     # пачка из одних неизвестностей счётчик не двигает, зелёная обнуляет;
     # 0/off — выключено
     "daemon.check_fail_limit": "3",
+    # решение владельца 25.12 (ночь AH-384): синхронного ожидания человека на
+    # командах нет — класс ASK отказывается сразу с объяснением; «on» — старое
+    # поведение (вопрос и ожидание question_wait_minutes)
+    "daemon.command_ask_wait": "off",
+    # утренняя сводка за сутки: час UTC, после которого она поднимается раз в
+    # сутки (-1 — выключено)
+    "daemon.digest_hour": "6",
+    # блокировка ребёнка истории без полной постановки (B-1.4): проверка
+    # описаний при create_tasks — strict (отказ с перечнем недостающего) | warn | off
+    "daemon.task_spec_check": "strict",
+    # B-5.4 адресное чтение: Read файла длиннее порога БЕЗ offset/limit
+    # отклоняется с подсказкой «найди строки поиском» (0 — выключено)
+    "daemon.read_full_max_lines": "400",
     # глобальная папка инструментов (одна на все проекты) — приоритет ниже,
     # чем свой agent_dir агента; ключ пишет backend (usecase/settings/tools.py)
     "agents.tools_dir": "",
@@ -178,12 +195,31 @@ def stop_grace_seconds(cfg: dict[str, str]) -> int:
 DOC_STAGE_STATUSES = frozenset({"qa_ready", "psi_review"})
 
 
-def watermark_thresholds(cfg: dict[str, str], status_key: str | None) -> dict:
+def watermark_thresholds(
+    cfg: dict[str, str], status_key: str | None, context_window: int | None = None
+) -> dict:
     """Пороги watermark-миграции для стадии: жёлтый/красный с масштабом
     документных стадий (watermark_doc_scale, дефолт 1.5); мусор в настройке
-    не роняет расчёт — используется дефолт масштаба."""
+    не роняет расчёт — используется дефолт масштаба.
+
+    25.12.2026 (AH-384): фиксированные 90k/130k при окне модели 200k оставляли
+    сессии 10–40k на работу — после загрузки задачи сразу перенос. Пороги
+    считаются от окна подключения (daemon.context_handoff_ratio/hard_ratio);
+    абсолютные ключи — нижняя граница (меньше них пороги не опускаются)."""
     yellow = int(cfg.get("daemon.context_handoff_tokens") or 0)
     hard = int(cfg.get("daemon.context_hard_stop_tokens") or 0)
+    if context_window and context_window > 0:
+        try:
+            y_ratio = float(cfg.get("daemon.context_handoff_ratio") or 0)
+            h_ratio = float(cfg.get("daemon.context_hard_ratio") or 0)
+        except ValueError:
+            y_ratio = h_ratio = 0.0
+        if 0 < y_ratio < 1:
+            yellow = max(yellow, int(context_window * y_ratio))
+        if 0 < h_ratio < 1:
+            hard = max(hard, int(context_window * h_ratio))
+        if hard and yellow >= hard:
+            yellow = int(hard * 0.85)
     if (status_key or "") in DOC_STAGE_STATUSES:
         try:
             scale = float(cfg.get("daemon.watermark_doc_scale"))

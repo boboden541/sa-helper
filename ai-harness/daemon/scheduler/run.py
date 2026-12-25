@@ -172,14 +172,25 @@ class RunMixin:
                 # FNR-21 FR-6.3: лёгкий старт — прошлый прогон ЭТОГО ЖЕ этапа
                 # закрылся миграцией контекста: компактный контекст (≤15K токенов
                 # на первый ход) + капсула секцией Handoff (ниже) + дифф ветки
+                # лёгкий старт — после ЛЮБОЙ передачи работы капсулой: переносы
+                # закрываются кодами handoff/paused (стоп-кран watermark), а не
+                # context_migration — прежнее условие срабатывало 1 раз из ~40
+                # (AH-384, 25.12): каждая сессия заново сканировала репозиторий.
+                # Последний прогон этапа, не любой из прошлых
                 mig_prev = (
                     await session.execute(
                         sa.text(
-                            "SELECT id FROM task_run WHERE task_id = :t "
-                            "AND reason_code = 'context_migration' AND status_key = :sk "
-                            "ORDER BY started_at DESC LIMIT 1"
+                            "SELECT id FROM (SELECT id, reason_code FROM task_run "
+                            "WHERE task_id = :t AND status_key = :sk "
+                            "AND finished_at IS NOT NULL "
+                            "ORDER BY started_at DESC LIMIT 1) last "
+                            "WHERE last.reason_code = ANY(:codes)"
                         ),
-                        {"t": str(task.id), "sk": status_key},
+                        {
+                            "t": str(task.id),
+                            "sk": status_key,
+                            "codes": ["context_migration", "handoff", "paused"],
+                        },
                     )
                 ).first()
                 base_ctx = await self._context_md(session, task, light=bool(mig_prev))
@@ -203,6 +214,16 @@ class RunMixin:
                 )
                 if qa_section:
                     base_ctx += "\n\n" + qa_section
+                else:
+                    # стенд задачи (25.12.2026): ui/backend-задача получает свой
+                    # стенд — живой трекер для её тестов только на чтение
+                    stand_section = await self._ensure_task_stand(
+                        session,
+                        task,
+                        str(worktree) if worktree else (host_to_container(root) if root else None),
+                    )
+                    if stand_section:
+                        base_ctx += "\n\n" + stand_section
                 denied_block: str | None = None
                 if last_denied is not None:
                     open_items: list[dict] = []
@@ -353,13 +374,16 @@ class RunMixin:
                 req_kwargs["read_output_max_chars"] = int(
                     cfg.get("daemon.read_output_max_chars") or 0
                 )
+                req_kwargs["read_full_max_lines"] = int(cfg.get("daemon.read_full_max_lines") or 0)
                 # FNR-21 FR-6.2: пороги watermark-миграции контекста;
                 # документные стадии (qa_ready/psi_review) — с масштабом
                 # daemon.watermark_doc_scale (решение владельца 22.12, AH-374:
                 # жёлтая стена в 90k рвала сборку 25KB payload на середине)
                 from daemon.config import watermark_thresholds
 
-                req_kwargs["watermark"] = watermark_thresholds(cfg, status_key)
+                req_kwargs["watermark"] = watermark_thresholds(
+                    cfg, status_key, (provider or {}).get("context_window_tokens")
+                )
                 if profile and profile.get("allowed_tools"):
                     req_kwargs["allowed_tools"] = tuple(profile["allowed_tools"])
                 if agent_dir:  # в БД путь как на компьютере; раннеру нужен контейнерный
@@ -390,7 +414,7 @@ class RunMixin:
                 )
                 # создание подзадач истории по ходу работы (AH-196): инструмент
                 # «harness» подключается раннером только при непустом колбэке
-                req.create_tasks = self._create_tasks_factory(task, agent_id)
+                req.create_tasks = self._create_tasks_factory(task, agent_id, cfg)
                 # регистрация ресурсов пробы (FNR_18 4.2.2): перечень созданного
                 # переживает смерть сессии — уборка и дозор работают по реестру
                 req.resource_register = self._resource_register_factory(task, run_id)
@@ -431,6 +455,13 @@ class RunMixin:
             infra = isinstance(
                 err, (GitError, DomainError, NameError, ImportError, FileNotFoundError)
             )
+            # гонка подготовки (AH-385/386 24.12: два прогона одной истории
+            # одновременно писали строку task_branch → UniqueViolation): сбой
+            # БД до старта агента — не работа агента, попытку не списываем,
+            # задача повторится следующим тиком (решение владельца 25.12)
+            from sqlalchemy.exc import DBAPIError, IntegrityError
+
+            transient = isinstance(err, (IntegrityError, DBAPIError)) and not infra
             try:
                 async with self._maker() as s2:
                     task_id = await task_id_by_code(s2, task_code)
@@ -455,7 +486,7 @@ class RunMixin:
                                 ),
                                 {"r": str(err)[:500], "i": str(task_id)},
                             )
-                    else:
+                    elif not transient:
                         await s2.execute(
                             sa.text(
                                 "UPDATE task SET retry_count = retry_count + 1 WHERE code = :c"
@@ -469,7 +500,9 @@ class RunMixin:
                         run_id,
                         "failed",
                         str(err)[:500],
-                        reason_code="runner_error" if not infra else "infra",
+                        reason_code="infra"
+                        if infra
+                        else ("prep_race" if transient else "runner_error"),
                     )
             finally:
                 # слот max_parallel и учёт прогона освобождаются ЛЮБЫМ исходом:

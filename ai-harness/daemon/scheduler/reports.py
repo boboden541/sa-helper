@@ -217,6 +217,9 @@ class ReportMixin:
         # Паспорт этапа (решение владельца 22.12, AH-374): стоимость работы — в хронику сразу
         passport = stage_passport_chronicle(task.id, run_row) if run_row is not None else None
         if passport is not None:
+            from daemon.scheduler.helpers import run_mix_suffix
+
+            passport.message += await run_mix_suffix(session, run_id)
             session.add(passport)
 
         if stale:
@@ -429,7 +432,9 @@ class ReportMixin:
                 )
                 await session.commit()
                 return True
-            if report.outcome_code != "timeout_start":
+            from daemon.scheduler.helpers import ATTEMPT_FREE_OUTCOMES
+
+            if report.outcome_code not in ATTEMPT_FREE_OUTCOMES:
                 task.retry_count += 1
             # run_id обязателен: легаси-вызов без него закрывает ВСЕ активные
             # прогоны задачи — в параллельной матрице гасил строку живого соседа

@@ -18,6 +18,62 @@ from typing import Any
 
 _SAFE_TUID = re.compile(r"[^A-Za-z0-9_-]+")
 _MARK_RE = re.compile(r"\{shown\}")
+_OUTLINE_RE = re.compile(
+    r"^\s*(export\s+)?(async\s+)?(def|class|function|const|interface|type)\s+\w+"
+    r"|^#{1,3}\s|^\.[\w-]+[\s,{]|^@router\."
+)
+_SKIP_SUFFIX = (".png", ".jpg", ".jpeg", ".gif", ".pdf", ".webp")
+
+
+def _outline(path: Path, cap: int = 60) -> str:
+    """Карта файла: строки объявлений/заголовков/CSS-правил с номерами."""
+    lines: list[str] = []
+    with path.open(encoding="utf-8", errors="replace") as fh:
+        for i, line in enumerate(fh, start=1):
+            if _OUTLINE_RE.search(line):
+                lines.append(f"{i}: {line.strip()[:90]}")
+                if len(lines) >= cap:
+                    break
+    return "\n".join(lines)
+
+
+def read_guard_hook(req: Any, max_lines: int):
+    """B-5.4 (25.12.2026, разбор сессий AH-384: Read — 71% переноса контекста,
+    средний результат 8.4k симв., App.tsx прочитан 42 раза): Read файла
+    длиннее max_lines строк без offset/limit отклоняется с картой файла —
+    агент читает нужный диапазон. Любая ошибка — fail-open."""
+
+    async def hook(input_data, tool_use_id=None, context=None):
+        try:
+            data = input_data if isinstance(input_data, dict) else {}
+            if data.get("tool_name") != "Read":
+                return {}
+            inp = data.get("tool_input") or {}
+            if inp.get("offset") or inp.get("limit"):
+                return {}
+            path = Path(str(inp.get("file_path") or ""))
+            if not path.is_file() or path.suffix.lower() in _SKIP_SUFFIX:
+                return {}
+            with path.open("rb") as fh:
+                n = sum(1 for _ in fh)
+            if n <= max_lines:
+                return {}
+            reason = (
+                f"AI-Harness: файл {path.name} — {n} строк; целиком не читаем (каждый "
+                "следующий ход оплачивает весь контекст). Найди место Grep'ом или прочитай "
+                "диапазон Read(offset, limit). Карта файла:\n" + _outline(path)
+            )
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason[:4000],
+                }
+            }
+        except Exception:  # noqa: BLE001 — охранник не роняет прогон
+            return {}
+
+    return hook
 
 
 def spill_name(tool_use_id: str) -> str:

@@ -47,6 +47,11 @@ log = logging.getLogger("daemon")
 # следующем тике; 60 с — из канона
 _FORCE_WAIT_SECONDS = 60
 
+# стоп-кран окна контекста (watermark) — не человек: честная причина в
+# хронике и деталях прогона, код исхода context_migration (лёгкий старт
+# следующей сессии, попытка не списывается)
+CONTEXT_STOP_REASON = "окно контекста переполнено — плановый перенос работы в новую сессию"
+
 
 class StopsMixin:
     async def _tick_stops(self, session: AsyncSession, cfg: dict[str, str]) -> tuple[int, int]:
@@ -279,6 +284,20 @@ class StopsMixin:
                 .where(TaskRun.id.in_(run_ids))
             )
         ).all()
+        # стоп-кран окна контекста (25.12.2026): явный маркер watermark в логе
+        # прогона — перенос работы, а не остановка человеком (честная причина)
+        from daemon.scheduler.helpers import is_context_stop
+
+        global_paused = (
+            await session.execute(
+                sa.text("SELECT value FROM app_setting WHERE key = 'daemon.paused'")
+            )
+        ).scalar_one_or_none() == "true"
+        ctx_runs = {
+            str(run.id)
+            for run, _t, _p in rows
+            if run.stop_requested_at is not None and await is_context_stop(session, run.id)
+        }
         # транзакция закрыта до ожиданий выхода сопрограмм (урок 29.10.2026)
         await session.commit()
 
@@ -293,8 +312,10 @@ class StopsMixin:
                 reason = f"удаление проекта {project.mnemonic}"
             elif project.paused:
                 reason = f"пауза проекта {project.mnemonic}"
-            else:
+            elif global_paused or str(run.id) not in ctx_runs:
                 reason = "пауза конвейера"
+            else:
+                reason = CONTEXT_STOP_REASON
             force_now = (
                 not can_deliver
                 or run.project_deleting
@@ -336,13 +357,14 @@ class StopsMixin:
                 # СТ FNR_17 §4.3.3.2 п.8 (AH-326): остановка принудительная —
                 # приёма отчёта не будет, документ составляет демон
                 await self._force_stop_handoff(session, task, project, run, reason)
+                ctx_stop = reason == CONTEXT_STOP_REASON
                 await release_reservation(
                     session,
                     task_id,
                     str(run_id),
                     "interrupted",
-                    f"Работа остановлена человеком: {reason}",
-                    reason_code="paused",
+                    reason if ctx_stop else f"Работа остановлена человеком: {reason}",
+                    reason_code="context_migration" if ctx_stop else "paused",
                     commit=False,
                 )
         if stopped:

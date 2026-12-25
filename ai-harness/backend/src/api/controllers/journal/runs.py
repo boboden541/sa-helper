@@ -153,6 +153,31 @@ async def run_log(
     }
 
 
+@router.get("/runs/{run_id}/mix")
+@_400
+async def run_mix_view(
+    run_id: str,
+    session: AsyncSession = Depends(get_session),
+    actor: User = Depends(get_actor),
+):
+    """Состав работы прогона (B-5.6, 25.12.2026): доли чтения, правок, тестов,
+    стендов, git и протокола по вызовам инструментов из лога прогона."""
+    import sqlalchemy as sa
+    from domain.model.run_mix import run_mix
+
+    run_id = uuid_or_400(run_id, "Прогон")
+    rows = (
+        await session.execute(
+            sa.text(
+                "SELECT text, coalesce(data->'input'->>'command', '') FROM task_run_log "
+                "WHERE run_id = :r AND kind = 'tool'"
+            ),
+            {"r": str(run_id)},
+        )
+    ).all()
+    return run_mix([(str(t or ""), str(c or "")) for t, c in rows])
+
+
 # FNR-21 FR-8.1: полный вывод обрезанного инструмента (spill-файл на диске)
 _TUID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _OUTPUT_MAX_BYTES = 2_000_000

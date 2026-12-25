@@ -255,6 +255,20 @@ class Daemon(
                     "ночной дозор не удался (%s) — повтор следующим тиком", err
                 )
                 summary["orphan_sweep"] = "error"
+            # стенды закрытых задач — уборка (25.12.2026)
+            try:
+                summary["stands_reaped"] = await self._reap_closed_task_stands(session)
+            except Exception as err:  # noqa: BLE001 — шаг не роняет тик
+                await session.rollback()
+                logging.getLogger("daemon").warning("уборка стендов не удалась (%s)", err)
+            # утренняя сводка вместо ночных вопросов (решение владельца 25.12)
+            try:
+                from daemon.scheduler.digest import tick_daily_digest
+
+                summary["digest"] = await tick_daily_digest(session, cfg)
+            except Exception as err:  # noqa: BLE001 — шаг не роняет тик
+                await session.rollback()
+                logging.getLogger("daemon").warning("сводка за сутки не удалась (%s)", err)
             await self._retention_tick(session)
             return summary
 
