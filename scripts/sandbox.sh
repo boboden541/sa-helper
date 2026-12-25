@@ -92,6 +92,7 @@ clone_live_pg() { # имя контейнера живой БД: override > live
 
 clone_port_busy() {
     local p="$1"
+    case " ${STAND_RESERVED:-} " in *" $p "*) return 0 ;; esac
     if docker ps --format '{{.Ports}}' | grep -q ":${p}->"; then return 0; fi
     if command -v nc >/dev/null 2>&1 && nc -z -w 1 127.0.0.1 "$p" >/dev/null 2>&1; then return 0; fi
     return 1
@@ -318,6 +319,22 @@ stand_project() { echo "harness-$1-stand"; }
 stand_db() { echo "ai_harness_stand_$1"; }
 stand_env_file() { echo "$DIR/.env.stand.$1"; }
 STAND_DUMP="$DIR/backups/stand_latest.sql.gz"
+STAND_LOCK="$DIR/.stand.lock"
+STAND_RESERVED=""
+
+stand_compose_files() { echo "-f $DIR/docker-compose.yml -f $DIR/docker-compose.stand.yml"; }
+
+stand_lock() { # mkdir атомарен: простой межпроцессный замок без flock (macOS)
+    local i=0
+    until mkdir "$STAND_LOCK" 2>/dev/null; do
+        i=$((i + 1))
+        # замок брошенного процесса (убит между lock и unlock) — снимаем через минуту
+        [ "$i" -ge 60 ] && { rmdir "$STAND_LOCK" 2>/dev/null || true; i=0; }
+        sleep 1
+    done
+    trap stand_unlock EXIT
+}
+stand_unlock() { rmdir "$STAND_LOCK" 2>/dev/null || true; }
 
 stand_write_env() { # КОД ПОРТ_PG ПОРТ_BE ПОРТ_PREVIEW ПОРТ_FE
     local code="$1" proj
@@ -376,32 +393,39 @@ stand_up() { # КОД — идемпотентно: поднятый стенд 
     proj=$(stand_project "$code")
     db=$(stand_db "$code")
     if [ ! -f "$(stand_env_file "$code")" ]; then
+        # демон поднимает стенды нескольких задач одновременно: выбор портов —
+        # под замком, занятые профилями других стендов порты исключаются
+        # (25.12.2026: четыре стенда выбрали одни порты — «port is allocated»)
+        stand_lock
+        # pipefail: без профилей cat/grep возвращают 1 — это не ошибка
+        STAND_RESERVED=$( (cat "$DIR"/.env.stand.* 2>/dev/null || true) | (grep -E '^AH_[A-Z]+_PORT=' || true) | cut -d= -f2 | tr '\n' ' ')
         clone_pick_ports
         # shellcheck disable=SC2086
         set -- $CLONE_PORTS
         stand_write_env "$code" "$1" "$2" "$3" "$4"
+        stand_unlock
     fi
     stand_load_env "$code"
-    if docker compose $(compose_files) -p "$proj" ps -q backend 2>/dev/null | grep -q .; then
+    if docker compose $(stand_compose_files) -p "$proj" ps -q backend 2>/dev/null | grep -q .; then
         echo "stand: стенд $proj уже поднят — переиспользую"
         return 0
     fi
     stand_ensure_dump
-    docker compose $(compose_files) -p "$proj" up -d postgres
+    docker compose $(stand_compose_files) -p "$proj" up -d postgres
     clone_wait_pg "$proj"
-    docker compose $(compose_files) -p "$proj" exec -T postgres psql -U harness -d postgres \
+    docker compose $(stand_compose_files) -p "$proj" exec -T postgres psql -U harness -d postgres \
         -c "DROP DATABASE IF EXISTS \"$db\" WITH (FORCE)" -c "CREATE DATABASE \"$db\"" >/dev/null
-    if ! gzip -dc "$STAND_DUMP" | docker compose $(compose_files) -p "$proj" exec -T postgres \
+    if ! gzip -dc "$STAND_DUMP" | docker compose $(stand_compose_files) -p "$proj" exec -T postgres \
         psql -U harness -d "$db" -v ON_ERROR_STOP=1 -q >/dev/null; then
-        docker compose $(compose_files) -p "$proj" down -v --remove-orphans >/dev/null 2>&1 || true
+        docker compose $(stand_compose_files) -p "$proj" down -v --remove-orphans >/dev/null 2>&1 || true
         clone_die "стенд: восстановление дампа не удалось — стенд снесён"
     fi
     # у стенда нет демона, но копия реестра и настроек не должна ничего запускать
-    docker compose $(compose_files) -p "$proj" exec -T postgres psql -U harness -d "$db" \
+    docker compose $(stand_compose_files) -p "$proj" exec -T postgres psql -U harness -d "$db" \
         -c "INSERT INTO app_setting (key,value) VALUES ('daemon.paused','true') ON CONFLICT (key) DO UPDATE SET value='true'" \
         -c "INSERT INTO app_setting (key,value) VALUES ('qa.cleanup_enabled','false') ON CONFLICT (key) DO UPDATE SET value='false'" \
         >/dev/null
-    docker compose $(compose_files) -p "$proj" up -d --no-deps backend
+    docker compose $(stand_compose_files) -p "$proj" up -d --no-deps backend
     echo "stand: стенд $proj поднят — backend http://127.0.0.1:$AH_BACKEND_PORT, БД 127.0.0.1:$AH_POSTGRES_PORT/$db, превью :$AH_PREVIEW_PORT"
 }
 

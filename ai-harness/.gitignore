@@ -6,6 +6,7 @@
 !.env.clone.example
 # профили стендов задач (генерит scripts/sandbox.sh stand up, 25.12.2026)
 .env.stand.*
+.stand.lock/
 .pgdata/
 node_modules/
 dist/
