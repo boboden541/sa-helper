@@ -217,10 +217,10 @@ class RunMixin:
                 else:
                     # стенд задачи (25.12.2026): ui/backend-задача получает свой
                     # стенд — живой трекер для её тестов только на чтение
+                    # стенд — инфраструктура проекта, не код задачи: скрипт и
+                    # профили — из главной копии (у веток задач старый sandbox.sh)
                     stand_section = await self._ensure_task_stand(
-                        session,
-                        task,
-                        str(worktree) if worktree else (host_to_container(root) if root else None),
+                        session, task, host_to_container(root) if root else None
                     )
                     if stand_section:
                         base_ctx += "\n\n" + stand_section
