@@ -3,14 +3,21 @@
 трекера через preview-прокси на :8000).
 
 Политика команд ловит curl, но не браузерные тесты и прокси — поэтому граница
-здесь, на входе бэкенда: мутирующие запросы /api/v1/* с адреса контейнера
-демона (там работают агенты и их браузеры) отклоняются 403 с объяснением.
-Человек ходит через nginx фронтенда или с хоста — его адреса другие.
-Узел моста /v1/* (SDK-трафик агентов) — не /api/v1, не затрагивается.
+здесь, на входе бэкенда. Мутирующий запрос /api/v1/* пропускается, только если
+он пришёл «как от человека»:
 
+- адрес клиента — не контейнер демона (агенты и их браузеры работают там);
+- заголовок Host — локальный адрес хоста на человеческом порту (8000/8088) или
+  без порта (nginx фронтенда передаёт $host без порта). Агентские пути выглядят
+  иначе: host.docker.internal / frontend / backend — имена из контейнера;
+  vite preview с прокси — localhost:<порт превью>. Через host.docker.internal
+  запрос приходит с адреса шлюза, как у человека, — поэтому одного IP мало
+  (найдено 25.12: обход через host.docker.internal:8000 и frontend:80).
+
+Узел моста /v1/* (SDK-трафик агентов) — не /api/v1, не затрагивается.
 Включение: HARNESS_LIVE_GUARD=1 (живой стек; стенды задач и песок — 0).
-Адреса демона резолвятся по имени сервиса (HARNESS_AGENT_HOSTS, по умолчанию
-«daemon»), кэшируются на минуту — пересоздание контейнера меняет IP."""
+HARNESS_AGENT_HOSTS — имена сервисов агентов (по умолчанию «daemon»),
+HARNESS_HUMAN_HOSTS / HARNESS_HUMAN_PORTS — адреса и порты человека."""
 
 from __future__ import annotations
 
@@ -55,18 +62,48 @@ def agent_addresses() -> frozenset[str]:
     return addrs
 
 
-def is_agent_write(method: str, path: str, client_host: str | None) -> bool:
+def _split_host(value: str) -> tuple[str, str]:
+    value = (value or "").strip().lower()
+    if value.startswith("["):  # [::1]:8000
+        host, _, rest = value[1:].partition("]")
+        return host, rest.lstrip(":")
+    if value.count(":") == 1:
+        host, _, port = value.partition(":")
+        return host, port
+    return value, ""
+
+
+def human_host(host_header: str | None) -> bool:
+    """Host — локальный адрес человека на его порту (или без порта — nginx)."""
+    hosts = {
+        h.strip().lower()
+        for h in os.getenv("HARNESS_HUMAN_HOSTS", "localhost,127.0.0.1,::1").split(",")
+        if h.strip()
+    }
+    ports = {
+        p.strip() for p in os.getenv("HARNESS_HUMAN_PORTS", "8000,8088").split(",") if p.strip()
+    }
+    host, port = _split_host(host_header or "")
+    return host in hosts and (port == "" or port in ports)
+
+
+def is_agent_write(
+    method: str, path: str, client_host: str | None, host_header: str | None = None
+) -> bool:
     if method.upper() not in _MUTATING or not path.startswith("/api/v1/"):
         return False
-    return bool(client_host) and client_host in agent_addresses()
+    if client_host and client_host in agent_addresses():
+        return True
+    return host_header is not None and not human_host(host_header)
 
 
 class LiveGuardMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         client = request.client.host if request.client else None
-        if guard_enabled() and is_agent_write(request.method, request.url.path, client):
+        host = request.headers.get("host", "")
+        if guard_enabled() and is_agent_write(request.method, request.url.path, client, host):
             return JSONResponse(
                 status_code=403,
-                content={"message": MESSAGE, "techDetail": f"live_guard: {client}"},
+                content={"message": MESSAGE, "techDetail": f"live_guard: {client} host={host}"},
             )
         return await call_next(request)

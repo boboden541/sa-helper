@@ -249,6 +249,28 @@ def test_live_guard_blocks_agent_writes_only(monkeypatch):
     assert live_guard.guard_enabled()
 
 
+def test_live_guard_host_header_closes_bypasses(monkeypatch):
+    """Обход 25.12: через host.docker.internal запрос приходит с адреса шлюза,
+    как у человека, — решает заголовок Host."""
+    from api.middleware import live_guard
+
+    monkeypatch.setattr(live_guard, "agent_addresses", lambda: frozenset({"172.19.0.5"}))
+    w = live_guard.is_agent_write
+    gw = "172.19.0.1"
+    # человек: браузер на :8088 (nginx передаёт host без порта), curl на :8000
+    assert not w("POST", "/api/v1/tasks", gw, "localhost")
+    assert not w("POST", "/api/v1/tasks", gw, "localhost:8088")
+    assert not w("POST", "/api/v1/tasks", gw, "127.0.0.1:8000")
+    assert not w("POST", "/api/v1/tasks", gw, "[::1]:8000")
+    # агент: имена из контейнера и прокси превью на своём порту
+    assert w("POST", "/api/v1/tasks", gw, "host.docker.internal:8000")
+    assert w("POST", "/api/v1/tasks", gw, "host.docker.internal")
+    assert w("POST", "/api/v1/tasks", "172.19.0.6", "frontend")
+    assert w("POST", "/api/v1/flows/x/publish", gw, "localhost:4174")
+    assert w("POST", "/api/v1/tasks", gw, "backend:8000")
+    assert not w("GET", "/api/v1/tasks", gw, "host.docker.internal:8000"), "чтение свободно"
+
+
 def test_run_mix_classifies_and_flags_no_edits():
     from domain.model.run_mix import run_mix
 
