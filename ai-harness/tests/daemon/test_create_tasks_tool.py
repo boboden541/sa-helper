@@ -40,13 +40,17 @@ class _FakeSDK:
         return {"name": name, "tools": tools}
 
 
-async def _create_tasks_cb(_test_db, code, agent_id):
+async def _create_tasks_cb(_test_db, code, agent_id, spec_mode: str = "off"):
     """Колбэк из фабрики демона — как в run.py: сессия сборки запроса закрылась,
-    колбэк открывает свою (task.id прочитан фабрикой из ORM-объекта)."""
+    колбэк открывает свою (task.id прочитан фабрикой из ORM-объекта). Механику
+    создания проверяем без проверки постановки (spec_mode=off); строгий режим —
+    отдельные тесты test_task_spec_*."""
     maker = _maker(_test_db)
     async with maker() as s:
         story = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
-        return Daemon(maker, runner=None)._create_tasks_factory(story, agent_id)
+        return Daemon(maker, runner=None)._create_tasks_factory(
+            story, agent_id, {"daemon.task_spec_check": spec_mode}
+        )
 
 
 def _tool(req: RunRequest):
@@ -153,7 +157,8 @@ def test_harness_tools_note_mentions_create_tasks():
     with_cb = RunRequest(task_code="AH-1", context_md="c", create_tasks=create_tasks)
     note = harness_tools_note(with_cb)
     assert "mcp__harness__create_tasks" in note
-    assert "relations_updates" in note, "подсказка объясняет, зачем коды"
+    # 25.12.2026: порядок детей — полем depends_on (связь заводит демон)
+    assert "depends_on" in note, "подсказка объясняет, как задать порядок детей"
     assert "mcp__harness__create_tasks" in ar._build_prompt(with_cb)
 
     without_cb = RunRequest(task_code="AH-1", context_md="c")

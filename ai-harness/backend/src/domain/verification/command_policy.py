@@ -232,6 +232,21 @@ def _rm_operands_recyclable(operands: list[str]) -> bool:
     return True
 
 
+def _rm_operands_in_zones(operands: list[str], zones: tuple[str, ...]) -> bool:
+    """Все операнды rm -r лежат внутри своих зон задачи (абсолютные пути:
+    досье .harness/plans/<код>, рабочая копия задачи). Относительные пути и
+    «..» не считаются: зона проверяется только по явному абсолютному пути."""
+    if not operands:
+        return False
+    for op in operands:
+        if not op.startswith("/") or "/../" in op or op.endswith("/.."):
+            return False
+        path = op.rstrip("/")
+        if not any(path == z or path.startswith(z + "/") for z in zones):
+            return False
+    return True
+
+
 def classify_simple(
     part: str,
     refuse: tuple[str, ...],
@@ -242,6 +257,7 @@ def classify_simple(
     task_prefix: str | None = None,
     protected_ports: frozenset[int] | set[int] = frozenset(),
     protected_dbs: tuple = (),
+    own_zones: tuple[str, ...] = (),
 ) -> tuple[str, str]:
     """Решение по одной простой команде (стадия конвейера без |): (вердикт, причина).
     stdin_script_ok — стадия питает stdin явно-скриптовым heredoc.
@@ -291,6 +307,7 @@ def classify_simple(
             task_prefix=task_prefix,
             protected_ports=protected_ports,
             protected_dbs=protected_dbs,
+            own_zones=own_zones,
         )
         rank = {ALLOW: 0, ASK: 1, REFUSE: 2}
         if rank[inner_verdict] >= rank[ASK]:
@@ -307,6 +324,7 @@ def classify_simple(
             task_prefix=task_prefix,
             protected_ports=protected_ports,
             protected_dbs=protected_dbs,
+            own_zones=own_zones,
         )
         return verdict, (f"внутри {program} -c: {reason}" if reason else "")
     if program == "xargs" and len(tokens) > 1:
@@ -326,6 +344,7 @@ def classify_simple(
             task_prefix=task_prefix,
             protected_ports=protected_ports,
             protected_dbs=protected_dbs,
+            own_zones=own_zones,
         )
     body = program + " " + " ".join(tokens[1:])
     for pattern in refuse:
@@ -367,6 +386,8 @@ def classify_simple(
         operands = [t for t in tokens[1:] if not t.startswith("-")]
         if _rm_operands_recyclable(operands):
             return ALLOW, "рекурсивное удаление восстановимых артефактов"
+        if own_zones and _rm_operands_in_zones(operands, own_zones):
+            return ALLOW, "рекурсивное удаление в своей зоне задачи (досье/копия/песок)"
         return ASK, "rm -r: не восстановимые операнды"
     if program in ("chmod", "chown"):
         # права в контуре задачи — техническая операция; системные
@@ -411,6 +432,7 @@ def decide_command(
     task_prefix: str | None = None,
     protected_ports: frozenset[int] | set[int] = frozenset(),
     protected_dbs: tuple = (),
+    own_zones: tuple[str, ...] = (),
 ) -> tuple[str, str]:
     """Решение по команде целиком: строгий из стадий (refuse > ask > allow).
     Присваивания переменных разворачиваются в следующих стадиях («B=http://…;
@@ -441,6 +463,7 @@ def decide_command(
                 task_prefix=task_prefix,
                 protected_ports=protected_ports,
                 protected_dbs=protected_dbs,
+                own_zones=own_zones,
             )
             seen += 1
             if rank[v] > rank[verdict]:
@@ -457,6 +480,7 @@ def decide_command(
             task_prefix=task_prefix,
             protected_ports=protected_ports,
             protected_dbs=protected_dbs,
+            own_zones=own_zones,
         )
         if rank[v] > rank[verdict]:
             verdict, reason = v, r
@@ -474,6 +498,7 @@ def decide_command(
             task_prefix=task_prefix,
             protected_ports=protected_ports,
             protected_dbs=protected_dbs,
+            own_zones=own_zones,
         )
         if rank[v] > rank[verdict]:
             verdict, reason = v, r
@@ -492,6 +517,7 @@ def _classify_stage(
     task_prefix: str | None = None,
     protected_ports=frozenset(),
     protected_dbs: tuple = (),
+    own_zones: tuple[str, ...] = (),
 ) -> tuple[str, str]:
     expanded = _expand_vars(stage, env)
     stdin_script_ok = "__HEREDOC__" in expanded
@@ -506,6 +532,7 @@ def _classify_stage(
         task_prefix=task_prefix,
         protected_ports=protected_ports,
         protected_dbs=protected_dbs,
+        own_zones=own_zones,
     )
 
 
@@ -514,10 +541,12 @@ def policy_from_settings(
     allowed_commands: list[str] | None = None,
     trusted_hosts: frozenset[str] | set[str] = frozenset(),
     task_code: str | None = None,
+    own_zones: tuple[str, ...] = (),
 ) -> dict:
     """Политика из настроек демона (app_setting): режим, списки, «всегда»,
     доверенные хосты, защищённые зоны (порты/БД живого контура), префикс
-    своего песка и время ожидания согласия (для таймаута хука)."""
+    своего песка, свои зоны задачи (абсолютные пути досье и рабочей копии)
+    и время ожидания согласия (для таймаута хука)."""
     mode = (cfg.get("daemon.command_policy") or MODE_ENFORCE).strip().lower()
     # настройка ДОПОЛНЯЕТ встроенные списки (FNR_18 4.1.1); строка «-…»
     # удаляет встроенный паттерн (концепт Б: граница правится владельцем
@@ -540,7 +569,13 @@ def policy_from_settings(
         "task_prefix": task_prefix,
         "protected_ports": parse_protected_ports(cfg.get("daemon.protected_ports")),
         "protected_dbs": parse_protected_dbs(cfg.get("daemon.protected_dbs")),
+        "own_zones": tuple(z.rstrip("/") for z in own_zones if z and z.startswith("/")),
         "wait_minutes": wait_minutes,
+        # решение владельца 25.12: синхронного ожидания человека на командах нет —
+        # класс ASK отказывается сразу с объяснением (interactive — старое поведение)
+        "no_wait": mode != MODE_INTERACTIVE
+        and str(cfg.get("daemon.command_ask_wait") or "off").strip().lower()
+        not in ("on", "true", "1"),
     }
 
 
@@ -598,6 +633,7 @@ def decide_with_policy(command: str, policy: dict) -> tuple[str, str]:
         task_prefix=policy.get("task_prefix"),
         protected_ports=policy.get("protected_ports") or frozenset(),
         protected_dbs=policy.get("protected_dbs") or (),
+        own_zones=tuple(policy.get("own_zones") or ()),
     )
     if verdict == ASK and mode == MODE_AUTO:
         return ALLOW, f"auto_mode: {reason} (разрешено автоматически)"

@@ -29,6 +29,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 _OPEN = ("done", "closed")
 
 
+SPEC_HARD_CAP = 40_000
+
+
 def _squeeze(text: str, limit: int = 4000) -> str:
     """Длинный артефакт → начало + конец (вердикты обычно в конце отчёта)."""
     text = (text or "").strip()
@@ -137,8 +140,11 @@ async def build_context_md(session: AsyncSession, task: Task, light: bool = Fals
         ),
         *([line] if (line := await branch_line(session, task, type_key)) else []),
         *([await dossier_line(session, task)] if task.dossier_path else []),
-        "\n## Постановка\n"
-        + _squeeze(task.description_md or "(описание пусто)", 4000 if light else 6000),
+        # постановка — целиком (решение владельца 25.12.2026): прежний лимит
+        # 6000/4000 вырезал середину — у AH-389 11 из 12 промтов теряли пункты
+        # «Что сделать». Размер держит проверка постановки при create_tasks;
+        # здесь — только предохранитель от патологии
+        "\n## Постановка\n" + _squeeze(task.description_md or "(описание пусто)", SPEC_HARD_CAP),
     ]
     if light:
         parts.insert(

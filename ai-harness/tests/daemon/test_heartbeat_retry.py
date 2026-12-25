@@ -134,7 +134,9 @@ async def test_exhausted_attempts_block_task(_test_db):
         assert launched == 0
         task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
         assert task.status_key == "blocked"
-        assert "участие человека" in task.blocked_reason
+        # 25.12.2026: причина по-человечески — что случилось и что сделать
+        assert "использованы все попытки" in task.blocked_reason
+        assert "Что сделать" in task.blocked_reason
 
 
 async def test_retry_pause_grows(_test_db):

@@ -237,6 +237,7 @@ async def _merge_locked(
 ) -> dict[str, str | dict | None]:
     if not (target_wt / ".git").exists():
         raise GitError(f"Нет рабочей копии ветки {target_branch} ({target_wt})")
+    await hide_linked_tools(target_wt)
     # копию истории пишут только демон и ПСИ-агент; untracked грязью не считаем
     if not await _tracked_status_clean(target_wt, keep_paths=keep_paths):
         dirty = await _tracked_dirty_paths(target_wt, keep_paths)
@@ -327,9 +328,31 @@ async def sync_task_branch(
         return await _sync_locked(root, wt, branch, base_branch)
 
 
+async def hide_linked_tools(wt: Path) -> int:
+    """.claude в рабочей копии задачи — симлинк на папку инструментов главной
+    копии; отслеживаемые .claude/* git видит удалёнными, и merge ломался
+    «beyond a symbolic link / stash failed» (AH-384, 24.12: догон истории
+    падал у всех задач). Помечаем их skip-worktree — слияние их не трогает.
+    Возвращает число помеченных файлов."""
+    if not (wt / ".claude").is_symlink():
+        return 0
+    try:
+        listed = await _git(["ls-files", "-v", "--", ".claude"], cwd=wt)
+    except GitError:
+        return 0
+    targets = [ln[2:] for ln in listed.splitlines() if len(ln) > 2 and ln[0] not in ("S", "s")]
+    for i in range(0, len(targets), 200):
+        try:
+            await _git(["update-index", "--skip-worktree", "--", *targets[i : i + 200]], cwd=wt)
+        except GitError:
+            return 0
+    return len(targets)
+
+
 async def _sync_locked(root: Path, wt: Path, branch: str, base_branch: str) -> dict:
     if not (wt / ".git").exists():
         return {"synced": False, "reason": "no_worktree"}
+    await hide_linked_tools(wt)
     try:
         await _git(["merge-base", "--is-ancestor", base_branch, branch], cwd=root)
         return {"synced": False, "reason": "up_to_date"}

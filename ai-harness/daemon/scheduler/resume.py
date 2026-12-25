@@ -25,6 +25,7 @@ RESUME_RETRY_REASONS = frozenset(
         "denied_gate",
         "turns_limit",
         "timeout_work",
+        "timeout_idle",
         "provider_unreachable",
         "paused",
         "handoff",
@@ -114,7 +115,14 @@ async def select_resume_candidate(
                 prev_finished_at=finished_at,
                 prev_context_tokens=ctx,
             )
-        if reason in ("turns_limit", "timeout_work", "provider_unreachable", "paused", "handoff"):
+        if reason in (
+            "turns_limit",
+            "timeout_work",
+            "timeout_idle",
+            "provider_unreachable",
+            "paused",
+            "handoff",
+        ):
             # Если контекст неизвестен (0), длинные (>15 мин) обрывы не возобновляем
             if ctx == 0 and duration_sec >= 900:
                 return None

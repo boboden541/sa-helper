@@ -23,8 +23,8 @@ export function TransBlock({ code, card, L, reload }: {
       <div className="trans">
         <span className="cur">Сейчас: {L(card.statusKey)} →</span>
         {card.gate?.allowed.map((to) => (
-          <button key={to} className="btn" disabled={!comment.trim()}
-            title="Сначала комментарий: что сделано и почему переводите"
+          <button key={to} className="btn"
+            title="Комментарий необязателен: без него в хронике будет «Перевод вручную»"
             onClick={async () => {
               const r = await api.transition(code, to, comment)
               if (!r.applied) toast(r.reason ?? 'отказ', 'bad'); else toast({ code, text: ` → ${L(to)}` }, 'ok')
@@ -33,7 +33,7 @@ export function TransBlock({ code, card, L, reload }: {
         ))}
       </div>
       {card.gate && card.gate.allowed.length > 0 && (
-        <textarea className="trans-comment" placeholder="Комментарий к переходу — что сделано и почему переводите (обязательно)…"
+        <textarea className="trans-comment" placeholder="Комментарий к переходу — что сделано и почему переводите (по желанию)…"
           value={comment} onChange={(e) => setComment(e.target.value)} />
       )}
       {card.gate && card.gate.denied.length > 0 && (

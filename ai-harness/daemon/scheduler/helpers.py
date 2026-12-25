@@ -405,7 +405,15 @@ def _chronicle(task_id, rule: str, message: str):
 # пишет демон (решение владельца 04.11.2026 «комментарий обязателен даже при
 # мягком переключении сессии»)
 HANDOFF_OUTCOMES = frozenset(
-    {"soft_turns", "timeout_start", "timeout_work", "turns_limit", "no_report", "context_migration"}
+    {
+        "soft_turns",
+        "timeout_start",
+        "timeout_work",
+        "timeout_idle",
+        "turns_limit",
+        "no_report",
+        "context_migration",
+    }
 )
 
 # обрывы среды и плановые смены сессии не считаются стагнацией «без изменений»:
@@ -416,6 +424,7 @@ STALL_EXEMPT_OUTCOMES = frozenset(
         "soft_turns",
         "timeout_start",
         "timeout_work",
+        "timeout_idle",
         "turns_limit",
         "no_report",
         "stale_status",
@@ -423,10 +432,16 @@ STALL_EXEMPT_OUTCOMES = frozenset(
     }
 )
 
+# Решение владельца 25.12 (ночь AH-384): попытка сгорает только на неудаче
+# работы агента. Сбои среды — тишина модели, гонка подготовки прогона,
+# перенос контекста — попытку не тратят: задача ждёт повтора, не блокируется
+ATTEMPT_FREE_OUTCOMES = frozenset({"timeout_start", "timeout_idle", "context_migration"})
+
 _HANDOFF_HEADLINES = {
     "soft_turns": "Сессия оборвана мягким лимитом ходов — отчёт не был возвращён",
     "timeout_start": "Таймаут старта прогона — процесс остановлен демоном",
     "timeout_work": "Таймаут работы прогона — процесс остановлен демоном",
+    "timeout_idle": "Модель долго молчала — процесс остановлен демоном, попытка не списана",
     "turns_limit": "Исчерпан жёсткий лимит ходов — отчёт не был возвращён",
     "no_report": "Агент не вернул отчёт по контракту",
     "context_migration": (
@@ -477,3 +492,50 @@ def stage_passport_chronicle(task_id, run_row):
         f"(вход {tok_in} / кэш {tok_cache} / выход {tok_out}){mins}"
     )
     return _chronicle(task_id, "agent", msg)
+
+
+async def run_mix_suffix(session, run_id) -> str:
+    """Хвост паспорта этапа (B-5.6, 25.12.2026): состав работы прогона и
+    сигнал «сессия без правок» — куда ушли токены, видно на карточке."""
+    if not run_id:
+        return ""
+    from domain.model.run_mix import run_mix
+
+    try:
+        rows = (
+            await session.execute(
+                sa.text(
+                    "SELECT text, coalesce(data->'input'->>'command', '') FROM task_run_log "
+                    "WHERE run_id = :r AND kind = 'tool'"
+                ),
+                {"r": str(run_id)},
+            )
+        ).all()
+    except sa.exc.SQLAlchemyError:
+        return ""
+    mix = run_mix([(str(t or ""), str(c or "")) for t, c in rows])
+    if not mix["total"]:
+        return ""
+    top = sorted(mix["share"].items(), key=lambda kv: -kv[1])[:3]
+    parts = ", ".join(f"{k} {round(v * 100)}%" for k, v in top if v)
+    flag = "; ⚠ сессия без правок файлов" if mix["edits"] == 0 and mix["total"] >= 15 else ""
+    return f"; работа: {parts}{flag}"
+
+
+async def is_context_stop(session, run_id) -> bool:
+    """Запрос остановки поставил стоп-кран окна контекста, а не человек:
+    в логе прогона есть маркер watermark-монитора «миграция контекста» или
+    событие остановки с причиной context_window (25.12.2026)."""
+    if not run_id:
+        return False
+    found = (
+        await session.execute(
+            sa.text(
+                "SELECT 1 FROM task_run_log WHERE run_id = :r AND ("
+                "(kind = 'system' AND text LIKE 'миграция контекста%') OR "
+                "(kind = 'stop' AND data->>'cause' = 'context_window')) LIMIT 1"
+            ),
+            {"r": str(run_id)},
+        )
+    ).first()
+    return found is not None

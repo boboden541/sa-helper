@@ -79,23 +79,26 @@ class BranchFlowMixin:
         """Writer строки task_branch (ФТ-FNR14-03): пишем при создании worktree
         и добиваем при слиянии; idempotent по uq task_branch.task_id. Имя
         ветки фиксируется первой записью и дальше не меняется."""
+        import uuid
+
         from infrastructure.git.worktree import worktree_path_for
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
 
         root = host_to_container(task_repo_root(project.path, task.repo_path))
         path = (wt_path or str(worktree_path_for(root, task.code)))[:500]
-        tb = (
-            await session.execute(sa.select(TaskBranch).where(TaskBranch.task_id == task.id))
-        ).scalar_one_or_none()
-        if tb is None:
-            session.add(
-                TaskBranch(
-                    task_id=task.id,
-                    branch_name=(branch or f"task/{task.code}")[:64],
-                    worktree_path=path,
-                )
+        # INSERT … ON CONFLICT: дети одной истории стартуют одним тиком и
+        # заводят строку ветки истории одновременно — SELECT-then-INSERT
+        # ронял подготовку UniqueViolation (AH-385/386 24.12)
+        await session.execute(
+            pg_insert(TaskBranch.__table__)
+            .values(
+                id=uuid.uuid4(),
+                task_id=task.id,
+                branch_name=(branch or f"task/{task.code}")[:64],
+                worktree_path=path,
             )
-        elif tb.worktree_path != path:
-            tb.worktree_path = path
+            .on_conflict_do_update(index_elements=["task_id"], set_={"worktree_path": path})
+        )
         # коммит делает вызывающий (тиковая транзакция/merge-блок уже с ним)
 
     async def _sync_before_run(self, session, task, worktree, kind) -> tuple[str, list[str]]:

@@ -20,6 +20,12 @@
 #   scripts/sandbox.sh clone down <КОД>     # снести клон с томами (при живом клон-демоне — с --yes)
 #   scripts/sandbox.sh clone ps <КОД>       # состав клона: порты, возраст дампа, пауза
 #
+# Стенд задачи (25.12.2026): postgres-копия живой БД + backend на своих портах,
+# поднимает демон до прогона задачи с тегом ui/needs_e2e/backend, убирает после.
+#
+#   scripts/sandbox.sh stand up <КОД>       # поднять (или переиспользовать) стенд
+#   scripts/sandbox.sh stand down <КОД>     # снести стенд с томами
+#
 # env-файл подгружается в окружение shell (set -a / . file / set +a), а не через
 # --env-file: плагин compose 5.8.1 флаг --env-file не поддерживает (найдено
 # 12.12.2026, AH-295). Интерполяция ${VAR} в docker-compose.yml резолвится из
@@ -32,7 +38,7 @@ CMD="${1:-ps}"
 DIR="$(cd "$(dirname "$0")/../ai-harness" && pwd)"
 ENV_FILE="$DIR/.env.sandbox"
 
-if [ ! -f "$ENV_FILE" ] && [ "$CMD" != "clone" ]; then
+if [ ! -f "$ENV_FILE" ] && [ "$CMD" != "clone" ] && [ "$CMD" != "stand" ]; then
     echo "Нет $ENV_FILE — скопируйте .env.sandbox.example и поправьте при нужде" >&2
     exit 1
 fi
@@ -42,6 +48,8 @@ load_env() {
     # shellcheck disable=SC1090
     . "$ENV_FILE"
     set +a
+    # охрана живого конвейера — только у живого стека (25.12.2026)
+    export HARNESS_LIVE_GUARD=0
 }
 
 # необязательный override (AH_SANDBOX_OVERRIDE в env песка): локальные
@@ -84,6 +92,7 @@ clone_live_pg() { # имя контейнера живой БД: override > live
 
 clone_port_busy() {
     local p="$1"
+    case " ${STAND_RESERVED:-} " in *" $p "*) return 0 ;; esac
     if docker ps --format '{{.Ports}}' | grep -q ":${p}->"; then return 0; fi
     if command -v nc >/dev/null 2>&1 && nc -z -w 1 127.0.0.1 "$p" >/dev/null 2>&1; then return 0; fi
     return 1
@@ -129,6 +138,7 @@ AH_PGDATA_VOLUME=${proj}_pgdata
 AH_BACKEND_IMAGE=${AH_CLONE_BACKEND_IMAGE:-ai-harness-backend:latest}
 AH_FRONTEND_IMAGE=${AH_CLONE_FRONTEND_IMAGE:-ai-harness-frontend:latest}
 AH_DAEMON_IMAGE=${AH_CLONE_DAEMON_IMAGE:-ai-harness-daemon:latest}
+HARNESS_LIVE_GUARD=0
 EOF
 }
 
@@ -143,6 +153,7 @@ clone_load_env() { # live .env (секреты/DNS) -> профиль клона
     # shellcheck disable=SC1090
     . "$(clone_env_file "$1")"
     set +a
+    export HARNESS_LIVE_GUARD=0
 }
 
 clone_ensure_dump() { # КОД — свежий дамп живой БД (переиспользуем моложе порога)
@@ -298,6 +309,135 @@ clone_up() { # КОД
 
 clone_restore() { clone_clone_db "$@"; } # имя по СТ: восстановление клона из дампа
 
+# ===== Стенд задачи (решение владельца 25.12.2026, план «конвейер без владельца» 3.1) =====
+# Лёгкий стенд на время жизни задачи: postgres (копия живой БД) + backend
+# живого образа на своих портах 21000–29999. Фронтенд агент собирает из своей
+# ветки и запускает vite preview с прокси на бэкенд стенда (свой порт превью).
+# Демон поднимает стенд до прогона и убирает после закрытия задачи. Живой
+# контур на стенде не затрагивается; охрана мутаций (HARNESS_LIVE_GUARD) — 0.
+stand_project() { echo "harness-$1-stand"; }
+stand_db() { echo "ai_harness_stand_$1"; }
+stand_env_file() { echo "$DIR/.env.stand.$1"; }
+STAND_DUMP="$DIR/backups/stand_latest.sql.gz"
+STAND_LOCK="$DIR/.stand.lock"
+STAND_RESERVED=""
+
+stand_compose_files() { echo "-f $DIR/docker-compose.yml -f $DIR/docker-compose.stand.yml"; }
+
+stand_lock() { # mkdir атомарен: простой межпроцессный замок без flock (macOS)
+    local i=0
+    until mkdir "$STAND_LOCK" 2>/dev/null; do
+        i=$((i + 1))
+        # замок брошенного процесса (убит между lock и unlock) — снимаем через минуту
+        [ "$i" -ge 60 ] && { rmdir "$STAND_LOCK" 2>/dev/null || true; i=0; }
+        sleep 1
+    done
+    trap stand_unlock EXIT
+}
+stand_unlock() { rmdir "$STAND_LOCK" 2>/dev/null || true; }
+
+stand_write_env() { # КОД ПОРТ_PG ПОРТ_BE ПОРТ_PREVIEW ПОРТ_FE
+    local code="$1" proj
+    proj=$(stand_project "$code")
+    cat > "$(stand_env_file "$code")" <<EOF
+# Профиль стенда задачи — сгенерирован scripts/sandbox.sh stand up.
+COMPOSE_PROJECT_NAME=$proj
+AH_POSTGRES_PORT=$2
+AH_BACKEND_PORT=$3
+AH_PREVIEW_PORT=$4
+AH_FRONTEND_PORT=$5
+AH_PG_CNAME=$proj-postgres
+AH_BACKEND_CNAME=$proj-backend
+AH_FRONTEND_CNAME=$proj-frontend
+AH_DAEMON_CNAME=$proj-daemon
+AH_LITELLM_CNAME=$proj-litellm
+AH_BRIDGE_CNAME=$proj-litellm
+AH_ADMINER_CNAME=$proj-adminer
+POSTGRES_DB=$(stand_db "$code")
+AH_PGDATA_VOLUME=${proj}_pgdata
+HARNESS_LIVE_GUARD=0
+EOF
+}
+
+stand_load_env() {
+    if [ -f "$DIR/.env" ]; then
+        set -a
+        # shellcheck disable=SC1091
+        . "$DIR/.env"
+        set +a
+    fi
+    set -a
+    # shellcheck disable=SC1090
+    . "$(stand_env_file "$1")"
+    set +a
+    export HARNESS_LIVE_GUARD=0
+}
+
+stand_ensure_dump() { # общий свежий дамп для всех стендов (моложе порога — переиспользуем)
+    local age tmp
+    mkdir -p "$(dirname "$STAND_DUMP")"
+    if [ -f "$STAND_DUMP" ]; then
+        age=$(( $(date +%s) - $(file_mtime "$STAND_DUMP") ))
+        [ "$age" -lt $(( CLONE_DUMP_MAX_AGE_MIN * 60 )) ] && return 0
+    fi
+    tmp="$STAND_DUMP.$$.tmp"
+    docker exec "$(clone_live_pg)" pg_dump -U "${AH_LIVE_PG_USER:-harness}" \
+        -d "${AH_LIVE_PG_DB:-ai_harness}" | gzip > "$tmp"
+    mv "$tmp" "$STAND_DUMP"
+}
+
+stand_up() { # КОД — идемпотентно: поднятый стенд переиспользуется
+    local code proj db
+    code=$(clone_norm_code "${1:-}")
+    [ -n "$code" ] || clone_die "укажите код задачи: sandbox.sh stand up <КОД>"
+    proj=$(stand_project "$code")
+    db=$(stand_db "$code")
+    if [ ! -f "$(stand_env_file "$code")" ]; then
+        # демон поднимает стенды нескольких задач одновременно: выбор портов —
+        # под замком, занятые профилями других стендов порты исключаются
+        # (25.12.2026: четыре стенда выбрали одни порты — «port is allocated»)
+        stand_lock
+        # pipefail: без профилей cat/grep возвращают 1 — это не ошибка
+        STAND_RESERVED=$( (cat "$DIR"/.env.stand.* 2>/dev/null || true) | (grep -E '^AH_[A-Z]+_PORT=' || true) | cut -d= -f2 | tr '\n' ' ')
+        clone_pick_ports
+        # shellcheck disable=SC2086
+        set -- $CLONE_PORTS
+        stand_write_env "$code" "$1" "$2" "$3" "$4"
+        stand_unlock
+    fi
+    stand_load_env "$code"
+    if docker compose $(stand_compose_files) -p "$proj" ps -q backend 2>/dev/null | grep -q .; then
+        echo "stand: стенд $proj уже поднят — переиспользую"
+        return 0
+    fi
+    stand_ensure_dump
+    docker compose $(stand_compose_files) -p "$proj" up -d postgres
+    clone_wait_pg "$proj"
+    docker compose $(stand_compose_files) -p "$proj" exec -T postgres psql -U harness -d postgres \
+        -c "DROP DATABASE IF EXISTS \"$db\" WITH (FORCE)" -c "CREATE DATABASE \"$db\"" >/dev/null
+    if ! gzip -dc "$STAND_DUMP" | docker compose $(stand_compose_files) -p "$proj" exec -T postgres \
+        psql -U harness -d "$db" -v ON_ERROR_STOP=1 -q >/dev/null; then
+        docker compose $(stand_compose_files) -p "$proj" down -v --remove-orphans >/dev/null 2>&1 || true
+        clone_die "стенд: восстановление дампа не удалось — стенд снесён"
+    fi
+    # у стенда нет демона, но копия реестра и настроек не должна ничего запускать
+    docker compose $(stand_compose_files) -p "$proj" exec -T postgres psql -U harness -d "$db" \
+        -c "INSERT INTO app_setting (key,value) VALUES ('daemon.paused','true') ON CONFLICT (key) DO UPDATE SET value='true'" \
+        -c "INSERT INTO app_setting (key,value) VALUES ('qa.cleanup_enabled','false') ON CONFLICT (key) DO UPDATE SET value='false'" \
+        >/dev/null
+    docker compose $(stand_compose_files) -p "$proj" up -d --no-deps backend
+    echo "stand: стенд $proj поднят — backend http://127.0.0.1:$AH_BACKEND_PORT, БД 127.0.0.1:$AH_POSTGRES_PORT/$db, превью :$AH_PREVIEW_PORT"
+}
+
+stand_down() { # КОД
+    local code proj
+    code=$(clone_norm_code "${1:-}")
+    [ -n "$code" ] || clone_die "укажите код задачи: sandbox.sh stand down <КОД>"
+    proj=$(stand_project "$code")
+    docker compose -p "$proj" down -v --remove-orphans
+    rm -f "$(stand_env_file "$code")"
+}
+
 clone_refresh() { # КОД — свежий дамп поверх живого клона (СТ FNR-20 4.1.3)
     local code proj
     code=$(clone_norm_code "${1:-}")
@@ -383,6 +523,16 @@ case "$CMD" in
         PROJECT="${HARNESS_SANDBOX_PROJECT:-${COMPOSE_PROJECT_NAME:-harness-sandbox}}"
         cd "$DIR"
         docker compose $(compose_files) -p "$PROJECT" ps
+        ;;
+    stand)
+        case "${2:-}" in
+            up) stand_up "${3:-}" ;;
+            down) stand_down "${3:-}" ;;
+            *)
+                echo "использование: sandbox.sh stand up|down <КОД>" >&2
+                exit 1
+                ;;
+        esac
         ;;
     clone)
         SUB="${2:-}"

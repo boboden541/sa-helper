@@ -228,9 +228,11 @@ async def test_harness_not_attached_without_callbacks_or_sdk_support():
 
 
 async def test_bash_hook_denies_refused_and_asks_for_risky():
+    """Легаси-путь согласия (daemon.command_ask_wait=on); по умолчанию с
+    25.12.2026 ASK отказывается без вопроса — test_conveyor_autonomy."""
     from domain.verification.command_policy import policy_from_settings
 
-    policy = policy_from_settings({})
+    policy = policy_from_settings({"daemon.command_ask_wait": "on"})
     events: list[str] = []
 
     async def on_event(kind, text=None, data=None):

@@ -143,7 +143,8 @@ async def test_turn_idle_timeout_triggers_clean_failure(tmp_path):
     )
     report = await runner.run(req)
     assert report.status == "failed"
-    assert report.outcome_code == "timeout_work"
+    # 25.12.2026: тишина модели — свой код, попытку не тратит (ATTEMPT_FREE_OUTCOMES)
+    assert report.outcome_code == "timeout_idle"
     assert "ожидание ответа модели" in report.summary_md
     assert ("system", "timeout: turn_idle") in events
 

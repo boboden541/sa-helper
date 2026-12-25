@@ -140,14 +140,13 @@ async def test_list_tokens_breakdown(client, session):
     assert (row["tokensInput"], row["tokensOutput"], row["tokensCache"]) == (10, 2, 3)
 
 
-async def test_transition_requires_comment(client, _test_db):
-    """ФТ-FNR15-07: ручной переход без комментария → 400 (след «что сделано»)."""
+async def test_transition_without_comment_gets_system_trace(client, _test_db):
+    """Решение владельца 25.12: пустой комментарий не блокирует ручной переход —
+    след «что сделано» подставляет система (ФТ-FNR15-07 сохраняет хронику)."""
     code = await _mk_task(client)
     r = await client.post(f"/api/v1/tasks/{code}/transitions", json={"to": "todo"})
-    assert r.status_code == 400, r.text
-    assert "комментари" in r.json().get("message", "").lower()
-    r = await client.post(
-        f"/api/v1/tasks/{code}/transitions", json={"to": "todo", "comment": "начали работу"}
-    )
     assert r.status_code == 200, r.text
     assert r.json()["applied"] is True
+    chron = (await client.get(f"/api/v1/tasks/{code}/chronicle")).json()
+    items = chron if isinstance(chron, list) else chron.get("items", [])
+    assert any("без комментария" in (c.get("message") or "") for c in items)

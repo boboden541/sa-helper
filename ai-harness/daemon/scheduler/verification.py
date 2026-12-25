@@ -470,13 +470,20 @@ class VerificationMixin:
 
         return ask_person
 
-    def _create_tasks_factory(self, task, agent_id):
+    def _create_tasks_factory(self, task, agent_id, cfg: dict | None = None):
         """create_tasks(tasks) для раннера (AH-196): дети истории создаются ПО ХОДУ
         РАБОТЫ — та же доменная логика, что у блока tasks_create отчёта (AH-195):
         доменный create_task от агента прогона минует модерацию (дети сразу todo),
         коды — очередные номера проекта, идемпотентность по нормализованному
         title — общий хелпер с отчётом (helpers.active_child_titles). Колбэк
-        открывает свою сессию; задача прогона не история — ошибка инструмента."""
+        открывает свою сессию; задача прогона не история — ошибка инструмента.
+
+        25.12.2026 (план «конвейер без владельца», B-1.4/2.2/2.3): постановка
+        ребёнка проверяется на полноту (daemon.task_spec_check), теги контура
+        обязательны, порядок — полем depends_on (заголовки или коды): связь
+        blocked_by заводится сразу, и автостарт не берёт ребёнка до готовности
+        основы (AH-384: AUTO_START взял всех 8 детей за 35 секунд)."""
+        cfg_spec_mode = (cfg or {}).get("daemon.task_spec_check") or "strict"
 
         async def create_tasks(tasks: list[dict]) -> dict:
             from domain.model.validators import DomainError
@@ -504,6 +511,7 @@ class VerificationMixin:
                 created: list[dict] = []
                 skipped: list[str] = []
                 failed: list[str] = []
+                pending_deps: list[tuple[str, list[str]]] = []
                 for item in tasks:
                     if not isinstance(item, dict):
                         failed.append(f"элемент не объект: {str(item)[:80]}")
@@ -516,6 +524,24 @@ class VerificationMixin:
                     if title in active:
                         skipped.append(title)
                         continue
+                    # B-1.4 (решение владельца 25.12): постановка ребёнка —
+                    # самостоятельная и полная; неполную возвращаем агенту с
+                    # перечнем недостающего (исправит в той же сессии)
+                    spec_mode = (cfg_spec_mode or "strict").strip().lower()
+                    if spec_mode in ("strict", "warn"):
+                        from domain.model.task_spec import check_task_spec
+
+                        tags_in = normalize_child_tags(item.get("tags"))
+                        spec = check_task_spec(desc, tags_in)
+                        if not set(tags_in) & {"ui", "backend", "db"}:
+                            spec.ok = False
+                            spec.problems.append(
+                                "нет тега контура (ui | backend | db) — по нему демон "
+                                "поднимает стенд задачи"
+                            )
+                        if not spec.ok and spec_mode == "strict":
+                            failed.append(f"«{title[:80]}» — {spec.message()}")
+                            continue
                     priority = item.get("priority")
                     if priority not in ("low", "medium", "high", "critical"):
                         priority = story_priority  # нет/битый — дефолт: приоритет истории
@@ -542,12 +568,24 @@ class VerificationMixin:
                         continue
                     created.append({"code": child.code, "title": title})
                     active.add(title)  # повтор title внутри одного вызова — тоже дубль
+                    deps = item.get("depends_on") or []
+                    if isinstance(deps, str):
+                        deps = [deps]
+                    if deps:
+                        pending_deps.append((child.code, [str(d) for d in deps]))
+                # B-2.2: связи «заблокирована до» — после создания всех детей
+                # вызова (зависимость может указывать на соседа по заголовку)
+                from daemon.scheduler.child_deps import _link_child_dependencies
+
+                linked = await _link_child_dependencies(s, pending_deps, created, failed)
                 s.add(
                     _chronicle(
                         story_id,
                         "agent",
                         f"Подзадачи созданы агентом по ходу работы (create_tasks: "
-                        f"{len(created)} шт., пропущено дублей {len(skipped)})",
+                        f"{len(created)} шт., пропущено дублей {len(skipped)}"
+                        + (f", связей «после» {linked}" if linked else "")
+                        + ")",
                     )
                 )
                 if failed:
@@ -689,11 +727,21 @@ class VerificationMixin:
         proj_mode = getattr(project, "command_policy_mode", None) if project is not None else None
         if proj_mode:
             effective_cfg = {**cfg, "daemon.command_policy": proj_mode}
+        zones: list[str] = []
+        if project is not None and project.path:
+            from infrastructure.paths import host_to_container
+
+            root = host_to_container(project.path).rstrip("/")
+            zones += [
+                f"{root}/.harness/plans/{task.code}",
+                f"{root}/.harness/worktrees/{task.code}",
+            ]
         return policy_from_settings(
             effective_cfg,
             await self._allowed_commands(session, task.project_id),
             trusted_hosts=hosts,
             task_code=task.code,
+            own_zones=tuple(zones),
         )
 
 

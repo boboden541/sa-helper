@@ -53,12 +53,17 @@ CAPSULE_SECTIONS: tuple[tuple[str, int], ...] = (
     ("workspace_state", 500),
 )
 CAPSULE_TOTAL = 6000
+# B-5.3 (25.12.2026, AH-384: 887 перечитываний тех же файлов следующими
+# сессиями): необязательная карта кода — «файл:строки — что там» — передаёт
+# знание кода, а не только «что сделано»; у неё свой бюджет сверх 6000
+CAPSULE_OPTIONAL: tuple[tuple[str, int], ...] = (("code_map", 2500),)
 _CAPSULE_TITLES = {
     "goal_and_constraints": "Цель и инварианты",
     "done_and_verified": "Сделано и проверено (коммиты, зелёные проверки)",
     "next_step": "Следующий шаг (файл:строка)",
     "pitfalls_and_dead_ends": "Тупики и грабли (что не сработало)",
     "workspace_state": "Состояние workspace (ветка, статус, ресурсы)",
+    "code_map": "Карта кода (файл:строки — что там; не перечитывай целиком)",
 }
 
 
@@ -88,11 +93,21 @@ def build_capsule_md(sections: dict) -> str:
     total = sum(len(t) for t in clean.values())
     if total > CAPSULE_TOTAL:
         errors.append(f"сумма секций {total} симв. — лимит {CAPSULE_TOTAL}")
+    optional: dict[str, str] = {}
+    for key, limit in CAPSULE_OPTIONAL:
+        val = sections.get(key)
+        if isinstance(val, str) and val.strip():
+            if len(val.strip()) > limit:
+                errors.append(f"{key}: {len(val.strip())} симв. — лимит {limit}, сократи")
+            else:
+                optional[key] = val.strip()
     if errors:
         raise ValueError("капсула не принята: " + "; ".join(errors))
     lines = ["# Handoff-капсула (миграция контекста, FNR-21)"]
     for key, _limit in CAPSULE_SECTIONS:
         lines += ["", f"## {_CAPSULE_TITLES[key]}", clean[key]]
+    for key, text in optional.items():
+        lines += ["", f"## {_CAPSULE_TITLES[key]}", text]
     return "\n".join(lines)
 
 
@@ -431,13 +446,24 @@ class HandoffMixin:
 
                 handoff_md = report.handoff_md if report is not None else None
                 fallback = not (handoff_md or "").strip()
+                # стоп-кран окна контекста (явный маркер watermark в логе) — перенос
+                # работы, не остановка человеком (25.12.2026): честная причина и
+                # код context_migration; ручная остановка человеком — как прежде
+                from daemon.scheduler.helpers import is_context_stop
+
+                ctx_stop = (
+                    zone is None
+                    and not run.project_deleting
+                    and await self._pause_zone_reason(session, fresh) is None
+                    and await is_context_stop(session, run_id)
+                )
                 if fallback:
                     text = await _fallback_document(session, fresh, run, run_cwd, report)
-                    reason_code = "paused"
+                    reason_code = "context_migration" if ctx_stop else "paused"
                 else:
                     # документ сохраняется как есть: файл — точная копия отчёта
                     text = handoff_md
-                    reason_code = "handoff"
+                    reason_code = "context_migration" if ctx_stop else "handoff"
 
                 # прогон закончился: его открытые вопросы закрываются —
                 # человек не отвечает в пустоту (как в _apply_report_txn)
@@ -496,7 +522,10 @@ class HandoffMixin:
                 # требует stop_requested_at — при паузе без запроса условный
                 # UPDATE ниже остаётся честным no-op); статус задачи и
                 # retry_count НЕ меняются
-                head = f"работа остановлена ({zone})" if zone else "остановлен по запросу"
+                if ctx_stop:
+                    head = "окно контекста переполнено — перенос в новую сессию"
+                else:
+                    head = f"работа остановлена ({zone})" if zone else "остановлен по запросу"
                 detail = (
                     f"{head} — агент не оставил документ, составлен демоном"
                     if fallback
