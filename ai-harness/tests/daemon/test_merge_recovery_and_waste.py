@@ -12,6 +12,7 @@ import pytest
 from infrastructure.git.worktree import (
     MergeConflict,
     _merge_locked,
+    _sync_locked,
     abort_merge_hard,
 )
 
@@ -136,3 +137,17 @@ async def test_submit_report_checks_checklist_gate_in_session(_test_db):
         ],
     }
     assert (await validate(closing))["ok"] is True
+
+
+async def test_sync_conflict_leaves_task_copy_clean(tmp_path):
+    """Догон ветки истории в ветку задачи с конфликтом: копия задачи не
+    остаётся полуслитой, файлы конфликта — точные (не весь дифф веток)."""
+    root, wt = await _repo_with_conflict(tmp_path)
+    task_wt = tmp_path / "task_wt"
+    await _run(root, "worktree", "add", "-q", str(task_wt), "task/X")
+    res = await _sync_locked(root, task_wt, "task/X", "story/S-1")
+    assert res["reason"] == "conflict" and res["files"] == ["a.txt"]
+    gitdir = Path((await _run(task_wt, "rev-parse", "--git-dir")).strip())
+    if not gitdir.is_absolute():
+        gitdir = task_wt / gitdir
+    assert not (gitdir / "MERGE_HEAD").exists()

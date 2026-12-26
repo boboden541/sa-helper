@@ -399,6 +399,10 @@ async def _sync_locked(root: Path, wt: Path, branch: str, base_branch: str) -> d
     if not (wt / ".git").exists():
         return {"synced": False, "reason": "no_worktree"}
     await hide_linked_tools(wt)
+    # незавершённое слияние прошлого догона (abort падал «not uptodate») —
+    # снимаем, иначе агент стартует в полуслитой копии (26.12.2026)
+    if await _merge_in_progress(wt):
+        await abort_merge_hard(wt)
     try:
         await _git(["merge-base", "--is-ancestor", base_branch, branch], cwd=root)
         return {"synced": False, "reason": "up_to_date"}
@@ -418,20 +422,26 @@ async def _sync_locked(root: Path, wt: Path, branch: str, base_branch: str) -> d
             "cannot merge",
             "uncommitted changes",
         )
-        if any(mark in stderr for mark in dirty_marks):
+        if any(mark in stderr for mark in dirty_marks) and not await _merge_in_progress(wt):
             # пересекающаяся грязь: слияние не началось (abort не нужен),
             # незакоммиченный след сессии не тронут
             return {"synced": False, "reason": "dirty", "stderr": stderr[:400]}
-        try:
-            await _git(["merge", "--abort"], cwd=wt)
-        except GitError:
-            log.warning("sync: merge --abort не удался в %s", wt, exc_info=True)
-        try:
-            files = (
-                await _git(["diff", "--name-only", f"{base_branch}...{branch}"], cwd=root)
-            ).splitlines()
-        except GitError:
-            files = []
+        files: list[str] = []
+        if await _merge_in_progress(wt):
+            try:
+                out = await _git(["diff", "--name-only", "--diff-filter=U"], cwd=wt)
+                files = [ln for ln in out.splitlines() if ln.strip()]
+            except GitError:
+                files = []
+        if not await abort_merge_hard(wt):
+            log.warning("sync: копия %s осталась в состоянии слияния", wt)
+        if not files:
+            try:
+                files = (
+                    await _git(["diff", "--name-only", f"{base_branch}...{branch}"], cwd=root)
+                ).splitlines()
+            except GitError:
+                files = []
         return {"synced": False, "reason": "conflict", "files": files[:10]}
 
 
