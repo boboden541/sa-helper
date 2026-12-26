@@ -86,23 +86,100 @@ def render_psi_md(
     return "\n".join(lines)
 
 
+async def _psi_file_path(session: AsyncSession, story: Task) -> str:
+    user_path = (story.psi_path or "").strip() if story.psi_path else ""
+    if not user_path:
+        project = await session.get(Project, story.project_id)
+        base = (project.path if project else "").rstrip("/")
+        user_path = f"{base}/.harness/psi/{story.code}/psi.md" if base else ""
+    return user_path
+
+
 async def save_psi_file(session: AsyncSession, story: Task, md: str) -> str:
     """Пишет psi.md по пути истории (или в стандартное место); возвращает путь как на компьютере."""
     import os
 
     from infrastructure.paths import host_to_container
 
-    user_path = (story.psi_path or "").strip() if story.psi_path else ""
-    if not user_path:
-        project = await session.get(Project, story.project_id)
-        base = (project.path if project else "").rstrip("/")
-        user_path = f"{base}/.harness/psi/{story.code}/psi.md" if base else ""
+    user_path = await _psi_file_path(session, story)
     if not user_path:
         raise DomainError("Путь сохранения ПСИ не задан и путь проекта неизвестен")
     target = Path(host_to_container(user_path))
     os.makedirs(target.parent, exist_ok=True)
     target.write_text(md, encoding="utf-8")
     return user_path
+
+
+async def registered_document_md(session: AsyncSession, story: Task) -> str | None:
+    """Текст зарегистрированного файла ПСИ последней версии — целиком, с вводной
+    частью (правила, подготовка). None — файла нет или он не той версии."""
+    from infrastructure.paths import host_to_container
+
+    latest = (
+        await session.execute(
+            sa.select(sa.func.max(PsiDocument.version)).where(PsiDocument.story_id == story.id)
+        )
+    ).scalar_one()
+    user_path = await _psi_file_path(session, story)
+    if latest is None or not user_path:
+        return None
+    try:
+        text = Path(host_to_container(user_path)).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    return text if f"**Версия документа:** v{latest}." in text else None
+
+
+async def manager_rejection(session: AsyncSession, story_id) -> tuple[int, str] | None:
+    """(версия, причины) — если ПСИ-редактор отклонил ПОСЛЕДНЮЮ версию документа."""
+    chk = (
+        await session.execute(
+            sa.select(Checklist).where(Checklist.task_id == story_id, Checklist.kind == "psi")
+        )
+    ).scalar_one_or_none()
+    latest = (
+        await session.execute(
+            sa.select(sa.func.max(PsiDocument.version)).where(PsiDocument.story_id == story_id)
+        )
+    ).scalar_one()
+    if (
+        chk is None
+        or latest is None
+        or chk.manager_review_state != "rejected"
+        or chk.manager_review_version != latest
+    ):
+        return None
+    from repository.models import ChroniclePayload
+
+    row = (
+        await session.execute(
+            sa.select(Chronicle.message, ChroniclePayload.body)
+            .outerjoin(ChroniclePayload, ChroniclePayload.id == Chronicle.payload_id)
+            .where(
+                Chronicle.task_id == story_id,
+                Chronicle.event_type == "psi",
+                Chronicle.message.startswith(f"ПСИ v{latest}: редактор ОТКЛОНИЛ"),
+            )
+            .order_by(Chronicle.created_at.desc())
+            .limit(1)
+        )
+    ).first()
+    note = (row[1] or row[0]) if row else "(причины не записаны — см. отчёт ПСИ-редактора)"
+    return latest, note
+
+
+async def unresolved_psi_rejection(session: AsyncSession, task: Task) -> tuple[int, str] | None:
+    """Отказ редактора, который ещё не отработан новой версией — только на стадии
+    составления ПСИ (kind=review без naive_review); на прочих стадиях None."""
+    from domain.flow.behaviors import K_REVIEW, NAIVE_REVIEW, status_def
+
+    try:
+        sdef = await status_def(session, task)
+    except Exception:  # noqa: BLE001 — статуса нет в графе
+        return None
+    if sdef is None or sdef.kind != K_REVIEW or NAIVE_REVIEW in (sdef.behaviors or ()):
+        return None
+    return await manager_rejection(session, task.id)
 
 
 async def create_version(
@@ -213,7 +290,12 @@ async def create_version(
         carried_rows: list[ChecklistItem] = []
         # полный документ = перенесённые секции (в прежнем порядке) + дельта-секции
         full_sections: list[dict] = []
+        # одноимённая секция payload вытесняет старую: сквозная секция без
+        # taskCode (Г10) иначе переносилась И приходила заново — дубль пунктов
+        payload_heads = {str(sec.get("heading", "")).strip() for sec in sections}
         for head, items_ in old_sections:
+            if head is not None and head.text.strip() in payload_heads:
+                continue
             kept = [
                 i
                 for i in items_
@@ -395,17 +477,19 @@ async def set_manager_review(
     ).scalar_one()
     chk.manager_review_version = latest
     chk.manager_review_state = "approved" if verdict else "rejected"
-    session.add(
-        Chronicle(
-            task_id=story.id,
-            event_type="psi",
-            author_id=reviewer.id,
-            author_kind="agent" if reviewer.user_type == "agent" else "human",
-            message=(
-                f"ПСИ v{latest}: редактор {'одобрил' if verdict else 'ОТКЛОНИЛ'}"
-                + (f": {(note or '')[:300]}" if note and not verdict else "")
-            ),
-        )
+    from usecase.journal.chronicle import append
+
+    # полные причины — в payload: составитель обязан увидеть их целиком
+    # (AH-384: срез до 300 знаков → правки вслепую, v1–v3 отклонены)
+    await append(
+        session,
+        story.id,
+        "psi",
+        "agent" if reviewer.user_type == "agent" else "human",
+        f"ПСИ v{latest}: редактор {'одобрил' if verdict else 'ОТКЛОНИЛ'}"
+        + (f": {(note or '')[:300]}" if note and not verdict else ""),
+        author_id=reviewer.id,
+        payload=note if note and not verdict else None,
     )
     await session.commit()
     return {"version": latest, "state": chk.manager_review_state}

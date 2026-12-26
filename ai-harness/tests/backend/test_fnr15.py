@@ -474,3 +474,27 @@ async def test_delta_drops_heading_of_fully_affected_section(client, _test_db):
 
     msg = await _psi_composed_message(story, 2)
     assert "перенесено 1" in msg, f"в хронике должна быть пометка переноса: {msg}"
+
+
+async def test_delta_payload_section_replaces_same_named_old_section(client, _test_db):
+    """AH-384 26.12: полная перерегистрация в режиме дельты — сквозная секция
+    без taskCode приходит заново и вытесняет одноимённую старую, а не
+    дублирует её пункты (перенос + payload)."""
+    story, child = await _mk_story_with_child(client)
+    sections = [
+        {
+            "heading": "Г1. Секция с задачей",
+            "items": [{"action": "Пункт про ребёнка", "expected": "Ок", "taskCode": child}],
+        },
+        {"heading": "Г10. Сквозная", "items": [{"action": "Сквозной пункт", "expected": "Ок"}]},
+    ]
+    r = await client.post(f"/api/v1/stories/{story}/psi", json={"sections": sections})
+    assert r.status_code == 200, r.text
+    r = await client.post(f"/api/v1/stories/{story}/psi", json={"sections": sections})
+    assert r.status_code == 200, r.text
+
+    items = await _psi_items(client, story)
+    heads = [i["text"] for i in items if i["kind"] == "heading"]
+    texts = [i["text"] for i in items if i["kind"] == "item"]
+    assert heads == ["Г1. Секция с задачей", "Г10. Сквозная"], heads
+    assert texts == ["Пункт про ребёнка", "Сквозной пункт"], texts

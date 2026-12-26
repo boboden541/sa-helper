@@ -180,6 +180,19 @@ async def build_context_md(session: AsyncSession, task: Task, light: bool = Fals
             parts.append(
                 f"\nПлан ПСИ актуален: эталон v{task.ref_version}, план заверен v{plan_ref}."
             )
+        from usecase.story.psi import unresolved_psi_rejection
+
+        rejected = await unresolved_psi_rejection(session, task)
+        if rejected is not None:
+            rej_version, rej_note = rejected
+            parts.append(
+                f"\n⚠ ПСИ v{rej_version} ОТКЛОНЁН ПСИ-редактором — этап НЕ завершён. "
+                f"Исправь документ по причинам ниже и зарегистрируй v{rej_version + 1} "
+                "инструментом mcp__harness__register_psi; без новой версии отчёт "
+                "success не принимается. Редактор видит документ целиком (вводная "
+                "часть + пункты): подготовку, на которую ссылаются пункты, держи в "
+                "документе, а не в досье.\nПричины отказа:\n" + rej_note[:6000]
+            )
 
         # ФТ-FNR15-02: дельта-брифинг — какие пункты плана затронуты с момента
         # последней регистрации версии документа. База = created_at последнего
@@ -666,9 +679,18 @@ async def _psi_review_bundle(session: AsyncSession, task: Task) -> str:
         "POST и любые записи в живой конвейер запрещены — демон применит "
         "вердикт сам, рёбра M3b/M3c автоматические.",
         "- бюджет: уложись в 60 минут; застрял — psi_verdict=false с причинами.",
+        "- чеклист ПСИ (kind=psi) — план документа, не твой: свои шаги ведёшь в kind=reviewer.",
         "\n## Документ ПСИ",
-        "\n".join(doc_lines) or "(документ пуст)",
     ]
+    from usecase.story.psi import registered_document_md
+
+    # документ целиком (вводная часть с правилами и подготовкой + пункты): без
+    # вводной ревизор отклонял ссылки на «Шаг 2б подготовки» (AH-384, v1–v3)
+    full_md = await registered_document_md(session, task)
+    if full_md:
+        parts.append(marker_re.sub(r"«\1» (значение подставится при прогоне)", full_md))
+    else:
+        parts.append("\n".join(doc_lines) or "(документ пуст)")
 
     project = await session.get(Project, task.project_id)
     if project and project.path:

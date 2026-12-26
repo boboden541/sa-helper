@@ -241,33 +241,26 @@ CONTEXT_SECTION_TITLE = "## Handoff — документ предыдущего 
 
 
 async def last_interrupt_run_id(session, task_id, agent_id, status_key) -> str | None:
-    """id последнего закрытого прогона задачи: предпочтение — обрыв ЭТОГО ЖЕ
-    агента на том же статусе (хвост чужого агента вводил в заблуждение),
-    фолбэк — любой обрыв; порядок предпочтений бывшего inline-запроса run.py,
-    сортировка по started_at. Вынесено из run.py (§4.3.4) без смены поведения."""
-    run_id = (
+    """id обрыва, с которого продолжать: последний закрытый прогон ЭТОГО ЖЕ
+    статуса, если он оборван (failed/interrupted); иначе None (§4.3.4)."""
+    # решает ПОСЛЕДНИЙ закрытый прогон этапа (AC-4.3.4.6): успех после обрыва
+    # гасит старую капсулу. Раньше success пропускался, а фолбэк брал обрыв
+    # любого этапа — ПСИ-редактор получал капсулу составителя, составитель —
+    # устаревшую «ждём ревизию» (AH-384, 26.12.2026)
+    del agent_id  # статус определяет этап; агент этапа может смениться
+    row = (
         await session.execute(
             sa.text(
-                "SELECT id FROM task_run WHERE task_id = :t "
-                "AND outcome IN ('failed', 'interrupted') "
-                "AND agent_id = :a AND status_key = :sk "
+                "SELECT id, outcome FROM task_run WHERE task_id = :t "
+                "AND finished_at IS NOT NULL AND status_key = :sk "
                 "ORDER BY started_at DESC LIMIT 1"
             ),
-            {"t": str(task_id), "a": str(agent_id), "sk": status_key},
+            {"t": str(task_id), "sk": status_key},
         )
-    ).scalar_one_or_none()
-    if run_id is None:
-        run_id = (
-            await session.execute(
-                sa.text(
-                    "SELECT id FROM task_run WHERE task_id = :t "
-                    "AND outcome IN ('failed', 'interrupted') "
-                    "ORDER BY started_at DESC LIMIT 1"
-                ),
-                {"t": str(task_id)},
-            )
-        ).scalar_one_or_none()
-    return None if run_id is None else str(run_id)
+    ).first()
+    if row is None or row[1] not in ("failed", "interrupted"):
+        return None
+    return str(row[0])
 
 
 async def handoff_document_block(session, task_id, run_id) -> str | None:
