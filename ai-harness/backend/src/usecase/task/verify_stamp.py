@@ -10,16 +10,23 @@ lint-фиксов. Продуктовый коммит печать сжигае
 Границы продукта консервативны: всё, что не признано инфраструктурой явно,
 считается продуктом. Слияния main приходят merge-коммитами и исключаются
 (--no-merges) — догон main печати не сжигает.
+
+FNR-22 4.1.3: исключение — файлы интерфейса. Вид экрана зависит от общих
+стилей и компонентов, которые меняют соседи: догон ветки истории/main,
+принёсший файл из маски интерфейса (настройка stamps.ui_mask), печати и
+пере-использование проверок сжигает (AH-387: «дельта нулевая» после чужих стилей).
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import fnmatch
+import json
 import uuid
 
 import sqlalchemy as sa
 from infrastructure.git.worktree import GitError, _git
-from repository.models import Project, TaskStamp
+from repository.models import AppSetting, Project, TaskStamp
 from sqlalchemy.ext.asyncio import AsyncSession
 
 # инфраструктура: документация, служебные каталоги конвейера, markdown
@@ -30,6 +37,41 @@ INFRA_NAMES = {"changelog.md", "license", ".gitignore"}
 # вид печати «checks» — пере-использование зелёных пачек (СТ FNR-19 4.2.1):
 # head_commit = «<HEAD ветки>:<отпечаток грязной продуктовой части>»
 CHECKS_STAMP_KIND = "checks"
+
+# FNR-22 4.1.3: маска файлов интерфейса — догон, принёсший такой файл, сжигает
+# печати; значение — JSON-список glob или строки через запятую/перевод строки,
+# «[]» отключает правило
+UI_MASK_KEY = "stamps.ui_mask"
+UI_MASK_DEFAULT = ("**/frontend/**", "frontend/**")
+
+
+def parse_ui_mask(value: str | None) -> tuple[str, ...]:
+    if value is None:
+        return UI_MASK_DEFAULT
+    text = value.strip()
+    if not text:
+        return UI_MASK_DEFAULT
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = [part for chunk in text.splitlines() for part in chunk.split(",")]
+    if isinstance(data, str):
+        data = [data]
+    if not isinstance(data, list):
+        return UI_MASK_DEFAULT
+    return tuple(str(g).strip() for g in data if str(g).strip())
+
+
+async def ui_mask(session: AsyncSession) -> tuple[str, ...]:
+    value = (
+        await session.execute(sa.select(AppSetting.value).where(AppSetting.key == UI_MASK_KEY))
+    ).scalar_one_or_none()
+    return parse_ui_mask(value)
+
+
+def in_ui_mask(path: str, globs: tuple[str, ...]) -> bool:
+    p = (path or "").strip().lstrip("./")
+    return any(fnmatch.fnmatch(p, g.replace("**", "*")) for g in globs)
 
 
 def is_infra_path(path: str) -> bool:
@@ -112,7 +154,8 @@ async def product_files_since(
     session: AsyncSession, task, head_commit: str, mask=None
 ) -> list[str]:
     """Продуктовые файлы, изменённые на ветке с момента зачёта. Merge-коммиты
-    (догон main) исключаются — печать сжигает только СВОЯ продуктовая работа.
+    (догон main) исключаются — печать сжигает только СВОЯ продуктовая работа,
+    кроме принесённых догоном файлов маски интерфейса (FNR-22 4.1.3).
     mask(путь)→True — файл не считается продуктом (маска проверок _checks_mask:
     документация не перезапускает проверки, СТ FNR-19 4.2.1)."""
     root = await _branch_root(session, task)
@@ -154,6 +197,25 @@ async def product_files_since(
         out += "\n" + "\n".join(
             ln[len("diff --cc ") :] for ln in combined.splitlines() if ln.startswith("diff --cc ")
         )
+        # FNR-22 4.1.3: что принесли догоны (разница merge с первым родителем) —
+        # файлы интерфейса сжигают печать, остальное чужое — нет
+        globs = await ui_mask(session)
+        if globs:
+            brought = await _git(
+                [
+                    "log",
+                    "--first-parent",
+                    "--merges",
+                    "--diff-merges=first-parent",
+                    "--name-only",
+                    "--format=",
+                    f"{head_commit}..refs/heads/{branch}",
+                ],
+                cwd=root,
+            )
+            out += "\n" + "\n".join(
+                f for f in brought.splitlines() if f.strip() and in_ui_mask(f, globs)
+            )
     except GitError:
         # ветку переписали/удалили — зачёту доверять нельзя
         return ["<ветка недоступна>"]

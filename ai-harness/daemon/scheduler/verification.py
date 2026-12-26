@@ -17,11 +17,9 @@ from repository.models import Project, Task, TaskCheck, User
 from daemon.checks import (
     CheckConfigError,
     CheckOutcome,
-    changed_files,
     config_error_outcome,
     load_checks,
     run_checks,
-    select_checks,
     worktree_fingerprint,
 )
 from daemon.questions import open_question
@@ -75,17 +73,21 @@ class VerificationMixin:
         cfg,
         has_gate: bool = False,
         base_branch: str | None = None,
+        only_ids: frozenset[str] | None = None,
     ) -> list[CheckOutcome]:
         """Проверки из .harness/checks.json корня проекта, запущенные в cwd прогона.
         Нет файла — пусто (гейт не мешает); файл нечитаем — неизвестность.
         FNR-21 FR-5.1: профиль fast (рабочие статусы) / full (приёмка) и
-        дельта ветки для paths-фильтра."""
+        дельта ветки для paths-фильтра. only_ids — только эти проверки
+        (остальные перенесены из зелёной пачки, FNR-22 4.1.3)."""
         if not project_root or not cwd:
             return []
         try:
             defs = load_checks(Path(project_root))
         except CheckConfigError as err:
             return [config_error_outcome(err)]
+        if only_ids is not None:
+            defs = [d for d in defs if d.id in only_ids]
         if not defs:
             return []
         timeout = int(cfg.get("daemon.check_timeout_seconds") or 600)
@@ -240,54 +242,24 @@ class VerificationMixin:
         has_gate,
         cfg,
         base_branch: str | None = None,
-    ) -> bool:
-        """Пере-использование зелёной пачки (СТ FNR-19 4.2.1): последняя пачка
-        (любой origin — её видит и гейт) зелёная, состав проверок совпадает с
-        текущим статусом, продуктовая дельта с зачёта не менялась (коммиты —
-        по маске печатей с учётом .harness, грязная часть — отпечатком
-        worktree). Красная пачка/с неизвестностями — всегда полный перегон."""
-        from usecase.task.gates import latest_batch_verdict
-        from usecase.task.verify_stamp import (
-            _checks_mask,
-            checks_stamp_fingerprint,
-            product_files_since,
-        )
+    ):
+        """План пере-использования зелёной пачки по проверкам (СТ FNR-19 4.2.1,
+        FNR-22 4.1.3): None — полный перегон; иначе какие проверки переносятся,
+        а какие (области e2e/visual/story) исполняются заново."""
+        from daemon.scheduler.check_reuse import reuse_plan
 
-        try:
-            defs = load_checks(Path(project_root))
-        except CheckConfigError:
-            return False
-        if not defs:
-            return False
-        head_part, _, dirty_part = (stamp.head_commit or "").partition(":")
-        if not head_part or not dirty_part:
-            return False
-        timeout = int(cfg.get("daemon.check_timeout_seconds") or 600)
-        profile = "fast" if status_kind == "work" else "full"
-        changed = (
-            await changed_files(Path(cwd), base_branch) if any(d.paths for d in defs) else None
+        return await reuse_plan(
+            self._maker,
+            task,
+            project_root,
+            cwd,
+            stamp,
+            status_key,
+            status_kind,
+            has_gate,
+            cfg,
+            base_branch=base_branch,
         )
-        applicable = {
-            d.id
-            for d, _t in select_checks(
-                defs,
-                status_key,
-                status_kind,
-                timeout,
-                has_gate,
-                profile=profile,
-                changed=changed,
-            )
-        }
-        async with self._maker() as s:
-            verdict, batch_ids = await latest_batch_verdict(s, task.id)
-            committed = await product_files_since(s, task, head_part, mask=_checks_mask)
-        if verdict != "green" or set(batch_ids) != applicable:
-            return False
-        parts = await checks_stamp_fingerprint(Path(cwd))
-        if parts is None or parts[1] != dirty_part:
-            return False
-        return not committed
 
     async def _after_run(
         self, task, agent, report, run_id, cwd: str | None, status_key: str, cfg
@@ -311,9 +283,9 @@ class VerificationMixin:
 
                 stamp = await active_stamp(s, task.id, CHECKS_STAMP_KIND)
             outcomes: list[CheckOutcome] = []
-            reused = False
+            plan = None
             if stamp is not None and project_root and cwd:
-                reused = await self._checks_reusable(
+                plan = await self._checks_reusable(
                     task,
                     project_root,
                     cwd,
@@ -324,6 +296,7 @@ class VerificationMixin:
                     cfg,
                     base_branch=base_branch,
                 )
+            reused = plan is not None and not plan.rerun
             if not reused:
                 outcomes = await self._run_project_checks(
                     project_root,
@@ -333,7 +306,13 @@ class VerificationMixin:
                     cfg,
                     has_gate,
                     base_branch=base_branch,
+                    only_ids=plan.rerun if plan is not None else None,
                 )
+            if plan is not None and plan.rerun and plan.reuse:
+                from daemon.scheduler.check_reuse import carried_outcomes
+
+                async with maker() as s:
+                    outcomes = await carried_outcomes(s, task.id, plan.reuse) + outcomes
             fp = await worktree_fingerprint(Path(cwd) if cwd else None)
             async with maker() as s:
                 fresh = (
@@ -371,7 +350,7 @@ class VerificationMixin:
                             s.add(_chronicle(fresh.id, "agent", session_msg))
                         await self._maybe_check_crank(s, fresh, outcomes, cfg)
                         await self._mint_checks_stamp_if_green(s, fresh, cwd, outcomes)
-                    await self._record_claims(s, fresh, run_id, report, cwd)
+                    await self._record_claims(s, fresh, run_id, report, cwd, stage_kind=kind)
                 await self._record_unknowns(s, fresh, run_id, report)
                 if not status_left:
                     await self._record_stall(s, fresh, fp, report, outcomes)
@@ -704,9 +683,9 @@ class VerificationMixin:
                 base_branch=base_branch,
             )
             async with maker() as s:
-                await self._record_checks(s, task.id, run_id, outcomes, origin="agent")
+                rows = await self._record_checks(s, task.id, run_id, outcomes, origin="agent")
                 await s.commit()
-            return _checks_payload(outcomes)
+            return _checks_payload(outcomes, rows[0].batch_id if rows else None)
 
         return self_check
 
@@ -745,8 +724,9 @@ class VerificationMixin:
         )
 
 
-def _checks_payload(outcomes: list[CheckOutcome]) -> dict:
-    """Ответ harness_check агенту: машинный JSON + короткая сводка."""
+def _checks_payload(outcomes: list[CheckOutcome], batch_id=None) -> dict:
+    """Ответ harness_check агенту: машинный JSON + короткая сводка; batch —
+    ссылка на пачку для доказательств (FNR-22 4.1.5: check:<пачка>[/<id>])."""
     failed = [o for o in outcomes if not (o.passed and not o.unknowns)]
     lines = []
     for o in outcomes:
@@ -777,4 +757,5 @@ def _checks_payload(outcomes: list[CheckOutcome]) -> dict:
         "passed": not failed,
         "summary": summary,
         "report": "\n".join(line for line in lines if line.strip()),
+        "batch": f"check:{str(batch_id)[:8]}" if batch_id else None,
     }

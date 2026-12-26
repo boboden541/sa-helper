@@ -39,11 +39,11 @@ async def verification_block(session: AsyncSession, task: Task) -> str | None:
             )
         ).all()
         lines = []
-        for _check, title, passed, unknowns, detail, origin in rows:
+        for check, title, passed, unknowns, detail, origin in rows:
             ok = passed and not (unknowns or [])
             mark = "✅" if ok else "❌"
             who = "агент (harness_check)" if origin == "agent" else "демон"
-            lines.append(f"- {mark} {title} [{who}]")
+            lines.append(f"- {mark} {title} [{who}] (id {check})")
             if unknowns:
                 lines.append(f"  - не удалось проверить: {'; '.join(unknowns)[:300]}")
             if not ok and detail:
@@ -55,7 +55,9 @@ async def verification_block(session: AsyncSession, task: Task) -> str | None:
             head = "## Программные проверки (.harness/checks.json) — последняя пачка"
             if failed_n:
                 head += f": НЕ ПРОЙДЕНО {failed_n} — переход вперёд заблокирован, исправь"
-            parts.append(head + "\n" + "\n".join(lines))
+            # FNR-22 4.1.5: ссылка на результат для доказательств «проверено»
+            ref = f"Ссылка на эту пачку в доказательствах: check:{str(latest_batch)[:8]}[/<id>]"
+            parts.append(head + "\n" + ref + "\n" + "\n".join(lines))
 
     latest_run = (
         await session.execute(

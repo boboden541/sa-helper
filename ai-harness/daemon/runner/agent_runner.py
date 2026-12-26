@@ -82,10 +82,8 @@ class RunRequest:
     resource_register: Callable[..., Awaitable[dict]] | None = None
     command_policy: dict | None = None
     command_ask: Callable[[str], Awaitable[dict]] | None = None
-    # канал доставки команды остановки (СТ §4.3.2, AH-287): опрос отметки
-    # stop_requested() -> bool (SELECT по PK на каждый вызов инструмента) и
-    # факты stop_facts() -> dict; None — канал не подключён (легаси-вызовы,
-    # тесты) — по образцу ask_person/command_ask
+    # канал остановки (СТ §4.3.2, AH-287): stop_requested() -> bool (SELECT по PK
+    # на каждый вызов инструмента), stop_facts() -> dict; None — не подключён
     stop_requested: Callable[[], Awaitable[bool]] | None = None
     stop_facts: Callable[[], Awaitable[dict]] | None = None
     # общее состояние канала остановки: пишут хуки (stop_hook/bash_hook),
@@ -102,6 +100,7 @@ class RunRequest:
     # FNR-21 FR-1.3 + FR-3.2: живой чеклист и структурированная сдача отчёта
     checklist_sync: Callable[..., Awaitable[dict]] | None = None
     validate_report: Callable[[dict], Awaitable[dict]] | None = None
+    resolve_records: Callable[[list], Awaitable[dict]] | None = None  # FNR-22 4.1.5
     submitted_report: RunReport | None = None
     # FNR-21 FR-8.1: обрезка вывода инструментов (spill-to-file)
     outputs_dir: str | None = None  # каталог spill-файлов, координаты контейнера

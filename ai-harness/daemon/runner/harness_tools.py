@@ -103,7 +103,8 @@ def harness_tools_note(req: RunRequest) -> str:
     lines.append(
         "- mcp__harness__verify_claims — ПРОВЕРЬ доказательства (claims) этим "
         "инструментом ПЕРЕД отчётом: битые ссылки путь:строка чинятся сразу, "
-        "а не отклоняют переход гейтом и не сжигают прогон."
+        "а не отклоняют переход гейтом и не сжигают прогон. «Проверено/пройдено» "
+        "на ревью и тестировании — только со ссылкой check:<пачка> или artifact:<вид>/v<N>."
     )
     if req.resource_register is not None:
         lines.append(
@@ -262,7 +263,9 @@ def verify_claims_impl(req: RunRequest):
                         '{"text": "...", "evidence": ["путь:строка", …]}. '
                         "Пример: "
                         '[{"text": "эндпоинт существует", '
-                        '"evidence": ["ai-harness/backend/src/api/controllers/x.py:97"]}]',
+                        '"evidence": ["ai-harness/backend/src/api/controllers/x.py:97"]}]. '
+                        "Утверждение о выполненной проверке доказывается ссылкой на "
+                        "результат: check:<пачка>[/<id проверки>] или artifact:<вид>/v<N>.",
                     }
                 ]
             }
@@ -281,7 +284,15 @@ def verify_claims_impl(req: RunRequest):
             else:
                 clean.append(raw)
         root = str(req.cwd_path or req.worktree_path or ".")
-        verifications = verify_claims(clean, Path(root))
+        # FNR-22 4.1.5: ссылки check:/artifact: резолвит демон по реестрам; на
+        # ревью/тестировании «проверено» без ссылки на результат — расхождение
+        resolved = await req.resolve_records(clean) if req.resolve_records else {}
+        verifications = verify_claims(
+            clean,
+            Path(root),
+            records=resolved.get("records") if req.resolve_records else None,
+            strict=bool(resolved.get("strict")),
+        )
         payload = {
             "summary": claims_summary(verifications),
             "results": [
