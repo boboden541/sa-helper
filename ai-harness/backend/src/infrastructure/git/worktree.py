@@ -232,12 +232,52 @@ async def merge_into_branch(
         return await _merge_locked(root, branch, target_branch, target_wt, keep_paths)
 
 
+class MergeConflict(GitError):
+    """Слияние ветки задачи в цель дало конфликт кода: повтор бессмыслен —
+    разрешать должен разработчик задачи (files — конфликтные пути)."""
+
+    def __init__(self, message: str, files: list[str]) -> None:
+        super().__init__(message)
+        self.files = files
+
+
+async def _merge_in_progress(wt: Path) -> bool:
+    try:
+        await _git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=wt)
+        return True
+    except GitError:
+        return False
+
+
+async def abort_merge_hard(wt: Path) -> bool:
+    """Надёжная отмена незавершённого слияния (26.12.2026, AH-384: «merge
+    --abort failed: … not uptodate» оставлял копию истории полуслитой на 12 ч,
+    и все последующие вливания отклонялись «копия не чиста»). Порядок:
+    освежить stat индекса → abort → при отказе reset --merge. True — чисто."""
+    for args in (["update-index", "-q", "--refresh"], ["merge", "--abort"]):
+        try:
+            await _git(args, cwd=wt)
+        except GitError:
+            pass
+    if not await _merge_in_progress(wt):
+        return True
+    try:
+        await _git(["reset", "--merge"], cwd=wt)
+    except GitError:
+        log.warning("reset --merge не удался в %s", wt, exc_info=True)
+    return not await _merge_in_progress(wt)
+
+
 async def _merge_locked(
     root: Path, branch: str, target_branch: str, target_wt: Path, keep_paths: list[str] | None
 ) -> dict[str, str | dict | None]:
     if not (target_wt / ".git").exists():
         raise GitError(f"Нет рабочей копии ветки {target_branch} ({target_wt})")
     await hide_linked_tools(target_wt)
+    # самолечение: незавершённое слияние прошлой попытки (копию пишут только
+    # демон и агенты по канону вливания) — снимаем, иначе копия «не чиста» вечно
+    if await _merge_in_progress(target_wt):
+        await abort_merge_hard(target_wt)
     # копию истории пишут только демон и ПСИ-агент; untracked грязью не считаем
     if not await _tracked_status_clean(target_wt, keep_paths=keep_paths):
         dirty = await _tracked_dirty_paths(target_wt, keep_paths)
@@ -280,15 +320,21 @@ async def _merge_locked(
             cwd=target_wt,
         )
         merge_commit = await _git(["rev-parse", "HEAD"], cwd=target_wt)
-    except GitError:
-        try:
-            await _git(["merge", "--abort"], cwd=target_wt)
-        except GitError:
-            log.warning(
-                "merge --abort не удался в %s; копия может требовать ручной очистки",
-                target_wt,
-                exc_info=True,
-            )
+    except GitError as err:
+        conflicted: list[str] = []
+        if await _merge_in_progress(target_wt):
+            try:
+                out = await _git(["diff", "--name-only", "--diff-filter=U"], cwd=target_wt)
+                conflicted = [ln for ln in out.splitlines() if ln.strip()]
+            except GitError:
+                conflicted = []
+        if not await abort_merge_hard(target_wt):
+            log.warning("копия %s осталась в состоянии слияния", target_wt)
+        if conflicted:
+            raise MergeConflict(
+                f"Конфликт слияния {branch} → {target_branch}: {', '.join(conflicted[:8])}",
+                conflicted,
+            ) from err
         raise
 
     return {

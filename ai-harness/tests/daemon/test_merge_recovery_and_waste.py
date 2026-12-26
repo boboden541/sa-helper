@@ -1,0 +1,138 @@
+"""Ночь AH-384 (26.12.2026): 5 детей VERIFIED 12 часов не вливались — merge
+--abort падал «not uptodate», копия истории оставалась полуслитой, очередь
+повторяла вливание каждый тик и плодила уведомления. Плюс расход: гейт
+чеклиста после сдачи, чтение через shell, полный набор e2e."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import pytest
+from infrastructure.git.worktree import (
+    MergeConflict,
+    _merge_locked,
+    abort_merge_hard,
+)
+
+from daemon.runner.tool_truncator import bash_waste_reason
+from daemon.scheduler.stall_watch import stall_text
+
+
+async def _run(cwd: Path, *args: str) -> str:
+    proc = await asyncio.create_subprocess_exec(
+        "git", *args, cwd=str(cwd), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    out, err = await proc.communicate()
+    assert proc.returncode == 0, (args, err.decode())
+    return out.decode()
+
+
+async def _repo_with_conflict(tmp_path: Path) -> tuple[Path, Path]:
+    """root (main + task/X с конфликтом) и рабочая копия ветки истории."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    await _run(root, "init", "-q", "-b", "main")
+    await _run(root, "config", "user.email", "t@t")
+    await _run(root, "config", "user.name", "t")
+    (root / "a.txt").write_text("base\n", encoding="utf-8")
+    await _run(root, "add", "a.txt")
+    await _run(root, "commit", "-qm", "base")
+    await _run(root, "branch", "story/S-1")
+    await _run(root, "checkout", "-qb", "task/X")
+    (root / "a.txt").write_text("task\n", encoding="utf-8")
+    await _run(root, "commit", "-qam", "task")
+    await _run(root, "checkout", "-q", "main")
+    wt = tmp_path / "wt"
+    await _run(root, "worktree", "add", "-q", str(wt), "story/S-1")
+    (wt / "a.txt").write_text("story\n", encoding="utf-8")
+    await _run(wt, "commit", "-qam", "story")
+    return root, wt
+
+
+async def test_conflict_raises_merge_conflict_and_leaves_copy_clean(tmp_path):
+    root, wt = await _repo_with_conflict(tmp_path)
+    with pytest.raises(MergeConflict) as exc:
+        await _merge_locked(root, "task/X", "story/S-1", wt, None)
+    assert exc.value.files == ["a.txt"]
+    assert (await _run(wt, "status", "--porcelain", "--untracked-files=no")).strip() == ""
+
+
+async def test_leftover_half_merge_is_healed_before_next_merge(tmp_path):
+    root, wt = await _repo_with_conflict(tmp_path)
+    proc = await asyncio.create_subprocess_exec(
+        "git",
+        "merge",
+        "--no-ff",
+        "task/X",
+        cwd=str(wt),
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    await proc.wait()
+    assert (wt / ".git").exists()
+    gitdir = Path((await _run(wt, "rev-parse", "--git-dir")).strip())
+    if not gitdir.is_absolute():
+        gitdir = wt / gitdir
+    assert (gitdir / "MERGE_HEAD").exists(), "полуслияние воспроизведено"
+    assert await abort_merge_hard(wt)
+    assert not (gitdir / "MERGE_HEAD").exists()
+    assert (await _run(wt, "status", "--porcelain", "--untracked-files=no")).strip() == ""
+
+
+def test_bash_waste_shell_read_and_full_e2e(tmp_path):
+    big = tmp_path / "App.tsx"
+    big.write_text("".join(f"export const a{i} = {i}\n" for i in range(900)), encoding="utf-8")
+    assert "900 строк" in bash_waste_reason("cat App.tsx", tmp_path, 400)
+    assert "900 строк" in bash_waste_reason("sed -n '1,600p' App.tsx", tmp_path, 400)
+    assert bash_waste_reason("sed -n '100,160p' App.tsx", tmp_path, 400) == ""
+    assert bash_waste_reason("grep -n Board App.tsx", tmp_path, 400) == ""
+    assert bash_waste_reason("head -50 App.tsx", tmp_path, 400) == ""
+    assert "полный набор e2e" in bash_waste_reason("npx playwright test --reporter=line", None, 400)
+    assert bash_waste_reason("npx playwright test e2e/board.spec.ts", None, 400) == ""
+    assert bash_waste_reason("npx playwright test -g 'dnd'", None, 400) == ""
+
+
+def test_stall_text_names_each_child():
+    text = stall_text(
+        "AH-384", 95, [("AH-385", "in_testing", True), ("AH-387", "in_progress", False)]
+    )
+    assert "95 мин" in text and "AH-385 — in_testing (ждёт слияния)" in text
+    assert "AH-387 — in_progress" in text
+
+
+async def test_submit_report_checks_checklist_gate_in_session(_test_db):
+    """Ночь AH-384: 9 прогонов / 30.5M отклонены гейтом «не закрыт пункт» уже
+    ПОСЛЕ сдачи. Теперь submit_report отвечает в той же сессии; пункт,
+    закрываемый тем же отчётом (checklist_updates), не мешает."""
+    import sqlalchemy as sa
+    from repository.models import Task, User
+    from usecase.journal.checklists import put_checklist
+
+    from daemon.scheduler.live_tools import validate_report_factory
+    from tests.daemon.test_heartbeat_retry import _maker, _ready_task
+
+    agent_id, code = await _ready_task(_test_db, status="in_progress")
+    maker = _maker(_test_db)
+    async with maker() as s:
+        task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        human = (await s.execute(sa.select(User).where(User.name == "Алексей"))).scalar_one()
+        await put_checklist(s, human, task, "developer", "x готово\n- осталось")
+        await s.commit()
+        task_id = task.id
+    validate = validate_report_factory(maker, task_id, agent_id, "in_progress")
+    base = {
+        "status": "success",
+        "summary_md": "итог",
+        "comments": ["итог этапа"],
+        "proposed_transition": {"to": "in_review", "reason": "готово"},
+    }
+    denied = await validate(dict(base))
+    assert denied["ok"] is False and "№1: осталось" in denied["error"]
+    closing = {
+        **base,
+        "checklist_updates": [
+            {"checklist_kind": "developer", "item_position": 1, "new_status": "done"}
+        ],
+    }
+    assert (await validate(closing))["ok"] is True

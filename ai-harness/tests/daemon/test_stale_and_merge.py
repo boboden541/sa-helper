@@ -13,7 +13,6 @@ import subprocess
 import sqlalchemy as sa
 from repository.models import (
     Chronicle,
-    Notification,
     Project,
     Task,
     TaskArtifact,
@@ -153,11 +152,11 @@ def _mk_conflict_repo(tmp_path, branch: str):
 
 
 async def test_merge_conflict_hands_over_to_agent(_test_db, tmp_path):
-    """Конфликт слияния задачи истории в ветку истории перед done — отложенное
-    слияние (концепт «печать» 13.12, политика веток 24.12): VERIFIED-отчёт
-    принят, прогон УСПЕШЕН, merge_pending ставится — очередь демона ретраит
-    каждый тик; затянувшееся ожидание уведомляет человека; после разрешения
-    конфликта в копии истории очередь применяет done."""
+    """Конфликт кода задачи истории с веткой истории перед done (26.12.2026,
+    ночь AH-384: очередь повторяла вливание 12 ч, копия истории оставалась
+    полуслитой): VERIFIED-прогон успешен, задача сразу возвращается
+    разработчику в «В работе» с перечнем конфликтных файлов, копия истории
+    чиста, попытка не сгорает, очередь слияний пуста."""
     from infrastructure.git.worktree import ensure_task_worktree
 
     agent_id, code = await _ready_task(_test_db, status="in_testing")
@@ -182,6 +181,12 @@ async def test_merge_conflict_hands_over_to_agent(_test_db, tmp_path):
         )
         story = (await s.execute(sa.select(Task).where(Task.code == story_code))).scalar_one()
         task.story_id = story.id
+        # задача дошла до теста — чеклист разработчика у неё есть (гейт входа
+        # в «В работе» при возврате разработчику его требует)
+        from usecase.journal.checklists import put_checklist
+
+        human = (await s.execute(sa.select(User).where(User.name == "Алексей"))).scalar_one()
+        await put_checklist(s, human, task, "developer", "# План\nx реализовано")
         # гасим чеклист-гейт: сцена теста — только отказ слияния
         await s.execute(
             sa.text(
@@ -212,50 +217,32 @@ async def test_merge_conflict_hands_over_to_agent(_test_db, tmp_path):
         assert applied is True
     async with maker() as s:
         task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
-        assert task.status_key == "in_testing", "задача остаётся на статусе"
+        assert task.status_key == "in_progress", "конфликт кода — разработчику"
         assert task.retry_count == 0, "попытка не сгорает — отчёт VERIFIED принят"
-        assert task.merge_pending_since is not None, "слияние отложено в очередь"
+        assert task.merge_pending_since is None, "в очередь слияний не попадает"
         run_row = (await s.execute(sa.select(TaskRun).where(TaskRun.id == run.id))).scalar_one()
         assert run_row.outcome == "success", "VERIFIED-прогон не сгорает на слиянии"
-    # конфликт сам не разрешится: очередь уведомляет человека, pending остаётся
-    async with maker() as s:
-        merged = await daemon._tick_merge_queue(s)
-        await s.commit()
-        assert merged == 0
-        task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
-        assert task.merge_pending_since is not None and task.status_key == "in_testing"
-        note = (
-            await s.execute(
-                sa.select(Notification.message).where(
-                    Notification.code == code, Notification.event_key == "merge_deferred"
+        chron = (
+            (
+                await s.execute(
+                    sa.select(Chronicle.message).where(
+                        Chronicle.task_id == task.id, Chronicle.rule_code == "MERGE_CONFLICT"
+                    )
                 )
             )
-        ).scalar_one_or_none()
-        assert note and "отложено" in note.lower()
-    # конфликт разрешён человеком в копии истории (-X ours — в пользу истории)
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "merge",
-            "-X",
-            "ours",
-            "--no-edit",
-            f"task/{code}",
-        ],
+            .scalars()
+            .all()
+        )
+        assert chron and "f.txt" in chron[0], "поручение с перечнем конфликтных файлов"
+        assert await daemon._tick_merge_queue(s) == 0, "очередь пуста — повторов нет"
+    status = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=no"],
         cwd=swt,
         check=True,
         capture_output=True,
-    )
-    async with maker() as s:
-        merged = await daemon._tick_merge_queue(s)
-        assert merged == 1
-        task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
-        assert task.status_key == "done"
-        assert task.merge_pending_since is None
+        text=True,
+    ).stdout
+    assert status.strip() == "", "копия истории чиста — следующие вливания не блокируются"
     main_log = subprocess.run(
         ["git", "log", "--format=%s", "main"], cwd=repo, check=True, capture_output=True, text=True
     ).stdout

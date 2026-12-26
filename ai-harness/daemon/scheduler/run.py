@@ -189,7 +189,7 @@ class RunMixin:
                         {
                             "t": str(task.id),
                             "sk": status_key,
-                            "codes": ["context_migration", "handoff", "paused"],
+                            "codes": ["context_migration", "handoff", "paused", "soft_turns"],
                         },
                     )
                 ).first()

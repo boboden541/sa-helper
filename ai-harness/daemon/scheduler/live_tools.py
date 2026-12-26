@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlalchemy as sa
 from repository.models import Task, User
 
 
@@ -167,6 +168,59 @@ def validate_report_factory(maker, task_id, agent_id, status_key: str):
             agent = await s.get(User, agent_id)
             if agent is None:
                 return {"ok": True}
+            # 26.12.2026 (ночь AH-384: 9 прогонов / 30.5M отклонены гейтом «не
+            # закрыт пункт чеклиста» уже ПОСЛЕ сдачи): гейт чеклиста — в сессии.
+            # Пункт, закрываемый этим же отчётом (checklist_updates), не считается
+            open_items = await _open_gate_items(s, task, edge, payload)
+            if open_items:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Переход «{cur}» → «{target}» отклонит гейт: не закрыты пункты "
+                        f"чеклиста — {'; '.join(open_items[:6])}. Закрой их "
+                        "(mcp__harness__checklist_sync mode=update, status=done или failed "
+                        "с причиной) и сдай отчёт снова — прогон не сгорит."
+                    ),
+                }
         return {"ok": True}
 
     return validate_report
+
+
+async def _open_gate_items(session, task, edge, payload: dict) -> list[str]:
+    """Открытые пункты чеклиста этапа, которые заблокируют переход гейтом:
+    только при cond_checklist у ребра и заданном checklist_gate статуса."""
+    if not getattr(edge, "cond_checklist", True):
+        return []
+    gate = (
+        await session.execute(
+            sa.text(
+                "SELECT fs.checklist_gate FROM flow_status fs JOIN flow_version fv "
+                "ON fv.id = fs.flow_version_id WHERE fv.task_type_id = :tt "
+                "AND fv.is_current AND fs.status_key = :sk"
+            ),
+            {"tt": str(task.task_type_id), "sk": task.status_key},
+        )
+    ).scalar_one_or_none()
+    if not gate:
+        return []
+    closing = {
+        int(u.get("item_position"))
+        for u in (payload.get("checklist_updates") or [])
+        if isinstance(u, dict)
+        and u.get("checklist_kind") == gate
+        and str(u.get("new_status") or "") in ("done", "closed", "failed")
+        and str(u.get("item_position") or "").lstrip("-").isdigit()
+    }
+    rows = (
+        await session.execute(
+            sa.text(
+                "SELECT ci.position, ci.text FROM checklist_item ci JOIN checklist c "
+                "ON c.id = ci.checklist_id WHERE c.task_id = :t AND c.kind = :k "
+                "AND ci.kind = 'item' AND ci.status IN ('todo', 'in_progress') "
+                "ORDER BY ci.position"
+            ),
+            {"t": str(task.id), "k": gate},
+        )
+    ).all()
+    return [f"№{pos}: {str(text)[:80]}" for pos, text in rows if pos not in closing]

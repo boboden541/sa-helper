@@ -37,6 +37,71 @@ def _outline(path: Path, cap: int = 60) -> str:
     return "\n".join(lines)
 
 
+_SHELL_READ = re.compile(
+    r"(?:^|&&|;|\|\|)\s*(cat|head|tail|sed\s+-n|awk\s+'NR)\b[^|;&]*?\s([\w./~-]+\.\w{1,5})\b"
+)
+_SED_RANGE = re.compile(r"sed\s+-n\s+'?(\d+)\s*,\s*(\d+)p")
+_HEAD_N = re.compile(r"(?:head|tail)\s+-n?\s*(\d+)")
+_E2E_FULL = re.compile(r"\bplaywright\s+test\b(?P<rest>[^|;&]*)")
+
+
+def bash_waste_reason(cmd: str, cwd: Any, max_lines: int) -> str:
+    """26.12.2026 (после выкатки: чтение через shell 19% и стенды/e2e 18% токенов
+    — агенты обходили Read-охрану cat/sed'ом и гоняли весь набор e2e):
+    - cat большого файла целиком / head|tail|sed -n диапазоном > max_lines —
+      отказ с картой файла;
+    - `playwright test` без указания спеков или -g — отказ: на этапе задачи
+      гонять только спеки, затронутые задачей (полный набор — у тестировщика
+      истории). Пустая строка — команда не расточительна."""
+    m = _E2E_FULL.search(cmd)
+    if m:
+        rest = m.group("rest")
+        tokens = [t for t in rest.split() if not t.startswith("-")]
+        has_filter = any(
+            t.endswith((".spec.ts", ".spec.js", ".test.ts")) or "/" in t for t in tokens
+        )
+        if not has_filter and " -g" not in rest and "--grep" not in rest:
+            return (
+                "AI-Harness: полный набор e2e на этапе задачи не гоняем (каждый прогон — "
+                "десятки ходов с контекстом). Запусти только спеки, затронутые задачей: "
+                "`npx playwright test e2e/<файл>.spec.ts` или `-g '<тест>'`. Полный "
+                "регресс делает тестировщик истории."
+            )
+    root = Path(str(cwd)) if cwd else None
+    for mm in _SHELL_READ.finditer(cmd):
+        tool, fname = mm.group(1), mm.group(2)
+        path = Path(fname)
+        if not path.is_absolute() and root is not None:
+            path = root / path
+        try:
+            if not path.is_file() or path.suffix.lower() in _SKIP_SUFFIX:
+                continue
+            with path.open("rb") as fh:
+                n = sum(1 for _ in fh)
+        except OSError:
+            continue
+        if n <= max_lines:
+            continue
+        span = n
+        seg = cmd[mm.start() : mm.end() + 40]
+        r = _SED_RANGE.search(seg)
+        h = _HEAD_N.search(seg)
+        if r:
+            span = int(r.group(2)) - int(r.group(1)) + 1
+        elif h and tool in ("head", "tail"):
+            span = int(h.group(1))
+        elif tool in ("head", "tail"):
+            span = 10
+        if span <= max_lines // 2:
+            continue
+        return (
+            f"AI-Harness: {path.name} — {n} строк; читать {span} строк через shell — то же, "
+            "что Read целиком (контекст оплачивается каждым ходом). Найди место grep -n и "
+            "читай узкий диапазон (≤ 80 строк). Карта файла:\n" + _outline(path)
+        )
+    return ""
+
+
 def read_guard_hook(req: Any, max_lines: int):
     """B-5.4 (25.12.2026, разбор сессий AH-384: Read — 71% переноса контекста,
     средний результат 8.4k симв., App.tsx прочитан 42 раза): Read файла
@@ -46,6 +111,20 @@ def read_guard_hook(req: Any, max_lines: int):
     async def hook(input_data, tool_use_id=None, context=None):
         try:
             data = input_data if isinstance(input_data, dict) else {}
+            if data.get("tool_name") == "Bash":
+                cwd = getattr(req, "worktree_path", None) or getattr(req, "cwd_path", None)
+                reason = bash_waste_reason(
+                    str((data.get("tool_input") or {}).get("command") or ""), cwd, max_lines
+                )
+                if not reason:
+                    return {}
+                return {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": reason[:4000],
+                    }
+                }
             if data.get("tool_name") != "Read":
                 return {}
             inp = data.get("tool_input") or {}

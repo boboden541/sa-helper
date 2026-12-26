@@ -7,7 +7,7 @@ from __future__ import annotations
 import datetime as dt
 
 import sqlalchemy as sa
-from infrastructure.git.worktree import GitError
+from infrastructure.git.worktree import GitError, MergeConflict
 from repository.models import Task
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -75,6 +75,9 @@ class StampQueueMixin:
             if to == "done":
                 try:
                     await self._merge_before_done(session, task)
+                except MergeConflict as conflict:
+                    await self._return_on_conflict(session, task, conflict.files)
+                    continue
                 except GitError:
                     await self._defer_merge(session, task, "печать QA действительна")
                     continue
@@ -123,18 +126,27 @@ class StampQueueMixin:
             return 0
         try:
             await self._merge_before_done(session, task)
+        except MergeConflict as conflict:
+            # 26.12.2026 (AH-384): конфликт кода с веткой истории — повтор
+            # каждый тик его не разрешит; задача возвращается разработчику с
+            # перечнем файлов (работа ревью/теста сохранена — прицельный круг)
+            return await self._return_on_conflict(session, task, conflict.files)
         except GitError as err:
-            open_note = (
+            # одно уведомление на эпизод ожидания: закрытое человеком не
+            # поднимается заново, пока задача не выйдет из очереди (было:
+            # повтор на каждом тике после закрытия — 5 штук по AH-388)
+            episode = task.merge_pending_since
+            noted = (
                 await session.execute(
                     sa.text(
                         "SELECT count(*) FROM notification "
                         "WHERE event_key = 'merge_deferred' AND code = :c "
-                        "AND resolved_at IS NULL"
+                        "AND (resolved_at IS NULL OR created_at >= :since)"
                     ),
-                    {"c": task.code},
+                    {"c": task.code, "since": episode},
                 )
             ).scalar_one()
-            if not open_note:
+            if not noted:
                 await raise_event(
                     session,
                     task.code,
@@ -161,6 +173,49 @@ class StampQueueMixin:
         await resolve(session, task.code, ["merge_deferred"])
         await session.commit()
         return 1
+
+    async def _return_on_conflict(self, session: AsyncSession, task, files: list[str]) -> int:
+        """Конфликт вливания → задача обратно в работу разработчику с точным
+        поручением; уведомление очереди снимается (ждать нечего)."""
+        from usecase.journal.notifications import resolve
+        from usecase.task.transition import TransitionDenied, apply_transition
+
+        listing = ", ".join(files[:10]) + (f" (и ещё {len(files) - 10})" if len(files) > 10 else "")
+        task.merge_pending_since = None
+        # ребро возврата — runner=agent: переход от назначенного агента этапа
+        # (как и «→ done» очереди), auto его не исполняет
+        agent = await self._assigned_agent(session, task)
+        try:
+            if agent is None:
+                raise TransitionDenied("нет назначенного агента этапа")
+            # _allow_cascade=False: возврат по конфликту — не «пустой круг» для
+            # дозора циклов (работа проверена, нужна только интеграция)
+            await apply_transition(
+                session,
+                agent,
+                task.code,
+                "in_progress",
+                rule_code="MERGE_CONFLICT",
+                _allow_cascade=False,
+                comment=(
+                    f"Проверено, но вливание в ветку истории даёт конфликт: {listing}. "
+                    "Разработчику: git merge <ветка истории из контекста>, объединить обе "
+                    "стороны (правки соседних задач не выбрасывать), тесты, коммит, переход."
+                ),
+                commit=False,
+            )
+        except TransitionDenied as denied:
+            session.add(
+                _chronicle(
+                    task.id,
+                    "engine",
+                    f"Конфликт вливания: {listing}; возврат разработчику не применён — "
+                    f"{getattr(denied, 'reason', denied)}",
+                )
+            )
+        await resolve(session, task.code, ["merge_deferred"])
+        await session.commit()
+        return 0
 
     @staticmethod
     async def _assigned_agent(session: AsyncSession, task):

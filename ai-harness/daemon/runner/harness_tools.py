@@ -751,12 +751,11 @@ def attach_harness(sdk, req: RunRequest, options, fields: set[str]) -> None:
             )
         )
     if int(getattr(req, "read_full_max_lines", 0) or 0) > 0:
-        # B-5.4: адресное чтение — Read большого файла целиком отклоняется
-        additions.append(
-            matcher_cls(
-                matcher="Read", hooks=[read_guard_hook(req, req.read_full_max_lines)], timeout=15
-            )
-        )
+        # B-5.4 + 26.12: адресное чтение (Read и cat/sed большого файла) и
+        # e2e только по затронутым спекам
+        guard = read_guard_hook(req, req.read_full_max_lines)
+        additions.append(matcher_cls(matcher="Read", hooks=[guard], timeout=15))
+        additions.append(matcher_cls(matcher="Bash", hooks=[guard], timeout=15))
     existing["PreToolUse"] = additions + list(existing.get("PreToolUse", []))
     if truncator_active:
         # FNR-21 FR-8.1: PostToolUse-трейнкатор (Bash/MCP лимит и Read — свои);
