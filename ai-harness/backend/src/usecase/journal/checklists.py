@@ -143,6 +143,23 @@ async def sync_checklist_items(
         raise ValueError(f"Неизвестный режим sync: {mode} (допустимо: set, append, update)")
     raw_items = [x for x in (items or []) if isinstance(x, dict)]
 
+    if kind == "psi" and mode != "update":
+        from repository.models import PsiDocument
+
+        registered = (
+            await session.execute(
+                sa.select(PsiDocument.id).where(PsiDocument.story_id == task.id).limit(1)
+            )
+        ).first()
+        if registered is not None:
+            # план ПСИ задаёт только регистрация версии: set рабочими шагами
+            # ПСИ-редактора стёр 68 пунктов плана AH-384 (26.12.2026)
+            raise ValueError(
+                "чеклист psi — план зарегистрированного документа ПСИ: меняется только "
+                "регистрацией версии (mcp__harness__register_psi), отметки пунктов — "
+                "mode='update'. Свои рабочие шаги веди в kind='reviewer'."
+            )
+
     chk = (
         await session.execute(
             sa.select(Checklist).where(Checklist.task_id == task.id, Checklist.kind == kind)

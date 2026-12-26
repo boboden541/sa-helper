@@ -9,12 +9,12 @@ from repository.models import Task, User
 def default_checklist_kind(status_key: str | None) -> str:
     """Чеклист этапа по умолчанию по текущему статусу задачи."""
     sk = (status_key or "").strip()
-    if sk in ("in_review", "review_ready"):
+    # psi_review — ревизия документа: шаги ревизора, не план ПСИ (план меняет
+    # только регистрация версии)
+    if sk in ("in_review", "review_ready", "psi_review"):
         return "reviewer"
     if sk in ("in_testing", "qa_ready"):
         return "tester"
-    if sk == "psi_review":
-        return "psi"
     return "developer"
 
 
@@ -99,6 +99,25 @@ def validate_report_factory(maker, task_id, agent_id, status_key: str):
                     "одним элементом массива."
                 ),
             }
+
+        if status == "success" and maker is not None:
+            from usecase.story.psi import unresolved_psi_rejection
+
+            async with maker() as s:
+                task = await s.get(Task, task_id)
+                rejected = await unresolved_psi_rejection(s, task) if task else None
+            if rejected is not None:
+                # AH-384 26.12: составитель отчитался «v3 утверждён» поверх
+                # отказа — success без новой версии крутил пустые круги
+                return {
+                    "ok": False,
+                    "error": (
+                        f"ПСИ v{rejected[0]} отклонён ПСИ-редактором, новой версии нет: "
+                        f"исправь документ по причинам отказа (они в контексте) и "
+                        f"зарегистрируй v{rejected[0] + 1} (mcp__harness__register_psi), "
+                        "потом сдай отчёт. Не можешь исправить — status=blocked с причиной."
+                    ),
+                }
 
         pt = payload.get("proposed_transition")
         if status != "success" or pt is None or pt == {}:
