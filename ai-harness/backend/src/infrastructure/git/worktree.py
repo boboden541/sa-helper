@@ -8,7 +8,10 @@ worktree внутри пути проекта (тот же диск — треб
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import os
+import shutil
 from pathlib import Path
 
 from infrastructure.paths import task_repo_root
@@ -277,7 +280,8 @@ async def _merge_locked(
     # самолечение: незавершённое слияние прошлой попытки (копию пишут только
     # демон и агенты по канону вливания) — снимаем, иначе копия «не чиста» вечно
     if await _merge_in_progress(target_wt):
-        await abort_merge_hard(target_wt)
+        async with _tools_link_detached(target_wt):
+            await abort_merge_hard(target_wt)
     # копию истории пишут только демон и ПСИ-агент; untracked грязью не считаем
     if not await _tracked_status_clean(target_wt, keep_paths=keep_paths):
         dirty = await _tracked_dirty_paths(target_wt, keep_paths)
@@ -314,12 +318,23 @@ async def _merge_locked(
             "diff_stats": {"stat": diff_stat.strip()} if diff_stat.strip() else None,
         }
 
+    # отмена тоже без ссылки: иначе abort пишет .claude/* в живую папку инструментов
+    async with _tools_link_detached(target_wt):
+        merge_commit = await _merge_or_conflict(branch, target_branch, target_wt)
+    return {
+        "head_commit": head_commit.strip() if head_commit else None,
+        "merge_commit": merge_commit.strip() if merge_commit else None,
+        "diff_stats": {"stat": diff_stat.strip()} if diff_stat.strip() else None,
+    }
+
+
+async def _merge_or_conflict(branch: str, target_branch: str, target_wt: Path) -> str:
     try:
         await _git(
             ["merge", "--no-ff", "-m", f"Merge {branch} into {target_branch}", branch],
             cwd=target_wt,
         )
-        merge_commit = await _git(["rev-parse", "HEAD"], cwd=target_wt)
+        return await _git(["rev-parse", "HEAD"], cwd=target_wt)
     except GitError as err:
         conflicted: list[str] = []
         if await _merge_in_progress(target_wt):
@@ -336,12 +351,6 @@ async def _merge_locked(
                 conflicted,
             ) from err
         raise
-
-    return {
-        "head_commit": head_commit.strip() if head_commit else None,
-        "merge_commit": merge_commit.strip() if merge_commit else None,
-        "diff_stats": {"stat": diff_stat.strip()} if diff_stat.strip() else None,
-    }
 
 
 async def sync_task_branch(
@@ -395,10 +404,40 @@ async def hide_linked_tools(wt: Path) -> int:
     return len(targets)
 
 
+@contextlib.asynccontextmanager
+async def _tools_link_detached(wt: Path):
+    """Слияние, меняющее отслеживаемые .claude/*, git отклоняет через симлинк
+    («would be overwritten») даже при skip-worktree: догон молча уходил в
+    «грязь», разработчик не видел конфликта, дозор блокировал NO_PROGRESS
+    (AH-388, 26.12.2026). На время слияния ссылка снимается, потом
+    возвращается; материализованная git-ом папка — копия из коммита."""
+    link = wt / ".claude"
+    if not link.is_symlink():
+        yield
+        return
+    target = os.readlink(link)
+    link.unlink()
+    try:
+        yield
+    finally:
+        try:
+            if link.exists() and not link.is_symlink():
+                shutil.rmtree(link)
+            if not link.exists() and not link.is_symlink():
+                link.symlink_to(target, target_is_directory=True)
+        except OSError:
+            log.warning("не удалось вернуть ссылку .claude в %s", wt, exc_info=True)
+
+
 async def _sync_locked(root: Path, wt: Path, branch: str, base_branch: str) -> dict:
     if not (wt / ".git").exists():
         return {"synced": False, "reason": "no_worktree"}
     await hide_linked_tools(wt)
+    async with _tools_link_detached(wt):
+        return await _sync_merge(root, wt, branch, base_branch)
+
+
+async def _sync_merge(root: Path, wt: Path, branch: str, base_branch: str) -> dict:
     # незавершённое слияние прошлого догона (abort падал «not uptodate») —
     # снимаем, иначе агент стартует в полуслитой копии (26.12.2026)
     if await _merge_in_progress(wt):
@@ -415,7 +454,8 @@ async def _sync_locked(root: Path, wt: Path, branch: str, base_branch: str) -> d
         commit = await _git(["rev-parse", "HEAD"], cwd=wt)
         return {"synced": True, "commit": commit}
     except GitError as err:
-        stderr = (err.stderr or "").lower()
+        raw = err.stderr or ""
+        stderr = raw.lower()
         dirty_marks = (
             "would be overwritten",
             "not uptodate",
@@ -425,7 +465,8 @@ async def _sync_locked(root: Path, wt: Path, branch: str, base_branch: str) -> d
         if any(mark in stderr for mark in dirty_marks) and not await _merge_in_progress(wt):
             # пересекающаяся грязь: слияние не началось (abort не нужен),
             # незакоммиченный след сессии не тронут
-            return {"synced": False, "reason": "dirty", "stderr": stderr[:400]}
+            dirty = [ln.strip() for ln in raw.splitlines() if ln.startswith("\t")]
+            return {"synced": False, "reason": "dirty", "stderr": stderr[:400], "files": dirty[:10]}
         files: list[str] = []
         if await _merge_in_progress(wt):
             try:

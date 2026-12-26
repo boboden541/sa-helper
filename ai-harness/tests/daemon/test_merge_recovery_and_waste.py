@@ -139,6 +139,34 @@ async def test_submit_report_checks_checklist_gate_in_session(_test_db):
     assert (await validate(closing))["ok"] is True
 
 
+async def test_sync_through_tools_link_reaches_real_conflict(tmp_path):
+    """AH-388: ветка истории меняет .claude/*, копия задачи — со ссылкой .claude
+    на живую папку инструментов. git отказывал «would be overwritten», догон
+    уходил в «грязь», агент не видел конфликта кода. Теперь: настоящий список
+    конфликта, ссылка на месте, живая папка не тронута."""
+    root, story_wt = await _repo_with_conflict(tmp_path)
+    (story_wt / ".claude").mkdir()
+    (story_wt / ".claude" / "S.md").write_text("story tools\n", encoding="utf-8")
+    await _run(story_wt, "add", ".claude")
+    await _run(story_wt, "commit", "-qm", "story tools")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "S.md").write_text("LIVE\n", encoding="utf-8")
+    task_wt = tmp_path / "task_wt"
+    await _run(root, "worktree", "add", "-q", str(task_wt), "task/X")
+    (task_wt / ".claude").symlink_to(tools, target_is_directory=True)
+    res = await _sync_locked(root, task_wt, "task/X", "story/S-1")
+    assert res["reason"] == "conflict" and res["files"] == ["a.txt"]
+    assert (task_wt / ".claude").is_symlink()
+    assert (tools / "S.md").read_text(encoding="utf-8") == "LIVE\n"
+    (task_wt / "a.txt").write_text("story\n", encoding="utf-8")
+    await _run(task_wt, "commit", "-qam", "take story side")
+    res = await _sync_locked(root, task_wt, "task/X", "story/S-1")
+    assert res["synced"] is True
+    assert (task_wt / ".claude").is_symlink()
+    assert (tools / "S.md").read_text(encoding="utf-8") == "LIVE\n"
+
+
 async def test_sync_conflict_leaves_task_copy_clean(tmp_path):
     """Догон ветки истории в ветку задачи с конфликтом: копия задачи не
     остаётся полуслитой, файлы конфликта — точные (не весь дифф веток)."""
