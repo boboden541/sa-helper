@@ -74,7 +74,7 @@ async def test_tools_link_is_temporary_and_refcounted(tmp_path):
     link = proj / ".claude"
     note = await link_tools_for_cwd(str(tools), str(proj))
     assert "подключена" in note and link.is_symlink()
-    assert ".claude/" in (proj / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+    assert "/.claude" in (proj / ".git" / "info" / "exclude").read_text(encoding="utf-8").split()
     # второй прогон в том же каталоге — ссылка общая
     assert "подключена" in await link_tools_for_cwd(str(tools), str(proj))
     await unlink_tools_for_cwd(str(tools), str(proj))

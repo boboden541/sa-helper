@@ -59,7 +59,7 @@ class ReportMixin:
         Возвращает True, если отчёт закоммичен (блок tasks_create применяется
         только тогда); False — задача ушла со статусу прогона, отчёт чужой."""
         from domain.flow.behaviors import NAIVE_REVIEW, has_behavior
-        from infrastructure.git.worktree import GitError
+        from infrastructure.git.worktree import GitError, MergeConflict
         from repository.models import Chronicle, Task, TaskComment, TaskRun
         from usecase.task.transition import TransitionDenied, apply_transition
 
@@ -362,6 +362,22 @@ class ReportMixin:
                 task = await apply_transition(
                     session, agent, task.code, to, comment=report.summary_md[:500], commit=False
                 )
+            except MergeConflict as conflict:
+                # 26.12.2026 (AH-384): конфликт кода с веткой истории — очередь
+                # его не разрешит (12 ч повторов); сразу разработчику с файлами.
+                # Без rollback: артефакт и чеклист VERIFIED-отчёта уже в этой
+                # транзакции — их коммитит возврат (как _defer_merge ниже)
+                task_id = task.id
+                await self._return_on_conflict(session, task, conflict.files)
+                await release_reservation(
+                    session,
+                    task_id,
+                    run_id,
+                    "success",
+                    "вливание в ветку истории: конфликт — задача возвращена разработчику",
+                    commit=True,
+                )
+                return True
             except GitError:
                 # отложенное слияние (концепт «печать» 13.12): VERIFIED/APPROVED
                 # отчёт принят — работа этапа НЕ повторяется и попытка не

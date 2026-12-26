@@ -224,7 +224,9 @@ def _sdk_env(
     (или `bridge_fast_model`), а не перетирается тяжёлой основной моделью."""
     import os
 
-    env: dict[str, str] = {}
+    # фоновая команда будит ход после закрытия канала хуков: «closed its
+    # connection» на всех инструментах, включая submit_report (16M, 26.12.2026)
+    env: dict[str, str] = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}
     if command_timeout_seconds and command_timeout_seconds > 0:
         ms = str(int(command_timeout_seconds) * 1000)
         env["BASH_DEFAULT_TIMEOUT_MS"] = ms
@@ -308,11 +310,7 @@ class ClaudeCodeRunner:
             ) from err
 
     async def _iterate_sdk(self, req, prompt, options, collected, collected_think, usage):
-        """Iterates SDK messages with per-message timeout and process cleanup.
-
-        The old code iterated without timeouts: a hung SDK = an eternal asyncio
-        task, an unkilled process, and a task stuck forever in _active.
-
+        """Сообщения SDK с таймаутом на каждое и уборкой процесса CLI.
         Wall-clock: work-дедлайн держит ИНДЕПЕНДЕНТНЫЙ таймер (asyncio.timeout_at
         вокруг цикла), а не «остаток до дедлайна» на каждом сообщении — поток
         служебных сообщений CLI побеждал абсолютный дедлайн: wait_for с
@@ -455,6 +453,10 @@ class ClaudeCodeRunner:
         except RunnerTimeout as err:
             kind = err.args[0] if err.args else "work"
             await req.emit("system", text=f"timeout: {kind}")
+            if req.submitted_report is not None:
+                # отчёт уже принят — модель зависла на «финальной фразе»: этап
+                # сдан, повторять его нельзя (4 прогона / 17.5M, 21–25.12)
+                return req.submitted_report
             phase = {"start": "старт", "turn_idle": "ожидание ответа модели"}.get(kind, "работа")
             code = {"start": "timeout_start", "turn_idle": "timeout_idle"}.get(kind, "timeout_work")
             return RunReport(

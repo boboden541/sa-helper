@@ -32,6 +32,7 @@ from daemon.scheduler.qa_lifecycle import QaLifecycleMixin
 from daemon.scheduler.reports import ReportMixin
 from daemon.scheduler.run import RunMixin
 from daemon.scheduler.stack_ops import StackOpsMixin
+from daemon.scheduler.stall_watch import StallWatchMixin
 from daemon.scheduler.stamp_queue import StampQueueMixin
 from daemon.scheduler.stops import StopsMixin
 from daemon.scheduler.support import SupportMixin
@@ -65,6 +66,7 @@ class Daemon(
     QaLifecycleMixin,
     HandoffMixin,
     StopsMixin,
+    StallWatchMixin,
 ):
     def __init__(self, sessionmaker, runner) -> None:
         self._maker = sessionmaker
@@ -255,6 +257,12 @@ class Daemon(
                     "ночной дозор не удался (%s) — повтор следующим тиком", err
                 )
                 summary["orphan_sweep"] = "error"
+            # дозор застоя истории (26.12.2026): дети стоят > N мин — уведомление
+            try:
+                summary["story_stall"] = await self._tick_story_stall(session, cfg)
+            except Exception as err:  # noqa: BLE001 — шаг не роняет тик
+                await session.rollback()
+                logging.getLogger("daemon").warning("дозор застоя не удался (%s)", err)
             # стенды закрытых задач — уборка (25.12.2026)
             try:
                 summary["stands_reaped"] = await self._reap_closed_task_stands(session)

@@ -8,7 +8,10 @@ worktree внутри пути проекта (тот же диск — треб
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import os
+import shutil
 from pathlib import Path
 
 from infrastructure.paths import task_repo_root
@@ -114,6 +117,7 @@ async def ensure_task_worktree(
 
 async def _ensure_worktree_locked(root: Path, wt: Path, branch: str, base_branch: str) -> Path:
     if wt.exists() and (wt / ".git").exists():
+        exclude_link_patterns(wt, ["node_modules", ".claude"])
         return wt
     exists = await _git(["branch", "--list", branch], cwd=root)
     if not exists.strip():
@@ -132,7 +136,38 @@ async def _ensure_worktree_locked(root: Path, wt: Path, branch: str, base_branch
         await _git(["branch", branch, base], cwd=root)
     await _git(["worktree", "add", str(wt), branch], cwd=root)
     _link_node_modules(root, wt)
+    exclude_link_patterns(wt, ["node_modules", ".claude"])
     return wt
+
+
+def exclude_link_patterns(wt: Path, names: list[str]) -> None:
+    """Ссылки .claude/node_modules в корне копии задачи — вне git: «/x» ловит
+    симлинк (а «x/» — нет), «!/x/» оставляет видимой настоящую папку. Пишется
+    в ОБЩИЙ info/exclude: per-worktree git не читает. Сбой не критичен."""
+    dot_git = wt / ".git"
+    try:
+        if dot_git.is_file():
+            gitdir = Path(
+                dot_git.read_text(encoding="utf-8").strip().removeprefix("gitdir:").strip()
+            )
+            if not gitdir.is_absolute():
+                gitdir = (wt / gitdir).resolve()
+            common = gitdir / "commondir"
+            if common.exists():
+                gitdir = (gitdir / common.read_text(encoding="utf-8").strip()).resolve()
+        elif dot_git.is_dir():
+            gitdir = dot_git
+        else:
+            return
+        exclude = gitdir / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        lines = exclude.read_text(encoding="utf-8").splitlines() if exclude.exists() else []
+        wanted = [p for n in names for p in (f"/{n}", f"!/{n}/")]
+        missing = [p for p in wanted if p not in lines]
+        if missing:
+            exclude.write_text("\n".join(lines + missing) + "\n", encoding="utf-8")
+    except OSError:
+        log.warning("не удалось дописать info/exclude для %s", wt, exc_info=True)
 
 
 def _link_node_modules(root: Path, wt: Path) -> None:
@@ -232,12 +267,53 @@ async def merge_into_branch(
         return await _merge_locked(root, branch, target_branch, target_wt, keep_paths)
 
 
+class MergeConflict(GitError):
+    """Слияние ветки задачи в цель дало конфликт кода: повтор бессмыслен —
+    разрешать должен разработчик задачи (files — конфликтные пути)."""
+
+    def __init__(self, message: str, files: list[str]) -> None:
+        super().__init__(message)
+        self.files = files
+
+
+async def _merge_in_progress(wt: Path) -> bool:
+    try:
+        await _git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=wt)
+        return True
+    except GitError:
+        return False
+
+
+async def abort_merge_hard(wt: Path) -> bool:
+    """Надёжная отмена незавершённого слияния (26.12.2026, AH-384: «merge
+    --abort failed: … not uptodate» оставлял копию истории полуслитой на 12 ч,
+    и все последующие вливания отклонялись «копия не чиста»). Порядок:
+    освежить stat индекса → abort → при отказе reset --merge. True — чисто."""
+    for args in (["update-index", "-q", "--refresh"], ["merge", "--abort"]):
+        try:
+            await _git(args, cwd=wt)
+        except GitError:
+            pass
+    if not await _merge_in_progress(wt):
+        return True
+    try:
+        await _git(["reset", "--merge"], cwd=wt)
+    except GitError:
+        log.warning("reset --merge не удался в %s", wt, exc_info=True)
+    return not await _merge_in_progress(wt)
+
+
 async def _merge_locked(
     root: Path, branch: str, target_branch: str, target_wt: Path, keep_paths: list[str] | None
 ) -> dict[str, str | dict | None]:
     if not (target_wt / ".git").exists():
         raise GitError(f"Нет рабочей копии ветки {target_branch} ({target_wt})")
     await hide_linked_tools(target_wt)
+    # самолечение: незавершённое слияние прошлой попытки (копию пишут только
+    # демон и агенты по канону вливания) — снимаем, иначе копия «не чиста» вечно
+    if await _merge_in_progress(target_wt):
+        async with _tools_link_detached(target_wt):
+            await abort_merge_hard(target_wt)
     # копию истории пишут только демон и ПСИ-агент; untracked грязью не считаем
     if not await _tracked_status_clean(target_wt, keep_paths=keep_paths):
         dirty = await _tracked_dirty_paths(target_wt, keep_paths)
@@ -249,6 +325,7 @@ async def _merge_locked(
             + " — закоммитьте или уберите изменения, автомат повторит слияние"
         )
 
+    await _drop_committed_links(root, branch)
     head_commit = await _git(["rev-parse", f"refs/heads/{branch}"], cwd=root)
     diff_stat = ""
     try:
@@ -274,28 +351,90 @@ async def _merge_locked(
             "diff_stats": {"stat": diff_stat.strip()} if diff_stat.strip() else None,
         }
 
-    try:
-        await _git(
-            ["merge", "--no-ff", "-m", f"Merge {branch} into {target_branch}", branch],
-            cwd=target_wt,
-        )
-        merge_commit = await _git(["rev-parse", "HEAD"], cwd=target_wt)
-    except GitError:
-        try:
-            await _git(["merge", "--abort"], cwd=target_wt)
-        except GitError:
-            log.warning(
-                "merge --abort не удался в %s; копия может требовать ручной очистки",
-                target_wt,
-                exc_info=True,
-            )
-        raise
-
+    # отмена тоже без ссылки: иначе abort пишет .claude/* в живую папку инструментов
+    async with _tools_link_detached(target_wt):
+        merge_commit = await _merge_or_conflict(branch, target_branch, target_wt)
     return {
         "head_commit": head_commit.strip() if head_commit else None,
         "merge_commit": merge_commit.strip() if merge_commit else None,
         "diff_stats": {"stat": diff_stat.strip()} if diff_stat.strip() else None,
     }
+
+
+_TOOL_LINKS = ("node_modules", ".claude")
+
+
+async def _drop_committed_links(root: Path, branch: str) -> None:
+    """Закоммиченная агентом ссылка node_modules/.claude (AH-385 26.12) ушла бы
+    в ветку истории и дальше в main. Убираем её коммитом в ветке задачи через
+    временный индекс (рабочие копии не трогаются), затем индекс копии задачи
+    приводится к новому HEAD — ссылка остаётся на диске, вне git."""
+    import tempfile
+
+    ref = f"refs/heads/{branch}"
+    links = [
+        name
+        for name in _TOOL_LINKS
+        if (await _git(["ls-tree", ref, name], cwd=root)).startswith("120000 ")
+    ]
+    if not links:
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        await _git_env(["read-tree", ref], root, env)
+        await _git_env(["rm", "--cached", "-q", "--", *links], root, env)
+        tree = await _git_env(["write-tree"], root, env)
+    parent = await _git(["rev-parse", ref], cwd=root)
+    msg = f"chore: служебные ссылки {', '.join(links)} — вне git (демон)"
+    commit = await _git(["commit-tree", tree, "-p", parent, "-m", msg], cwd=root)
+    await _git(["update-ref", ref, commit, parent], cwd=root)
+    listing = await _git(["worktree", "list", "--porcelain"], cwd=root)
+    for block in listing.split("\n\n"):
+        if f"branch {ref}" in block.splitlines():
+            wt = Path(block.splitlines()[0].removeprefix("worktree "))
+            await _git(["rm", "--cached", "-q", "--ignore-unmatch", "--", *links], cwd=wt)
+    log.warning("из ветки %s убраны закоммиченные ссылки %s", branch, links)
+
+
+async def _git_env(args: list[str], cwd: Path, env: dict[str, str]) -> str:
+    proc = await asyncio.create_subprocess_exec(
+        "git",
+        *_GIT_FLAGS,
+        *args,
+        cwd=str(cwd),
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    out, err = await asyncio.wait_for(proc.communicate(), timeout=_GIT_TIMEOUT)
+    if proc.returncode != 0:
+        raise GitError(f"git {' '.join(args)} failed", err.decode(errors="replace"))
+    return out.decode(errors="replace").strip()
+
+
+async def _merge_or_conflict(branch: str, target_branch: str, target_wt: Path) -> str:
+    try:
+        await _git(
+            ["merge", "--no-ff", "-m", f"Merge {branch} into {target_branch}", branch],
+            cwd=target_wt,
+        )
+        return await _git(["rev-parse", "HEAD"], cwd=target_wt)
+    except GitError as err:
+        conflicted: list[str] = []
+        if await _merge_in_progress(target_wt):
+            try:
+                out = await _git(["diff", "--name-only", "--diff-filter=U"], cwd=target_wt)
+                conflicted = [ln for ln in out.splitlines() if ln.strip()]
+            except GitError:
+                conflicted = []
+        if not await abort_merge_hard(target_wt):
+            log.warning("копия %s осталась в состоянии слияния", target_wt)
+        if conflicted:
+            raise MergeConflict(
+                f"Конфликт слияния {branch} → {target_branch}: {', '.join(conflicted[:8])}",
+                conflicted,
+            ) from err
+        raise
 
 
 async def sync_task_branch(
@@ -349,10 +488,44 @@ async def hide_linked_tools(wt: Path) -> int:
     return len(targets)
 
 
+@contextlib.asynccontextmanager
+async def _tools_link_detached(wt: Path):
+    """Слияние, меняющее отслеживаемые .claude/*, git отклоняет через симлинк
+    («would be overwritten») даже при skip-worktree: догон молча уходил в
+    «грязь», разработчик не видел конфликта, дозор блокировал NO_PROGRESS
+    (AH-388, 26.12.2026). На время слияния ссылка снимается, потом
+    возвращается; материализованная git-ом папка — копия из коммита."""
+    link = wt / ".claude"
+    if not link.is_symlink():
+        yield
+        return
+    target = os.readlink(link)
+    link.unlink()
+    try:
+        yield
+    finally:
+        try:
+            if link.exists() and not link.is_symlink():
+                shutil.rmtree(link)
+            if not link.exists() and not link.is_symlink():
+                link.symlink_to(target, target_is_directory=True)
+        except OSError:
+            log.warning("не удалось вернуть ссылку .claude в %s", wt, exc_info=True)
+
+
 async def _sync_locked(root: Path, wt: Path, branch: str, base_branch: str) -> dict:
     if not (wt / ".git").exists():
         return {"synced": False, "reason": "no_worktree"}
     await hide_linked_tools(wt)
+    async with _tools_link_detached(wt):
+        return await _sync_merge(root, wt, branch, base_branch)
+
+
+async def _sync_merge(root: Path, wt: Path, branch: str, base_branch: str) -> dict:
+    # незавершённое слияние прошлого догона (abort падал «not uptodate») —
+    # снимаем, иначе агент стартует в полуслитой копии (26.12.2026)
+    if await _merge_in_progress(wt):
+        await abort_merge_hard(wt)
     try:
         await _git(["merge-base", "--is-ancestor", base_branch, branch], cwd=root)
         return {"synced": False, "reason": "up_to_date"}
@@ -365,27 +538,35 @@ async def _sync_locked(root: Path, wt: Path, branch: str, base_branch: str) -> d
         commit = await _git(["rev-parse", "HEAD"], cwd=wt)
         return {"synced": True, "commit": commit}
     except GitError as err:
-        stderr = (err.stderr or "").lower()
+        raw = err.stderr or ""
+        stderr = raw.lower()
         dirty_marks = (
             "would be overwritten",
             "not uptodate",
             "cannot merge",
             "uncommitted changes",
         )
-        if any(mark in stderr for mark in dirty_marks):
+        if any(mark in stderr for mark in dirty_marks) and not await _merge_in_progress(wt):
             # пересекающаяся грязь: слияние не началось (abort не нужен),
             # незакоммиченный след сессии не тронут
-            return {"synced": False, "reason": "dirty", "stderr": stderr[:400]}
-        try:
-            await _git(["merge", "--abort"], cwd=wt)
-        except GitError:
-            log.warning("sync: merge --abort не удался в %s", wt, exc_info=True)
-        try:
-            files = (
-                await _git(["diff", "--name-only", f"{base_branch}...{branch}"], cwd=root)
-            ).splitlines()
-        except GitError:
-            files = []
+            dirty = [ln.strip() for ln in raw.splitlines() if ln.startswith("\t")]
+            return {"synced": False, "reason": "dirty", "stderr": stderr[:400], "files": dirty[:10]}
+        files: list[str] = []
+        if await _merge_in_progress(wt):
+            try:
+                out = await _git(["diff", "--name-only", "--diff-filter=U"], cwd=wt)
+                files = [ln for ln in out.splitlines() if ln.strip()]
+            except GitError:
+                files = []
+        if not await abort_merge_hard(wt):
+            log.warning("sync: копия %s осталась в состоянии слияния", wt)
+        if not files:
+            try:
+                files = (
+                    await _git(["diff", "--name-only", f"{base_branch}...{branch}"], cwd=root)
+                ).splitlines()
+            except GitError:
+                files = []
         return {"synced": False, "reason": "conflict", "files": files[:10]}
 
 

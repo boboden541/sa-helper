@@ -135,6 +135,25 @@ async def product_files_since(
             ],
             cwd=root,
         )
+        # разрешённый вручную конфликт догона — своя продуктовая работа: патч
+        # --cc содержит только ханки, отличные от ОБОИХ родителей; у чистого
+        # догона он пуст (--name-only так не умеет). AH-388 26.12: правка
+        # конфликта ушла в «Готово» печатью без ревью
+        combined = await _git(
+            [
+                "log",
+                "--first-parent",
+                "--merges",
+                "-p",
+                "--cc",
+                "--format=",
+                f"{head_commit}..refs/heads/{branch}",
+            ],
+            cwd=root,
+        )
+        out += "\n" + "\n".join(
+            ln[len("diff --cc ") :] for ln in combined.splitlines() if ln.startswith("diff --cc ")
+        )
     except GitError:
         # ветку переписали/удалили — зачёту доверять нельзя
         return ["<ветка недоступна>"]

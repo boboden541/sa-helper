@@ -189,7 +189,7 @@ class RunMixin:
                         {
                             "t": str(task.id),
                             "sk": status_key,
-                            "codes": ["context_migration", "handoff", "paused"],
+                            "codes": ["context_migration", "handoff", "paused", "soft_turns"],
                         },
                     )
                 ).first()
@@ -261,7 +261,8 @@ class RunMixin:
                         f"задачи — конфликт в файлах: "
                         f"{', '.join(sync_conflict) or '(список недоступен)'}.\n"
                         "Разреши конфликт сам и продолжай работу этапа на объединённом "
-                        f"коде: `git merge {parent_branch}`, устрани маркеры `<<<<<<<` "
+                        "коде (незакоммиченные правки этих файлов — сначала коммит): "
+                        f"`git merge {parent_branch}`, устрани маркеры `<<<<<<<` "
                         "(ЧУЖИЕ секции не выбрасывай — объединяй обе стороны), `git add`, "
                         "`git commit` с осмысленным сообщением."
                     )
