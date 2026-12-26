@@ -7,23 +7,34 @@ from domain.transition.engine import ChecklistState, GateData
 from repository.models import Checklist, ChecklistItem, Task, TaskArtifact, TaskRelation, TaskType
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from usecase.journal.checklist_rules import OPEN_STATUSES
+
 
 async def load_gate_data(session: AsyncSession, task: Task) -> GateData:
     checklists: dict[str, ChecklistState] = {}
     rows = (
         await session.execute(
-            sa.select(Checklist.kind, ChecklistItem.status)
+            sa.select(
+                Checklist.kind, ChecklistItem.status, ChecklistItem.text, ChecklistItem.reason
+            )
             .join(ChecklistItem, ChecklistItem.checklist_id == Checklist.id)
             .where(Checklist.task_id == task.id, ChecklistItem.kind == "item")
+            .order_by(ChecklistItem.position)
         )
     ).all()
-    for kind, status in rows:
+    for kind, status, text, reason in rows:
         st = checklists.setdefault(kind, ChecklistState(exists=True))
-        total = st.total + 1
-        # открытые — todo/in_progress; failed считается отдельно (семантика макета)
-        open_count = st.open + (1 if status in ("todo", "in_progress") else 0)
-        failed = st.failed + (1 if status == "failed" else 0)
-        checklists[kind] = ChecklistState(exists=True, total=total, open=open_count, failed=failed)
+        # открытые — todo/in_progress/not_done (FNR-22 4.1.1); failed — отдельно
+        not_done = st.not_done
+        if status == "not_done":
+            not_done = (*not_done, f"«{(text or '')[:60]}» — {reason or 'причина не указана'}")
+        checklists[kind] = ChecklistState(
+            exists=True,
+            total=st.total + 1,
+            open=st.open + (1 if status in OPEN_STATUSES else 0),
+            failed=st.failed + (1 if status == "failed" else 0),
+            not_done=not_done,
+        )
     # созданный, но пустой чеклист — «существует»
     kinds = (
         await session.execute(sa.select(Checklist.kind).where(Checklist.task_id == task.id))

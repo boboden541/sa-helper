@@ -216,8 +216,9 @@ def _parse_report_lenient(text: str) -> RunReport | None:
     for um in re.finditer(
         r'"checklist_kind"\s*:\s*"(developer|reviewer|tester|psi)"'
         r'[^{}]*?"item_position"\s*:\s*(\d+)'
-        r'[^{}]*?"new_status"\s*:\s*"(todo|in_progress|closed|done|failed)"'
-        r'(?:[^{}]*?"text"\s*:\s*"((?:[^"\\]|\\.)*)")?',
+        r'[^{}]*?"new_status"\s*:\s*"(todo|in_progress|closed|done|failed|not_done)"'
+        r'(?:[^{}]*?"text"\s*:\s*"((?:[^"\\]|\\.)*)")?'
+        r'(?:[^{}]*?"reason"\s*:\s*"((?:[^"\\]|\\.)*)")?',
         text,
     ):
         updates.append(
@@ -226,6 +227,7 @@ def _parse_report_lenient(text: str) -> RunReport | None:
                 "item_position": int(um.group(2)),
                 "new_status": um.group(3),
                 "text": _unjson(um.group(4)) if um.group(4) else None,
+                "reason": _unjson(um.group(5)) if um.group(5) else None,
             }
         )
 

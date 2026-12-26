@@ -1,9 +1,15 @@
 // Чеклисты (.cl): cbx-циклы статусов, .badge с цветом, cl-x, заголовки cl-h,
-// текстовый режим .cl-text (markdown со статусами `- ~ x + !`). Экспортировался
-// из TaskView.tsx — теперь отсюда; разметка 1:1.
+// текстовый режим .cl-text (markdown со статусами `- ~ x + ! ?`). Экспортировался
+// из TaskView.tsx — теперь отсюда; разметка 1:1. «Не выполнено» и «неактуален»
+// показывают причину строкой под текстом (FNR-22 4.1.1).
 
 import { useEffect, useState } from 'react'
-import { parseChecklist, serializeChecklist, type ChecklistLine } from '../../../shared/checklist'
+import {
+  parseChecklist,
+  REASON_STATUSES,
+  serializeChecklist,
+  type ChecklistLine,
+} from '../../../shared/checklist'
 import { XIcon } from '../../../shared/chips'
 import { toast } from '../../../shared/toast'
 import { PENCIL } from './common'
@@ -38,10 +44,10 @@ export function ChecklistBlock({
       })
       .then((d) => {
         setLoadErr(false)
-        setLines((d.items ?? []).map((i: { kind: string; text: string; status: string; level?: number }) =>
+        setLines((d.items ?? []).map((i: { kind: string; text: string; status: string; level?: number; reason?: string | null }) =>
           i.kind === 'heading'
             ? { kind: 'heading', level: i.level ?? 1, text: i.text }
-            : { kind: 'item', text: i.text, status: i.status as ChecklistLine['status'] }))
+            : { kind: 'item', text: i.text, status: i.status as ChecklistLine['status'], reason: i.reason ?? undefined }))
       })
       .catch(() => { setLoadErr(true); toast('Чеклист не загружен — сохранение заблокировано', 'bad') })
   }
@@ -73,9 +79,12 @@ export function ChecklistBlock({
 
   const CLS_COLORS: Record<string, string> = {
     todo: '#8792a3', in_progress: '#3d63d2', closed: '#b98a12', done: '#25935b', failed: '#cf4436',
+    not_done: '#b4541a',
   }
+  const STATUS_LABEL: Record<string, string> = { not_done: 'не выполнено', closed: 'неактуален' }
   const cbxGlyph = (st?: string) => (
-    st === 'done' || st === 'closed' ? '✓' : st === 'in_progress' ? '●' : st === 'failed' ? '!' : ''
+    st === 'done' || st === 'closed' ? '✓' : st === 'in_progress' ? '●' : st === 'failed' ? '!'
+      : st === 'not_done' ? '?' : ''
   )
 
   return (
@@ -102,15 +111,20 @@ export function ChecklistBlock({
             <div key={idx} className={`cl-row ${l.status === 'done' || l.status === 'closed' ? 'done' : ''} ${l.status === 'in_progress' ? 'is-active' : ''}`}>
               {l.kind === 'item' ? (
                 <>
-                  <button className={`cbx ${l.status === 'in_progress' ? 'cbx-active' : ''}`} title="Сменить статус" onClick={() => {
+                  <button className={`cbx ${l.status === 'in_progress' ? 'cbx-active' : ''} ${l.status === 'not_done' ? 'cbx-not-done' : ''}`} title="Сменить статус" onClick={() => {
                     const order: ChecklistLine['status'][] = ['todo', 'in_progress', 'done']
                     const cur = order.indexOf(l.status as ChecklistLine['status'])
                     const next = [...lines]
-                    next[idx] = { ...l, status: order[(cur + 1) % order.length] }
+                    next[idx] = { ...l, status: order[(cur + 1) % order.length], reason: undefined }
                     void save(next)
                   }}>{cbxGlyph(l.status)}</button>
-                  <span className="cl-t">{l.text}</span>
-                  <span className="badge" style={{ ['--bc' as string]: CLS_COLORS[l.status ?? 'todo'] }}>{l.status}</span>
+                  <span className="cl-t">
+                    {l.text}
+                    {l.reason && REASON_STATUSES.includes(l.status ?? '') && (
+                      <span className="cl-reason">Причина: {l.reason}</span>
+                    )}
+                  </span>
+                  <span className="badge" style={{ ['--bc' as string]: CLS_COLORS[l.status ?? 'todo'] }}>{STATUS_LABEL[l.status ?? ''] ?? l.status}</span>
                 </>
               ) : (
                 <span className={`cl-h${l.level ?? 1}`}>{'#'.repeat(l.level ?? 1)} {l.text}</span>
@@ -131,7 +145,7 @@ export function ChecklistBlock({
                 }
               }} />
           </div>
-          <div className="cl-hint">Текстовый режим: <code>- ~ x + !</code> статусы пунктов, <code>#…#####</code> заголовки</div>
+          <div className="cl-hint">Текстовый режим: <code>- ~ x + ! ?</code> статусы пунктов (<code>?</code> — не выполнено; причина у <code>?</code> и <code>x</code> — после « — »), <code>#…#####</code> заголовки</div>
         </div>
       )}
     </Collapsible>

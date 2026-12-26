@@ -8,7 +8,7 @@ PRIORITY_RANK: dict[str, int] = {"critical": 0, "high": 1, "medium": 2, "low": 3
 AUTHOR_TAGS = ("by_human", "by_ai")
 
 CHECKLIST_KINDS = ("developer", "reviewer", "tester", "psi")
-CHECKLIST_ITEM_STATUSES = ("todo", "in_progress", "closed", "done", "failed")
+CHECKLIST_ITEM_STATUSES = ("todo", "in_progress", "closed", "done", "failed", "not_done")
 # Пункты в конечных статусах засчитываются гейтом (ФТ-ah-9)
 CHECKLIST_FINAL_STATUSES = ("done", "closed")
 
