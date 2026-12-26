@@ -564,6 +564,9 @@ table.tasks{border-radius:var(--r-l)}
 [data-theme="dark"] .cl-row.done .cbx{color:#0f1114}
 .cl-row.done .cl-t{color:var(--text3); text-decoration:line-through}
 .cl-t{flex:1; font-size:13px; min-width:0}
+/* inline-block: зачёркивание пункта «неактуален» не переходит на причину */
+.cl-reason{display:inline-block; width:100%; margin-top:2px; font-size:12px; color:var(--text2)}
+.cbx.cbx-not-done{border-color:#b4541a; color:#b4541a; font-weight:700}
 .cl-x{opacity:0; width:20px; height:20px; border-radius:5px; display:grid; place-items:center; color:var(--text3);
   transition:opacity 120ms ease, background-color 120ms ease}
 .cl-x:hover{background:var(--danger-weak); color:var(--danger)}

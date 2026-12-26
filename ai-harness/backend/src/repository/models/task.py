@@ -129,7 +129,9 @@ class ChecklistItem(Base):
     text: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(
         String(12), default="todo"
-    )  # todo|in_progress|closed|done|failed
+    )  # todo|in_progress|closed|done|failed|not_done
+    # причина «не выполнено» / «неактуален» (FNR-22 4.1.1, миграция 0037)
+    reason: Mapped[str | None] = mapped_column(Text)
     psi_expected: Mapped[str | None] = mapped_column(Text)
     psi_actual: Mapped[str | None] = mapped_column(Text)
     # ссылки из других проектов на задачу не блокируют её удаление, а очищаются

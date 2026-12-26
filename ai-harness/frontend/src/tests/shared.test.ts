@@ -39,6 +39,15 @@ describe('checklist `- ~ x + !`', () => {
     const src = '## Раздел\n+ готов'
     expect(serializeChecklist(parseChecklist(src))).toBe(src)
   })
+  it('FNR-22: `?` — не выполнено, причина у `?` и `x` после « — », туда-обратно', () => {
+    const src = '? Прогнать e2e — лимит ходов\nx Старый пункт — заменён\nx готово\n- Шаг — с тире'
+    const lines = parseChecklist(src)
+    expect(lines[0]).toMatchObject({ status: 'not_done', text: 'Прогнать e2e', reason: 'лимит ходов' })
+    expect(lines[1]).toMatchObject({ status: 'closed', text: 'Старый пункт', reason: 'заменён' })
+    expect(lines[2].reason).toBeUndefined()
+    expect(lines[3]).toMatchObject({ status: 'todo', text: 'Шаг — с тире' })
+    expect(serializeChecklist(lines)).toBe(src)
+  })
 })
 
 describe('undo', () => {

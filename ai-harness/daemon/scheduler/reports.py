@@ -508,8 +508,16 @@ class ReportMixin:
         чеклисте тихо не применялся — UPDATE не попадал ни в одну строку, и
         декомпозиция Планировщика пропадала, гейт отклонял переход, сжигая
         попытки по ~100К токенов). Пункта нет или чеклиста нет — создаём."""
+        from usecase.journal.checklist_rules import (
+            ChecklistRejected,
+            check_update,
+            deferral_markers,
+        )
+
         applied = 0
         skipped_kinds: list[str] = []
+        rejected: list[str] = []
+        markers = await deferral_markers(session)
         for upd in report.checklist_updates:
             kind = upd.get("checklist_kind")
             new_status = upd.get("new_status")
@@ -521,6 +529,14 @@ class ReportMixin:
                     skipped_kinds.append(str(kind))
                 continue
             if not kind or not new_status:
+                continue
+            position = upd.get("item_position")
+            # резервный канал отчёта (без проверки в сессии) — те же правила
+            # честного статуса, что у checklist_sync (FNR-22 4.1.1)
+            try:
+                new_status, reason = check_update(upd, markers)
+            except ChecklistRejected as err:
+                rejected.append(err.message)
                 continue
             chk = (
                 await session.execute(
@@ -538,17 +554,18 @@ class ReportMixin:
                         {"t": str(task.id), "k": kind},
                     )
                 ).first()
-            position = upd.get("item_position")
             if position is not None:
                 updated = (
                     await session.execute(
                         sa.text(
-                            "UPDATE checklist_item ci SET status = :s, text = coalesce(:x, text) "
+                            "UPDATE checklist_item ci SET status = :s, reason = :r, "
+                            "text = coalesce(:x, text) "
                             "FROM checklist c WHERE c.id = ci.checklist_id AND c.task_id = :t "
                             "AND c.kind = :k AND ci.position = :p RETURNING ci.id"
                         ),
                         {
                             "s": new_status,
+                            "r": reason,
                             "t": str(task.id),
                             "k": kind,
                             "p": position,
@@ -576,11 +593,12 @@ class ReportMixin:
             )
             await session.execute(
                 sa.text(
-                    "INSERT INTO checklist_item (id, checklist_id, position, kind, text, status) "
-                    "VALUES (gen_random_uuid(), :c, :p, 'item', :x, :s) "
+                    "INSERT INTO checklist_item "
+                    "(id, checklist_id, position, kind, text, status, reason) "
+                    "VALUES (gen_random_uuid(), :c, :p, 'item', :x, :s, :r) "
                     "ON CONFLICT DO NOTHING"
                 ),
-                {"c": str(chk[0]), "p": pos, "x": upd["text"], "s": new_status},
+                {"c": str(chk[0]), "p": pos, "x": upd["text"], "s": new_status, "r": reason},
             )
             applied += 1
         if applied:
@@ -594,6 +612,14 @@ class ReportMixin:
                     "agent",
                     "Типы чеклистов вне реестра пропущены: "
                     + ", ".join(sorted(set(skipped_kinds)))[:300],
+                )
+            )
+        if rejected:
+            session.add(
+                _chronicle(
+                    task.id,
+                    "agent",
+                    "Пункты чеклиста из отчёта не приняты: " + "; ".join(rejected)[:500],
                 )
             )
 

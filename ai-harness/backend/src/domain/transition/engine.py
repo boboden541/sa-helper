@@ -47,6 +47,8 @@ class ChecklistState:
     total: int = 0
     open: int = 0
     failed: int = 0
+    # пункты «не выполнено» с причиной — в текст отказа гейта (FNR-22 4.1.1)
+    not_done: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -106,7 +108,10 @@ def _reason_checklist_closed(state: ChecklistState, gate: str) -> tuple[str, str
     """Человекочитаемая причина + машиночитаемый код отказа гейта."""
     if state.open:
         plural = "пункт" if state.open % 10 == 1 and state.open % 100 != 11 else "пунктов"
-        return (f"{GATE_LABELS[gate]}: не закрыто {state.open} {plural}", CHECKLIST_NOT_CLOSED)
+        text = f"{GATE_LABELS[gate]}: не закрыто {state.open} {plural}"
+        if state.not_done:
+            text += "; не выполнено: " + "; ".join(state.not_done[:5])
+        return (text, CHECKLIST_NOT_CLOSED)
     return (f"{GATE_LABELS[gate]}: есть неуспешные пункты ({state.failed})", CHECKLIST_FAILED)
 
 

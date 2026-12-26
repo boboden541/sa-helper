@@ -372,6 +372,8 @@ async def test_ac_4_3_3_6_checklist_applied_transition_and_children_not(_test_db
                         "checklist_kind": "developer",
                         "item_position": 1,
                         "new_status": "closed",
+                        # FNR-22 4.1.1: «неактуален» от агента — только с причиной
+                        "reason": "покрыт соседним пунктом",
                     }
                 ],
                 proposed_transition={"to": "review_ready", "reason": "готово"},

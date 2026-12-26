@@ -152,14 +152,14 @@ function TaskBody({ code, page }: { code: string; page?: boolean }) {
       try {
         const raw = JSON.parse((e as MessageEvent).data) as Record<
           string,
-          { kind: string; text: string; status: string; level?: number }[]
+          { kind: string; text: string; status: string; level?: number; reason?: string | null }[]
         >
         const next: Record<string, ChecklistLine[]> = {}
         for (const [k, arr] of Object.entries(raw || {})) {
           next[k] = (arr ?? []).map((i) =>
             i.kind === 'heading'
               ? { kind: 'heading', level: i.level ?? 1, text: i.text }
-              : { kind: 'item', text: i.text, status: i.status as ChecklistLine['status'] })
+              : { kind: 'item', text: i.text, status: i.status as ChecklistLine['status'], reason: i.reason ?? undefined })
         }
         setLiveChecklists(next)
       } catch { /* ignore */ }

@@ -45,7 +45,10 @@ def harness_server(sdk, req: RunRequest):
             tool(
                 "checklist_sync",
                 "Обновить живой чеклист этапа в БД/UI (mode: set|append|update, "
-                "kind: developer|reviewer|tester|psi, items: [{text, status, position?}])",
+                "kind: developer|reviewer|tester|psi, items: [{text, status, reason?, "
+                "position?}]). status: todo|in_progress|done|failed|closed|not_done; "
+                "не выполнил — not_done с reason (почему), а не done: гейт not_done не "
+                "пропускает; closed (неактуален) — тоже с reason",
                 {"kind": str, "mode": str, "items": list},
             )(checklist_sync_impl(req))
         )

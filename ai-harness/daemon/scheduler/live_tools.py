@@ -100,12 +100,21 @@ def validate_report_factory(maker, task_id, agent_id, status_key: str):
                 ),
             }
 
-        # СТ FNR-22 4.1.4: «решение владельца» в отчёте — только с источником
+        # СТ FNR-22 4.1.4 и 4.1.1: требования к содержанию (semantic) — резервный
+        # канал их не обходит, предохранитель сдачи на него не отправляет
         from daemon.scheduler.owner_source import report_owner_error
 
         owner_err = await report_owner_error(maker, task_id, payload)
         if owner_err:
-            return {"ok": False, "error": owner_err}
+            return {"ok": False, "error": owner_err, "semantic": True}
+
+        if payload.get("checklist_updates") and maker is not None:
+            from usecase.journal.checklist_rules import check_report_updates
+
+            async with maker() as s:
+                bad = await check_report_updates(s, payload.get("checklist_updates"))
+            if bad:
+                return {"ok": False, "error": bad, "semantic": True}
 
         if status == "success" and maker is not None:
             from usecase.story.psi import unresolved_psi_rejection
@@ -203,9 +212,10 @@ def validate_report_factory(maker, task_id, agent_id, status_key: str):
                     "ok": False,
                     "error": (
                         f"Переход «{cur}» → «{target}» отклонит гейт: не закрыты пункты "
-                        f"чеклиста — {'; '.join(open_items[:6])}. Закрой их "
-                        "(mcp__harness__checklist_sync mode=update, status=done или failed "
-                        "с причиной) и сдай отчёт снова — прогон не сгорит."
+                        f"чеклиста — {'; '.join(open_items[:6])}. Выполни их и отметь "
+                        "(mcp__harness__checklist_sync mode=update, status=done; проверка "
+                        "не прошла — failed). Не выполнено — status=not_done с reason и отчёт "
+                        "без перехода: гейт not_done не пропускает."
                     ),
                 }
         return {"ok": True}
@@ -243,7 +253,7 @@ async def _open_gate_items(session, task, edge, payload: dict) -> list[str]:
             sa.text(
                 "SELECT ci.position, ci.text FROM checklist_item ci JOIN checklist c "
                 "ON c.id = ci.checklist_id WHERE c.task_id = :t AND c.kind = :k "
-                "AND ci.kind = 'item' AND ci.status IN ('todo', 'in_progress') "
+                "AND ci.kind = 'item' AND ci.status IN ('todo', 'in_progress', 'not_done') "
                 "ORDER BY ci.position"
             ),
             {"t": str(task.id), "k": gate},

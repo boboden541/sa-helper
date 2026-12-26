@@ -1,4 +1,4 @@
-"""Чеклисты карточки: текстовый формат `- ~ x + !` и `#`–`#####` (ФТ-ah-9, B3).
+"""Чеклисты карточки: текстовый формат `- ~ x + ! ?` и `#`–`#####` (ФТ-ah-9, B3).
 
 Парсер и перезапись элементов перенесены из контроллера journal (расщепление B2);
 контроллер только проверяет kind, находит задачу и возвращает ответ.
@@ -9,11 +9,26 @@ from __future__ import annotations
 from repository.models import Task, User
 from sqlalchemy.ext.asyncio import AsyncSession
 
-STATUS_BY_MARK = {"-": "todo", "~": "in_progress", "x": "closed", "+": "done", "!": "failed"}
+from usecase.journal.checklist_rules import (
+    check_item,
+    deferral_markers,
+    norm_status,
+    split_reason,
+)
+
+STATUS_BY_MARK = {
+    "-": "todo",
+    "~": "in_progress",
+    "x": "closed",
+    "+": "done",
+    "!": "failed",
+    "?": "not_done",
+}
 
 
 def parse_lines(lines: str) -> list[dict]:
-    """Текст → список элементов: `#`–`#####` заголовки, `метка текст` пункты."""
+    """Текст → список элементов: `#`–`#####` заголовки, `метка текст` пункты;
+    у `?` и `x` причина — после « — » (FNR-22 4.1.1)."""
     import re
 
     out: list[dict] = []
@@ -29,13 +44,16 @@ def parse_lines(lines: str) -> list[dict]:
                     "level": len(heading.group(1)),
                     "text": heading.group(2),
                     "status": None,
+                    "reason": None,
                 }
             )
         else:
-            item = re.match(r"^([~+x!\-])\s+(.*)$", line)
+            item = re.match(r"^([~+x!?\-])\s+(.*)$", line)
             status = STATUS_BY_MARK.get(item.group(1), "todo") if item else "todo"
-            text = item.group(2) if item else line
-            out.append({"kind": "item", "level": None, "text": text, "status": status})
+            text, reason = split_reason(item.group(2) if item else line, status)
+            out.append(
+                {"kind": "item", "level": None, "text": text, "status": status, "reason": reason}
+            )
     return out
 
 
@@ -56,10 +74,19 @@ async def put_checklist(
         chk = Checklist(task_id=task.id, kind=kind)
         session.add(chk)
         await session.flush()
+    elements = parse_lines(lines)
+    if actor.user_type == "agent":
+        # человек правит свободно; агент — по правилам честного статуса
+        markers = await deferral_markers(session)
+        for element in elements:
+            if element["kind"] == "item":
+                element["reason"] = check_item(
+                    element["status"], element["text"], element["reason"], markers
+                )
     await session.execute(sa.delete(ChecklistItem).where(ChecklistItem.checklist_id == chk.id))
 
     position = 0
-    for element in parse_lines(lines):
+    for element in elements:
         if element["kind"] == "heading":
             session.add(
                 ChecklistItem(
@@ -78,6 +105,7 @@ async def put_checklist(
                     kind="item",
                     text=element["text"],
                     status=element["status"],
+                    reason=element["reason"],
                 )
             )
         position += 1
@@ -97,24 +125,6 @@ async def put_checklist(
     )
     await session.commit()
     return position
-
-
-_SYNC_STATUS_MAP = {
-    "todo": "todo",
-    "pending": "todo",
-    "open": "todo",
-    "in_progress": "in_progress",
-    "active": "in_progress",
-    "done": "done",
-    "completed": "done",
-    "closed": "closed",
-    "failed": "failed",
-    "blocked": "failed",
-}
-
-
-def _norm_sync_status(raw: str | None) -> str:
-    return _SYNC_STATUS_MAP.get(str(raw or "todo").strip().lower(), "todo")
 
 
 async def sync_checklist_items(
@@ -142,6 +152,8 @@ async def sync_checklist_items(
     if mode not in ("set", "append", "update"):
         raise ValueError(f"Неизвестный режим sync: {mode} (допустимо: set, append, update)")
     raw_items = [x for x in (items or []) if isinstance(x, dict)]
+    # план ПСИ — шаги владельца и составителя: маркеры отложенного не применяются
+    markers = () if kind == "psi" else await deferral_markers(session)
 
     if kind == "psi" and mode != "update":
         from repository.models import PsiDocument
@@ -190,13 +202,15 @@ async def sync_checklist_items(
                     )
                 )
             else:
+                status = norm_status(entry.get("status"))
                 session.add(
                     ChecklistItem(
                         checklist_id=chk.id,
                         position=pos,
                         kind="item",
                         text=text,
-                        status=_norm_sync_status(entry.get("status")),
+                        status=status,
+                        reason=check_item(status, text, entry.get("reason"), markers),
                     )
                 )
             pos += 1
@@ -236,25 +250,39 @@ async def sync_checklist_items(
                 target = by_text[text.lower()]
 
             if target is not None:
-                if entry.get("status") is not None:
-                    target.status = _norm_sync_status(entry.get("status"))
+                old_text = target.text
                 if new_text:
                     target.text = new_text
                 elif mode == "update" and pos_raw is not None and text and target.text != text:
                     target.text = text
+                has_status = entry.get("status") is not None
+                touched = has_status or entry.get("reason") is not None or target.text != old_text
+                if touched and target.kind == "item":
+                    status = norm_status(entry.get("status")) if has_status else target.status
+                    reason = entry.get("reason")
+                    if reason is None and status == target.status:
+                        reason = target.reason
+                    target.reason = check_item(
+                        status, target.text, reason, markers, scan_text=target.text != old_text
+                    )
+                    target.status = status
                 continue
 
             if not text:
                 continue
             item_kind = "heading" if entry.get("kind") == "heading" else "item"
             lvl = max(1, min(5, int(entry.get("level") or 2))) if item_kind == "heading" else None
+            status = None if item_kind == "heading" else norm_status(entry.get("status"))
             row = ChecklistItem(
                 checklist_id=chk.id,
                 position=next_pos,
                 kind=item_kind,
                 level=lvl,
                 text=text,
-                status=None if item_kind == "heading" else _norm_sync_status(entry.get("status")),
+                status=status,
+                reason=None
+                if status is None
+                else check_item(status, text, entry.get("reason"), markers),
             )
             session.add(row)
             by_pos[next_pos] = row
@@ -292,6 +320,7 @@ async def sync_checklist_items(
                 "kind": r.kind,
                 "text": r.text,
                 "status": r.status,
+                "reason": r.reason,
                 "level": r.level,
             }
             for r in rows

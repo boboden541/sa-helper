@@ -78,4 +78,26 @@ describe('ChecklistBlock', () => {
     expect(screen.getByText('1/2')).toBeTruthy()
     expect(container.querySelector('.cl-row.is-active')).toBeTruthy()
   })
+
+  it('FNR-22: «не выполнено» — свой значок и причина, в счётчик сделанного не входит', async () => {
+    fetchCalls.length = 0
+    vi.stubGlobal('fetch', (url: string, init?: RequestInit) => {
+      fetchCalls.push({ url, init })
+      const items = [
+        { kind: 'item', text: 'код', status: 'done', reason: null },
+        { kind: 'item', text: 'e2e', status: 'not_done', reason: 'лимит ходов, не запускались' },
+        { kind: 'item', text: 'старый шаг', status: 'closed', reason: null },
+      ]
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ items }) })
+    })
+    const { container } = render(<ChecklistBlock code="AH-ND" kind="tester" title="Чек-лист" />)
+    await waitFor(() => expect(screen.getByText('Причина: лимит ходов, не запускались')).toBeTruthy())
+    expect(screen.getByText('не выполнено')).toBeTruthy()
+    expect(container.querySelector('.cbx.cbx-not-done')?.textContent).toBe('?')
+    expect(screen.getByText('2/3')).toBeTruthy()
+    // правка соседнего пункта не теряет причину: текст PUT несёт « — причина»
+    fireEvent.click(screen.getByRole('button', { name: 'Текстовый режим' }))
+    const ta = screen.getByRole('textbox') as HTMLTextAreaElement
+    expect(ta.value).toContain('? e2e — лимит ходов, не запускались')
+  })
 })
