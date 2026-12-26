@@ -49,13 +49,20 @@ class UsageMixin:
         + файл .harness/handoffs/<код>.md."""
 
         async def save_handoff(sections: dict) -> dict:
-            from daemon.scheduler.handoff import build_capsule_md
+            from daemon.scheduler.handoff import build_capsule_md, capsule_owner_lines
+            from daemon.scheduler.owner_source import check_owner_sources, format_error
 
             text = build_capsule_md(sections if isinstance(sections, dict) else {})
             async with self._maker() as s:
                 fresh = await s.get(Task, task.id)
                 if fresh is None:
                     raise ValueError("задача прогона не найдена")
+                # СТ FNR-22 4.1.4: «решение владельца» — только с источником
+                errs = await check_owner_sources(
+                    s, fresh, {"капсула": text}, capsule_owner_lines(sections)
+                )
+                if errs:
+                    raise ValueError("капсула не принята: " + format_error(errs))
                 file_path, ver, _note = await self._save_handoff_document(s, fresh, text, agent_id)
                 await s.commit()
             return {

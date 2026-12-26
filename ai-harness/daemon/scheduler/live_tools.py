@@ -100,6 +100,13 @@ def validate_report_factory(maker, task_id, agent_id, status_key: str):
                 ),
             }
 
+        # СТ FNR-22 4.1.4: «решение владельца» в отчёте — только с источником
+        from daemon.scheduler.owner_source import report_owner_error
+
+        owner_err = await report_owner_error(maker, task_id, payload)
+        if owner_err:
+            return {"ok": False, "error": owner_err}
+
         if status == "success" and maker is not None:
             from usecase.story.psi import unresolved_psi_rejection
 
