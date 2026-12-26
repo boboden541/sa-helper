@@ -76,7 +76,9 @@ class StampQueueMixin:
                 try:
                     await self._merge_before_done(session, task)
                 except MergeConflict as conflict:
-                    await self._return_on_conflict(session, task, conflict.files)
+                    await self._return_on_conflict(
+                        session, task, conflict.files, getattr(conflict, "violations", None)
+                    )
                     continue
                 except GitError:
                     await self._defer_merge(session, task, "печать QA действительна")
@@ -130,7 +132,9 @@ class StampQueueMixin:
             # 26.12.2026 (AH-384): конфликт кода с веткой истории — повтор
             # каждый тик его не разрешит; задача возвращается разработчику с
             # перечнем файлов (работа ревью/теста сохранена — прицельный круг)
-            return await self._return_on_conflict(session, task, conflict.files)
+            return await self._return_on_conflict(
+                session, task, conflict.files, getattr(conflict, "violations", None)
+            )
         except GitError as err:
             # одно уведомление на эпизод ожидания: закрытое человеком не
             # поднимается заново, пока задача не выйдет из очереди (было:
@@ -174,9 +178,13 @@ class StampQueueMixin:
         await session.commit()
         return 1
 
-    async def _return_on_conflict(self, session: AsyncSession, task, files: list[str]) -> int:
+    async def _return_on_conflict(
+        self, session: AsyncSession, task, files: list[str], violations=None
+    ) -> int:
         """Конфликт вливания → задача обратно в работу разработчику с точным
-        поручением; уведомление очереди снимается (ждать нечего)."""
+        поручением; уведомление очереди снимается (ждать нечего). violations —
+        удаление сданной работы соседей (СТ FNR-22 4.1.2): перечень уходит в
+        комментарий (контекст следующих прогонов) и хронику задачи и истории."""
         from usecase.journal.notifications import resolve
         from usecase.task.transition import TransitionDenied, apply_transition
 
@@ -185,6 +193,16 @@ class StampQueueMixin:
         # ребро возврата — runner=agent: переход от назначенного агента этапа
         # (как и «→ done» очереди), auto его не исполняет
         agent = await self._assigned_agent(session, task)
+        if violations:
+            comment = await self._note_sibling_loss(session, task, agent, violations)
+            rule = "MERGE_GUARD"
+        else:
+            comment = (
+                f"Проверено, но вливание в ветку истории даёт конфликт: {listing}. "
+                "Разработчику: git merge <ветка истории из контекста>, объединить обе "
+                "стороны (правки соседних задач не выбрасывать), тесты, коммит, переход."
+            )
+            rule = "MERGE_CONFLICT"
         try:
             if agent is None:
                 raise TransitionDenied("нет назначенного агента этапа")
@@ -195,13 +213,9 @@ class StampQueueMixin:
                 agent,
                 task.code,
                 "in_progress",
-                rule_code="MERGE_CONFLICT",
+                rule_code=rule,
                 _allow_cascade=False,
-                comment=(
-                    f"Проверено, но вливание в ветку истории даёт конфликт: {listing}. "
-                    "Разработчику: git merge <ветка истории из контекста>, объединить обе "
-                    "стороны (правки соседних задач не выбрасывать), тесты, коммит, переход."
-                ),
+                comment=comment,
                 commit=False,
             )
         except TransitionDenied as denied:
@@ -209,13 +223,37 @@ class StampQueueMixin:
                 _chronicle(
                     task.id,
                     "engine",
-                    f"Конфликт вливания: {listing}; возврат разработчику не применён — "
+                    ("Удаление сданной работы соседей" if violations else "Конфликт вливания")
+                    + f": {listing}; возврат разработчику не применён — "
                     f"{getattr(denied, 'reason', denied)}",
                 )
             )
         await resolve(session, task.code, ["merge_deferred"])
         await session.commit()
         return 0
+
+    async def _note_sibling_loss(self, session: AsyncSession, task, agent, violations) -> str:
+        """Перечень удаляемой сданной работы (СТ FNR-22 4.1.2 п. 6, UI 5.4):
+        хроника задачи и истории начинается с «Вливание остановлено:» — по
+        этому маркеру контекст следующего прогона показывает перечень."""
+        from infrastructure.git.merge_guard import loss_listing, loss_summary
+        from repository.models import TaskComment
+
+        summary = loss_summary(violations)
+        listing = loss_listing(violations)
+        head = f"Вливание остановлено: задача удаляет сданную работу соседних задач ({summary})"
+        body = (
+            f"{head}.\nСосед → файл → строк соседа → первые строки:\n{listing}\n"
+            "Разработчику: верни удалённое (работа соседей сдана и влита в ветку истории). "
+            "Если мешают старые тесты — переписывай тесты под постановку, а не код под тесты. "
+            "Чужую сданную работу не откатывать."
+        )
+        session.add(_chronicle(task.id, "MERGE_GUARD", body))
+        if task.story_id:
+            session.add(_chronicle(task.story_id, "MERGE_GUARD", f"{task.code}: {head}"))
+        if agent is not None:
+            session.add(TaskComment(task_id=task.id, author_id=agent.id, body=body[:4000]))
+        return f"{head}. Перечень — в комментарии и хронике задачи."
 
     @staticmethod
     async def _assigned_agent(session: AsyncSession, task):

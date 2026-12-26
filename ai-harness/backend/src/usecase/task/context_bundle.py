@@ -154,6 +154,11 @@ async def build_context_md(session: AsyncSession, task: Task, light: bool = Fals
             "Handoff ниже) и открытых пунктов чеклиста — код, ветка и коммиты "
             "уже в worktree; репозиторий заново не сканируй.",
         )
+    # СТ FNR-22 4.1.2: остановленное вливание — и в лёгком старте (это поручение)
+    from usecase.task.merge_guard_note import stopped_merge_block
+
+    if stopped := await stopped_merge_block(session, task):
+        parts.append(stopped)
 
     # здоровье psi-плана: сравнение версий эталона и заверки плана —
     # вычисляемый факт, агент обязан увидеть дрейф (решение владельца 03.11.2026)
