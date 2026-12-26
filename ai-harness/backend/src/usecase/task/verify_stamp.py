@@ -150,6 +150,24 @@ async def active_stamp(session: AsyncSession, task_id: uuid.UUID, kind: str) -> 
     ).scalar_one_or_none()
 
 
+async def _own_work_touches_ui(session: AsyncSession, task, root, branch: str, globs) -> bool:
+    """Свой вклад задачи относительно родителя (ветка истории или база) задевает
+    интерфейс. Чужие стили меняют вид только тех задач, что сами правят интерфейс:
+    задаче бэкенда догон фронтенда печать не сжигает."""
+    from usecase.task.git_refs import branch_names
+
+    parent = (await branch_names(session, task)).story_branch
+    if not parent:
+        project = await session.get(Project, task.project_id)
+        parent = (project.base_branch if project else None) or "main"
+    try:
+        base = (await _git(["merge-base", parent, f"refs/heads/{branch}"], cwd=root)).strip()
+        own = await _git(["diff", "--name-only", base, f"refs/heads/{branch}"], cwd=root)
+    except GitError:
+        return True  # родителя не определить — осторожно: считаем задачу интерфейсной
+    return any(in_ui_mask(f, globs) for f in own.splitlines() if f.strip())
+
+
 async def product_files_since(
     session: AsyncSession, task, head_commit: str, mask=None
 ) -> list[str]:
@@ -213,9 +231,9 @@ async def product_files_since(
                 ],
                 cwd=root,
             )
-            out += "\n" + "\n".join(
-                f for f in brought.splitlines() if f.strip() and in_ui_mask(f, globs)
-            )
+            ui_brought = [f for f in brought.splitlines() if f.strip() and in_ui_mask(f, globs)]
+            if ui_brought and await _own_work_touches_ui(session, task, root, branch, globs):
+                out += "\n" + "\n".join(ui_brought)
     except GitError:
         # ветку переписали/удалили — зачёту доверять нельзя
         return ["<ветка недоступна>"]

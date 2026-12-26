@@ -95,7 +95,7 @@ def test_load_checks_accepts_new_scopes(tmp_path):
 async def test_sync_with_ui_file_burns_review_stamp(_test_db, repo):  # noqa: F811
     """AC-4.1.3.1: после печати в ветку истории влит сосед, меняющий общий файл
     стилей; задача подтягивает ветку — печать сожжена, этап идёт снова."""
-    _branch_commit(repo, "AH-ST", "app/feature.tsx", "x", "work")
+    _branch_commit(repo, "AH-ST", "ai-harness/frontend/src/feature.tsx", "x", "work")
     maker, _tid, _agent, _code = await _stamp_task(_test_db, repo, "in_review")
     async with maker() as s:
         task = await _task_by_code(s, "AH-ST")
@@ -105,6 +105,21 @@ async def test_sync_with_ui_file_burns_review_stamp(_test_db, repo):  # noqa: F8
     async with maker() as s:
         task = await _task_by_code(s, "AH-ST")
         assert await stamp_valid(s, task, "review") is None
+
+
+async def test_backend_task_keeps_stamp_on_ui_sync(_test_db, repo):  # noqa: F811
+    """Свой вклад задачи — только бэкенд: чужой файл стилей в догоне на её
+    результат не влияет, печать держится."""
+    _branch_commit(repo, "AH-ST", "app/feature.py", "x", "work")
+    maker, _tid, _agent, _code = await _stamp_task(_test_db, repo, "in_review")
+    async with maker() as s:
+        task = await _task_by_code(s, "AH-ST")
+        await mint_stamp(s, task, "review")
+        await s.commit()
+    _sync_parent(repo, "AH-ST", "ai-harness/frontend/src/styles.css")
+    async with maker() as s:
+        task = await _task_by_code(s, "AH-ST")
+        assert await stamp_valid(s, task, "review") is not None
 
 
 async def test_sync_outside_mask_keeps_stamp_and_mask_off(_test_db, repo):  # noqa: F811
@@ -223,6 +238,11 @@ async def test_sync_with_ui_file_reruns_reused_checks(_test_db, tmp_path):
     cfg = await _cfg(maker)
     checks = [{"id": "style", "title": "Стиль", "cmd": "echo s >> ../style_runs.txt"}]
     repo_dir = _repo_with_checks(tmp_path, code, checks)
+    # задача интерфейсная: свой вклад задевает маску (иначе догон фронтенда не важен)
+    (repo_dir / "frontend" / "src").mkdir(parents=True)
+    (repo_dir / "frontend" / "src" / "own.tsx").write_text("export {}\n", encoding="utf-8")
+    _git(repo_dir, "add", ".")
+    _git(repo_dir, *GIT_ID, "commit", "-qm", "своя правка интерфейса")
     async with maker() as s:
         old = await _project_path(s, repo_dir)
     try:
