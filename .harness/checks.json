@@ -62,6 +62,20 @@
       "paths": [
         "ai-harness/frontend/**"
       ]
+    },
+    {
+      "id": "visual-ah384",
+      "title": "Сверка с прототипом «Диспетчерская» (история AH-384, временно)",
+      "cmd": "D=/app/host-home/Desktop/my_projects/sa-helper-github/sa-helper/ai-harness/docs/design/redesign-2026-12/visual-check; [ -f \"$D/check.mjs\" ] || { echo \"НЕИЗВЕСТНО: инструмент сверки AH-384 не найден ($D)\"; exit 3; }; H=$(cd \"$D\" && cat check.mjs run.mjs lib/*.mjs | sha256sum | cut -c1-64); [ \"$H\" = \"b13a44f37226529eb27502584da331b14a4850e40fbd9303a1e3838de3467e4d\" ] || { echo \"НЕИЗВЕСТНО: инструмент сверки AH-384 изменён (sha256 $H) — проверка не засчитана\"; exit 3; }; node \"$D/check.mjs\" --worktree {cwd}",
+      "cwd": ".",
+      "timeout_sec": 1200,
+      "statuses": [
+        "in_testing"
+      ],
+      "scope": "e2e",
+      "paths": [
+        "ai-harness/frontend/**"
+      ]
     }
   ]
 }
