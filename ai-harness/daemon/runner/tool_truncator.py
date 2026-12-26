@@ -43,6 +43,31 @@ _SHELL_READ = re.compile(
 _SED_RANGE = re.compile(r"sed\s+-n\s+'?(\d+)\s*,\s*(\d+)p")
 _HEAD_N = re.compile(r"(?:head|tail)\s+-n?\s*(\d+)")
 _E2E_FULL = re.compile(r"\bplaywright\s+test\b(?P<rest>[^|;&]*)")
+_LINK_NAMES = (".claude", "node_modules")
+_MUTATORS = re.compile(r"(?:^|[;&|(]|\s)(mv|rm|rmdir|unlink|ln|rsync|truncate|cp)\s")
+
+
+def shared_link_write_reason(cmd: str, cwd: Any) -> str:
+    """.claude и node_modules в копии задачи — ссылки на ОБЩИЕ папки главной
+    копии: mv/rm сквозь них ломают инструменты всем агентам (AH-385 26.12:
+    `mv .claude/skills/<методология>` вынес 4 методологии из живой папки
+    посреди работы конвейера). Срабатывает, только если в cwd или корне копии
+    это действительно ссылка; свои настоящие папки — свободно."""
+    if not cwd or not _MUTATORS.search(cmd):
+        return ""
+    root = Path(str(cwd))
+    bases = [root, *[p for p in root.parents if (p / ".git").is_file()][:1]]
+    linked = {n for b in bases for n in _LINK_NAMES if (b / n).is_symlink()}
+    hit = sorted(
+        n for n in linked if re.search(rf"(?:^|[\s\"'=]|\./){re.escape(n)}(?:/|[\s\"']|$)", cmd)
+    )
+    if not hit:
+        return ""
+    return (
+        f"AI-Harness: {', '.join(hit)} в копии задачи — ссылка на ОБЩУЮ папку главной копии; "
+        "mv/rm/cp сквозь неё меняют инструменты всем агентам. Конфликт слияния по .claude/* "
+        "не разрешай руками: демон сливает с отключённой ссылкой — опиши мешающее в отчёте."
+    )
 
 
 def bash_waste_reason(cmd: str, cwd: Any, max_lines: int) -> str:
@@ -113,8 +138,9 @@ def read_guard_hook(req: Any, max_lines: int):
             data = input_data if isinstance(input_data, dict) else {}
             if data.get("tool_name") == "Bash":
                 cwd = getattr(req, "worktree_path", None) or getattr(req, "cwd_path", None)
-                reason = bash_waste_reason(
-                    str((data.get("tool_input") or {}).get("command") or ""), cwd, max_lines
+                cmd = str((data.get("tool_input") or {}).get("command") or "")
+                reason = shared_link_write_reason(cmd, cwd) or bash_waste_reason(
+                    cmd, cwd, max_lines
                 )
                 if not reason:
                     return {}

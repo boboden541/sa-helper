@@ -117,24 +117,10 @@ async def unlink_tools_for_cwd(agent_dir: str | None, cwd) -> None:
 
 
 def _exclude_from_git(worktree, pattern: str) -> None:
-    """Прячет служебную папку из git-статуса агента (только внутри worktree)."""
-    dot_git = Path(worktree) / ".git"
-    try:
-        if dot_git.is_file():  # linked worktree: файл «gitdir: …»
-            target = dot_git.read_text(encoding="utf-8").strip()
-            gitdir = Path(target.removeprefix("gitdir:").strip())
-            if not gitdir.is_absolute():
-                gitdir = (Path(worktree) / gitdir).resolve()
-        elif dot_git.is_dir():
-            gitdir = dot_git
-        else:
-            return
-        info = gitdir / "info"
-        info.mkdir(parents=True, exist_ok=True)
-        exclude = info / "exclude"
-        lines = exclude.read_text(encoding="utf-8").splitlines() if exclude.exists() else []
-        if pattern not in lines:
-            lines.append(pattern)
-            exclude.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    except OSError:
-        pass  # не критично: worst case — .claude видна в git status
+    """Прячет служебную ссылку из git-статуса агента. git читает только ОБЩИЙ
+    info/exclude (per-worktree игнорируется), а «x/» не совпадает с симлинком:
+    `git add -A` агента коммитил ссылку node_modules в ветку (AH-385, 26.12).
+    «/x» — сама ссылка в корне; «!/x/» — настоящая папка (главная копия) видна."""
+    from infrastructure.git.worktree import exclude_link_patterns
+
+    exclude_link_patterns(Path(worktree), [pattern.strip("/")])

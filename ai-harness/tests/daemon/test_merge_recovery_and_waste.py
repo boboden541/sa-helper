@@ -94,6 +94,39 @@ def test_bash_waste_shell_read_and_full_e2e(tmp_path):
     assert bash_waste_reason("npx playwright test -g 'dnd'", None, 400) == ""
 
 
+def test_shared_tool_links_protected_from_mv_rm(tmp_path):
+    """AH-385: `mv .claude/skills/<методология>` в копии задачи вынес 4
+    методологии из ОБЩЕЙ папки инструментов посреди работы конвейера."""
+    from daemon.runner.tool_truncator import shared_link_write_reason
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / ".git").write_text("gitdir: x\n", encoding="utf-8")
+    (wt / ".claude").symlink_to(shared, target_is_directory=True)
+    (wt / "node_modules").symlink_to(shared, target_is_directory=True)
+    sub = wt / "ai-harness"
+    sub.mkdir()
+    for cmd in (
+        'for f in a b; do mv ".claude/skills/$f" /tmp/x; done',
+        "rm -rf .claude/skills/qa-methodology",
+        "rm -rf node_modules",
+        "cp -r /tmp/x ./.claude/skills/",
+    ):
+        assert ".claude" in shared_link_write_reason(cmd, wt) or "node_modules" in (
+            shared_link_write_reason(cmd, wt)
+        ), cmd
+    # из подкаталога копии ../.claude — та же общая ссылка
+    assert ".claude" in shared_link_write_reason("rm -rf ../.claude/skills/x", sub)
+    assert shared_link_write_reason("cat .claude/skills/x/SKILL.md", wt) == ""
+    assert shared_link_write_reason("git merge story/S-1", wt) == ""
+    assert shared_link_write_reason("rm -rf frontend/node_modules/.vite", wt) == ""
+    real = tmp_path / "real"
+    (real / ".claude").mkdir(parents=True)
+    assert shared_link_write_reason("rm -rf .claude/skills/x", real) == ""
+
+
 def test_stall_text_names_each_child():
     text = stall_text(
         "AH-384", 95, [("AH-385", "in_testing", True), ("AH-387", "in_progress", False)]
@@ -165,6 +198,50 @@ async def test_sync_through_tools_link_reaches_real_conflict(tmp_path):
     assert res["synced"] is True
     assert (task_wt / ".claude").is_symlink()
     assert (tools / "S.md").read_text(encoding="utf-8") == "LIVE\n"
+
+
+async def test_tool_links_not_committed_by_add_all(tmp_path):
+    """AH-385: `git add -A` агента закоммитил ссылку node_modules в ветку —
+    шаблон «x/» не ловит симлинк, а info/exclude копии задачи git не читает.
+    Теперь ссылки скрыты, настоящая .claude главной копии по-прежнему видна."""
+    from infrastructure.git.worktree import exclude_link_patterns
+
+    root, _ = await _repo_with_conflict(tmp_path)
+    task_wt = tmp_path / "task_wt"
+    await _run(root, "worktree", "add", "-q", str(task_wt), "task/X")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (task_wt / ".claude").symlink_to(tools, target_is_directory=True)
+    (task_wt / "node_modules").symlink_to(tools, target_is_directory=True)
+    exclude_link_patterns(task_wt, ["node_modules", ".claude"])
+    exclude_link_patterns(task_wt, ["node_modules", ".claude"])
+    await _run(task_wt, "add", "-A")
+    assert (await _run(task_wt, "status", "--porcelain")).strip() == ""
+    (root / ".claude").mkdir()
+    (root / ".claude" / "new.md").write_text("x\n", encoding="utf-8")
+    assert "?? .claude/" in await _run(root, "status", "--porcelain")
+    exclude = (root / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+    assert exclude.count("/node_modules\n") == 1
+
+
+async def test_committed_tool_link_dropped_before_merge(tmp_path):
+    """Ссылка node_modules, закоммиченная агентом в ветку задачи, не уходит
+    в ветку истории: демон убирает её коммитом, копия задачи остаётся чистой,
+    сама ссылка на диске цела."""
+    root, story_wt = await _repo_with_conflict(tmp_path)
+    task_wt = tmp_path / "task_wt"
+    await _run(root, "worktree", "add", "-q", str(task_wt), "task/X")
+    (task_wt / "a.txt").write_text("story\n", encoding="utf-8")
+    (task_wt / "node_modules").symlink_to(tmp_path, target_is_directory=True)
+    await _run(task_wt, "add", "-A")
+    await _run(task_wt, "commit", "-qm", "work + link")
+    assert (await _run(root, "ls-tree", "task/X", "node_modules")).startswith("120000")
+    await _merge_locked(root, "task/X", "story/S-1", story_wt, None)
+    assert (await _run(root, "ls-tree", "story/S-1", "node_modules")).strip() == ""
+    assert (await _run(root, "ls-tree", "task/X", "node_modules")).strip() == ""
+    assert (task_wt / "node_modules").is_symlink()
+    status = await _run(task_wt, "status", "--porcelain", "--untracked-files=no")
+    assert status.strip() == ""
 
 
 async def test_sync_conflict_leaves_task_copy_clean(tmp_path):

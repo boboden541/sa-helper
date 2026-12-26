@@ -70,7 +70,8 @@ def test_link_replaces_old_copy(tmp_path: Path):
 
 
 def test_exclude_written_for_worktree(tmp_path: Path):
-    """В linked worktree .git — файл «gitdir: …»; исключение пишется в gitdir/info/exclude."""
+    """В linked worktree .git — файл «gitdir: …»; git читает только ОБЩИЙ
+    info/exclude (commondir), и шаблон «/.claude» ловит саму ссылку."""
     src = tmp_path / "claude"
     src.mkdir()
     wt = tmp_path / "wt"
@@ -78,8 +79,10 @@ def test_exclude_written_for_worktree(tmp_path: Path):
     gitdir = tmp_path / "main" / ".git" / "worktrees" / "wt1"
     gitdir.mkdir(parents=True)
     (wt / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+    (gitdir / "commondir").write_text("../..\n", encoding="utf-8")
     _link_agent_dir(str(src), wt)
-    assert ".claude/" in (gitdir / "info" / "exclude").read_text(encoding="utf-8")
+    lines = (tmp_path / "main" / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+    assert "/.claude" in lines.splitlines() and "!/.claude/" in lines.splitlines()
 
 
 def test_build_prompt_with_skills():

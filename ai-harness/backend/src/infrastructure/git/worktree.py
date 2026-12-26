@@ -117,6 +117,7 @@ async def ensure_task_worktree(
 
 async def _ensure_worktree_locked(root: Path, wt: Path, branch: str, base_branch: str) -> Path:
     if wt.exists() and (wt / ".git").exists():
+        exclude_link_patterns(wt, ["node_modules", ".claude"])
         return wt
     exists = await _git(["branch", "--list", branch], cwd=root)
     if not exists.strip():
@@ -135,7 +136,38 @@ async def _ensure_worktree_locked(root: Path, wt: Path, branch: str, base_branch
         await _git(["branch", branch, base], cwd=root)
     await _git(["worktree", "add", str(wt), branch], cwd=root)
     _link_node_modules(root, wt)
+    exclude_link_patterns(wt, ["node_modules", ".claude"])
     return wt
+
+
+def exclude_link_patterns(wt: Path, names: list[str]) -> None:
+    """Ссылки .claude/node_modules в корне копии задачи — вне git: «/x» ловит
+    симлинк (а «x/» — нет), «!/x/» оставляет видимой настоящую папку. Пишется
+    в ОБЩИЙ info/exclude: per-worktree git не читает. Сбой не критичен."""
+    dot_git = wt / ".git"
+    try:
+        if dot_git.is_file():
+            gitdir = Path(
+                dot_git.read_text(encoding="utf-8").strip().removeprefix("gitdir:").strip()
+            )
+            if not gitdir.is_absolute():
+                gitdir = (wt / gitdir).resolve()
+            common = gitdir / "commondir"
+            if common.exists():
+                gitdir = (gitdir / common.read_text(encoding="utf-8").strip()).resolve()
+        elif dot_git.is_dir():
+            gitdir = dot_git
+        else:
+            return
+        exclude = gitdir / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        lines = exclude.read_text(encoding="utf-8").splitlines() if exclude.exists() else []
+        wanted = [p for n in names for p in (f"/{n}", f"!/{n}/")]
+        missing = [p for p in wanted if p not in lines]
+        if missing:
+            exclude.write_text("\n".join(lines + missing) + "\n", encoding="utf-8")
+    except OSError:
+        log.warning("не удалось дописать info/exclude для %s", wt, exc_info=True)
 
 
 def _link_node_modules(root: Path, wt: Path) -> None:
@@ -293,6 +325,7 @@ async def _merge_locked(
             + " — закоммитьте или уберите изменения, автомат повторит слияние"
         )
 
+    await _drop_committed_links(root, branch)
     head_commit = await _git(["rev-parse", f"refs/heads/{branch}"], cwd=root)
     diff_stat = ""
     try:
@@ -326,6 +359,57 @@ async def _merge_locked(
         "merge_commit": merge_commit.strip() if merge_commit else None,
         "diff_stats": {"stat": diff_stat.strip()} if diff_stat.strip() else None,
     }
+
+
+_TOOL_LINKS = ("node_modules", ".claude")
+
+
+async def _drop_committed_links(root: Path, branch: str) -> None:
+    """Закоммиченная агентом ссылка node_modules/.claude (AH-385 26.12) ушла бы
+    в ветку истории и дальше в main. Убираем её коммитом в ветке задачи через
+    временный индекс (рабочие копии не трогаются), затем индекс копии задачи
+    приводится к новому HEAD — ссылка остаётся на диске, вне git."""
+    import tempfile
+
+    ref = f"refs/heads/{branch}"
+    links = [
+        name
+        for name in _TOOL_LINKS
+        if (await _git(["ls-tree", ref, name], cwd=root)).startswith("120000 ")
+    ]
+    if not links:
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        await _git_env(["read-tree", ref], root, env)
+        await _git_env(["rm", "--cached", "-q", "--", *links], root, env)
+        tree = await _git_env(["write-tree"], root, env)
+    parent = await _git(["rev-parse", ref], cwd=root)
+    msg = f"chore: служебные ссылки {', '.join(links)} — вне git (демон)"
+    commit = await _git(["commit-tree", tree, "-p", parent, "-m", msg], cwd=root)
+    await _git(["update-ref", ref, commit, parent], cwd=root)
+    listing = await _git(["worktree", "list", "--porcelain"], cwd=root)
+    for block in listing.split("\n\n"):
+        if f"branch {ref}" in block.splitlines():
+            wt = Path(block.splitlines()[0].removeprefix("worktree "))
+            await _git(["rm", "--cached", "-q", "--ignore-unmatch", "--", *links], cwd=wt)
+    log.warning("из ветки %s убраны закоммиченные ссылки %s", branch, links)
+
+
+async def _git_env(args: list[str], cwd: Path, env: dict[str, str]) -> str:
+    proc = await asyncio.create_subprocess_exec(
+        "git",
+        *_GIT_FLAGS,
+        *args,
+        cwd=str(cwd),
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    out, err = await asyncio.wait_for(proc.communicate(), timeout=_GIT_TIMEOUT)
+    if proc.returncode != 0:
+        raise GitError(f"git {' '.join(args)} failed", err.decode(errors="replace"))
+    return out.decode(errors="replace").strip()
 
 
 async def _merge_or_conflict(branch: str, target_branch: str, target_wt: Path) -> str:
