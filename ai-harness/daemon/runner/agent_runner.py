@@ -224,7 +224,9 @@ def _sdk_env(
     (или `bridge_fast_model`), а не перетирается тяжёлой основной моделью."""
     import os
 
-    env: dict[str, str] = {}
+    # фоновая команда будит ход после закрытия канала хуков: «closed its
+    # connection» на всех инструментах, включая submit_report (16M, 26.12.2026)
+    env: dict[str, str] = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}
     if command_timeout_seconds and command_timeout_seconds > 0:
         ms = str(int(command_timeout_seconds) * 1000)
         env["BASH_DEFAULT_TIMEOUT_MS"] = ms

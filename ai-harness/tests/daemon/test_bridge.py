@@ -130,6 +130,9 @@ def test_sdk_env_fast_model_anthropic_proxy_and_timeout(monkeypatch):
     assert oai["BASH_DEFAULT_TIMEOUT_MS"] == "300000"
     assert oai["BASH_MAX_TIMEOUT_MS"] == "300000"
     assert oai["ANTHROPIC_CUSTOM_HEADERS"] == "x-harness-run-id: run-123"
+    # фоновые команды выключены у любого подключения (обрыв канала хуков)
+    assert oai["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
+    assert _sdk_env(None)["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
 
     # Anthropic через backend-прокси учёта + отдельная fast_model
     ant = _sdk_env(
