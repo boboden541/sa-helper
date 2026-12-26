@@ -240,6 +240,7 @@ async def merge_into_branch(
     target_code: str,
     repo_path: str | None = None,
     keep_paths: list[str] | None = None,
+    guard=None,
 ) -> dict[str, str | dict | None]:
     """Слияние task/<code> в ветку истории перед done — в рабочей копии ветки
     истории (.harness/worktrees/<target_code>), основной checkout человека не
@@ -264,7 +265,7 @@ async def merge_into_branch(
         return {"skipped": "no_branch"}
     target_wt = worktree_path_for(str(root), worktree_code(target_code))
     async with _lock_for(target_wt):
-        return await _merge_locked(root, branch, target_branch, target_wt, keep_paths)
+        return await _merge_locked(root, branch, target_branch, target_wt, keep_paths, guard)
 
 
 class MergeConflict(GitError):
@@ -304,7 +305,12 @@ async def abort_merge_hard(wt: Path) -> bool:
 
 
 async def _merge_locked(
-    root: Path, branch: str, target_branch: str, target_wt: Path, keep_paths: list[str] | None
+    root: Path,
+    branch: str,
+    target_branch: str,
+    target_wt: Path,
+    keep_paths: list[str] | None,
+    guard=None,
 ) -> dict[str, str | dict | None]:
     if not (target_wt / ".git").exists():
         raise GitError(f"Нет рабочей копии ветки {target_branch} ({target_wt})")
@@ -351,6 +357,11 @@ async def _merge_locked(
             "diff_stats": {"stat": diff_stat.strip()} if diff_stat.strip() else None,
         }
 
+    # СТ FNR-22 4.1.2: вливание, удаляющее сданную работу соседей истории,
+    # не выполняется (SiblingWorkLoss → задача разработчику с перечнем)
+    from infrastructure.git.merge_guard import check_sibling_work_loss
+
+    await check_sibling_work_loss(root, branch, target_branch, guard, keep_paths)
     # отмена тоже без ссылки: иначе abort пишет .claude/* в живую папку инструментов
     async with _tools_link_detached(target_wt):
         merge_commit = await _merge_or_conflict(branch, target_branch, target_wt)

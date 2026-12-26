@@ -231,11 +231,27 @@ class BranchFlowMixin:
         ).scalar_one()
 
     async def _merge_into_story(self, session, project, task, refs) -> None:
+        from infrastructure.git.merge_guard import MergeGuardConfig
         from infrastructure.git.worktree import ensure_task_worktree, merge_into_branch
+
+        from daemon.config import load_daemon_settings
 
         story = await session.get(Task, task.story_id)
         await ensure_task_worktree(
             project.path, story.code, refs.base, repo_path=task.repo_path, branch=refs.story_branch
+        )
+        # СТ FNR-22 4.1.2: соседи — дети той же истории (база); их сданная
+        # работа — коммиты, влитые в ветку истории (git)
+        siblings = (
+            await session.execute(
+                sa.select(Task.code).where(Task.story_id == task.story_id, Task.id != task.id)
+            )
+        ).scalars()
+        cfg = await load_daemon_settings(session)
+        guard = MergeGuardConfig.from_settings(
+            cfg.get("daemon.merge_guard_max_lines"),
+            cfg.get("daemon.merge_guard_exclude"),
+            list(siblings),
         )
         git_info = await merge_into_branch(
             host_to_container(project.path),
@@ -244,6 +260,7 @@ class BranchFlowMixin:
             story.code,
             repo_path=task.repo_path,
             keep_paths=[story.psi_path or "", ".harness"],
+            guard=guard,
         )
         tb = await self._branch_row(session, project, task, refs.branch)
         tb.head_commit = git_info.get("head_commit") or tb.head_commit

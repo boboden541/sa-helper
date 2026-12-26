@@ -368,7 +368,9 @@ class ReportMixin:
                 # Без rollback: артефакт и чеклист VERIFIED-отчёта уже в этой
                 # транзакции — их коммитит возврат (как _defer_merge ниже)
                 task_id = task.id
-                await self._return_on_conflict(session, task, conflict.files)
+                await self._return_on_conflict(
+                    session, task, conflict.files, getattr(conflict, "violations", None)
+                )
                 await release_reservation(
                     session,
                     task_id,
