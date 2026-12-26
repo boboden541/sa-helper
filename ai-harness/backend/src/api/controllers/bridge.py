@@ -287,6 +287,19 @@ async def _resolve_anthropic_upstream(conn_id: str) -> tuple[str, str, int] | No
         return conn.url.rstrip("/"), token, ctx_window
 
 
+def _read_timeout() -> float:
+    """Тишина провайдера, после которой поток обрывается. CLI агента на обрыв
+    повторяет запрос сам (проверено на заглушке: 15 с тишины → повтор → ответ),
+    а на зависание без обрыва ждёт вечно — свой сторож CLI с этим
+    провайдером не срабатывал. 25.12: 13 прогонов (22M) ждали молчащую модель
+    по 10 мин до turn_idle демона. Максимум честной паузы модели на живых
+    данных — 187 с, отсюда 240 по умолчанию."""
+    try:
+        return max(1.0, float(os.getenv("BRIDGE_READ_TIMEOUT_SECONDS", "240")))
+    except ValueError:
+        return 240.0
+
+
 async def _stream_forward(
     request: Request,
     upstream_url: str,
@@ -297,11 +310,19 @@ async def _stream_forward(
     run_id: str | None,
     ctx_cap: int = 200000,
 ):
-    client = httpx.AsyncClient(timeout=httpx.Timeout(1800.0, connect=10.0))
-    upstream = await client.send(
-        client.build_request(request.method, upstream_url, content=body, headers=headers),
-        stream=True,
-    )
+    client = httpx.AsyncClient(timeout=httpx.Timeout(1800.0, connect=10.0, read=_read_timeout()))
+    try:
+        upstream = await client.send(
+            client.build_request(request.method, upstream_url, content=body, headers=headers),
+            stream=True,
+        )
+    except (httpx.TimeoutException, httpx.TransportError) as err:
+        await client.aclose()
+        log.warning("bridge: провайдер не ответил (%s, run=%s)", type(err).__name__, run_id)
+        return JSONResponse(
+            {"type": "error", "error": {"type": "api_error", "message": f"bridge: {err!r}"}},
+            status_code=504,
+        )
     if _debug_on():
         with open("/tmp/bridge_proxy_debug.log", "a", encoding="utf-8") as fh:
             fh.write(
@@ -320,6 +341,14 @@ async def _stream_forward(
                 if tap:
                     tail.feed(chunk, usage)
                 yield chunk
+        except httpx.ReadTimeout:
+            # обрыв ответа клиенту — CLI видит разорванный поток и повторяет
+            log.warning(
+                "bridge: провайдер молчит %.0f с — поток оборван (run=%s)",
+                _read_timeout(),
+                run_id,
+            )
+            raise
         finally:
             if tap:
                 tail.finalize(usage)

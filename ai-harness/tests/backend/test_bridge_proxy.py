@@ -333,3 +333,66 @@ async def test_accumulate_clamps_context_to_cap(_test_db):
     inp, cache, ctx = row
     assert ctx == 200000  # кумулятивные 4.17M зажаты окном
     assert inp == 108000 and cache == 4160000  # расход копится как был
+
+
+async def test_stream_forward_cuts_silent_provider(monkeypatch):
+    """25.12: провайдер начал стрим и замолчал — CLI ждал вечно, демон гасил
+    прогон по turn_idle через 10 мин (13 прогонов / 22M). Прокси обрывает
+    поток после BRIDGE_READ_TIMEOUT_SECONDS тишины: CLI видит обрыв и
+    повторяет запрос сам."""
+    import asyncio
+
+    import httpx
+    import pytest
+    from api.controllers import bridge
+
+    async def silent_after_start(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n"
+            b"transfer-encoding: chunked\r\n\r\nd\r\nevent: ping\n\n\r\n"
+        )
+        await writer.drain()
+        await asyncio.sleep(30)
+
+    server = await asyncio.start_server(silent_after_start, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    monkeypatch.setenv("BRIDGE_READ_TIMEOUT_SECONDS", "0.3")
+
+    class Req:
+        method = "POST"
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    try:
+        resp = await bridge._stream_forward(
+            Req(), f"http://127.0.0.1:{port}/v1/messages", {}, b"{}", False, None, None
+        )
+        chunks = []
+        with pytest.raises(httpx.ReadTimeout):
+            async for chunk in resp.body_iterator:
+                chunks.append(chunk)
+    finally:
+        server.close()
+    assert chunks == [b"event: ping\n\n"]
+    assert loop.time() - started < 5
+
+
+async def test_stream_forward_unreachable_provider_returns_504(monkeypatch):
+    """Провайдер не принял соединение — честный 504 вместо исключения в ASGI."""
+    import socket
+
+    from api.controllers import bridge
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    class Req:
+        method = "POST"
+
+    resp = await bridge._stream_forward(
+        Req(), f"http://127.0.0.1:{port}/v1/messages", {}, b"{}", False, None, None
+    )
+    assert resp.status_code == 504

@@ -149,6 +149,46 @@ async def test_turn_idle_timeout_triggers_clean_failure(tmp_path):
     assert ("system", "timeout: turn_idle") in events
 
 
+async def test_turn_idle_after_accepted_report_keeps_report(tmp_path):
+    """21–25.12: 4 прогона (17.5M) сдали отчёт, модель зависла на «финальной
+    фразе», turn_idle сжигал принятый отчёт — этап повторялся заново."""
+    from dataclasses import dataclass
+
+    @dataclass
+    class FakeOpts:
+        cwd: str | None = None
+        max_turns: int | None = None
+        hooks: dict | None = None
+        env: dict | None = None
+
+    accepted = RunReport(status="success", summary_md="сдано")
+    holder: dict = {}
+
+    class HangAfterReportSDK:
+        ClaudeAgentOptions = FakeOpts
+
+        async def query(self, *, prompt, options):
+            yield SimpleNamespace(subtype="init", data={"session_id": "s-r", "model": "m"})
+            holder["req"].submitted_report = accepted
+            await asyncio.sleep(30)
+
+    async def on_event(kind, text, data):
+        pass
+
+    runner = ClaudeCodeRunner(sdk_module=HangAfterReportSDK())
+    req = RunRequest(
+        task_code="AH-R",
+        context_md="ctx",
+        persona="Dev",
+        cwd_path=str(tmp_path),
+        timeouts={"start": 5, "work": 30, "turn_idle": 0.08},
+        on_event=on_event,
+    )
+    holder["req"] = req
+    report = await runner.run(req)
+    assert report is accepted and report.status == "success"
+
+
 # --- FR-7: ролевая маршрутизация моделей и сброс устаревшего override -------
 
 
