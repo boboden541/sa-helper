@@ -233,6 +233,7 @@ async def test_report_validation_rejects_and_accepts(session, _test_db):
     base = {"status": "success", "summary_md": "Карточка готова"}
     bad = await validate({**base, "comments": ["Шрифты не подключал — решение владельца."]})
     assert bad["ok"] is False and "без проверяемого источника" in bad["error"]
+    assert bad.get("semantic") is True
     good = await validate(
         {
             **base,
@@ -243,3 +244,84 @@ async def test_report_validation_rejects_and_accepts(session, _test_db):
     # без БД — проверяется только форма
     offline = validate_report_factory(None, child.id, agent.id, "in_progress")
     assert (await offline({**base, "comments": ["решение владельца: так"]}))["ok"] is False
+
+
+BAD_COMMENT = "Шрифты не подключал — решение владельца."
+
+
+async def test_fallback_report_checked_like_tool(session):
+    """Резервный JSON-канал не обходит правило источника: отчёт мимо
+    submit_report проверяется при применении; принятый инструментом — нет."""
+    from daemon.runner.report_contract import RunReport
+    from daemon.scheduler.owner_source import fallback_report_error
+
+    _story, child, human, _agent = await _family(session)
+    report = RunReport(status="success", summary_md="готово", comments=[BAD_COMMENT])
+    assert "без проверяемого источника" in (await fallback_report_error(session, child, report))
+    report.via_tool = True
+    assert await fallback_report_error(session, child, report) is None
+    c = TaskComment(task_id=child.id, author_id=human.id, body="ок, без шрифтов")
+    session.add(c)
+    await session.commit()
+    sourced = f"Шрифты не подключал — решение владельца (comment:{str(c.id)[:8]})."
+    good = RunReport(status="success", summary_md="готово", comments=[sourced])
+    assert await fallback_report_error(session, child, good) is None
+
+
+async def test_apply_report_drops_fallback_transition_without_source(session, _test_db):
+    """Отчёт резервного канала с «решением владельца» без источника: переход не
+    применяется, причина — в хронике (как отказ гейта); остальное применяется."""
+    from repository.models import Chronicle
+
+    from daemon.runner.report_contract import RunReport
+    from daemon.scheduler.scheduler import Daemon
+
+    _story, child, _human, agent = await _family(session)
+    maker = async_sessionmaker(_test_db, expire_on_commit=False)
+    daemon = Daemon(maker, runner=None)
+    seen: dict = {}
+
+    async def _txn(s, task, agent_, report, cfg, run_id=None):
+        seen["transition"] = report.proposed_transition
+        return False
+
+    daemon._apply_report_txn = _txn
+    report = RunReport(
+        status="success",
+        summary_md="готово",
+        comments=[BAD_COMMENT],
+        proposed_transition={"to": "in_review", "reason": "сделано"},
+    )
+    async with maker() as s:
+        await daemon._apply_report(s, child, agent, report, {}, None)
+        notes = (
+            (await s.execute(sa.select(Chronicle.message).where(Chronicle.task_id == child.id)))
+            .scalars()
+            .all()
+        )
+    assert seen["transition"] is None
+    assert any("резервный канал" in n and "без проверяемого источника" in n for n in notes)
+
+
+async def test_submit_valve_semantic_hint_then_reserve(session, _test_db):
+    """Смысловой отказ: подсказка «резервный канал проверяется теми же
+    правилами»; повтор — предохранитель всё равно ограничивает круг сдачи."""
+    import json
+
+    from daemon.runner.agent_runner import RunRequest
+    from daemon.runner.harness_tools import submit_report_impl
+
+    _story, child, _human, agent = await _family(session)
+    maker = async_sessionmaker(_test_db, expire_on_commit=False)
+    req = RunRequest(
+        task_code=child.code,
+        context_md="контекст",
+        validate_report=validate_report_factory(maker, child.id, agent.id, "in_progress"),
+    )
+    submit = submit_report_impl(req)
+    payload = {"status": "success", "summary_md": "готово", "comments": [BAD_COMMENT]}
+    first = json.loads((await submit(payload))["content"][0]["text"])
+    assert first["ok"] is False
+    assert "теми же правилами" in first["reserve"] and "ПОВТОРНЫЙ" not in first["reserve"]
+    second = json.loads((await submit(payload))["content"][0]["text"])
+    assert "ПОВТОРНЫЙ ОТКАЗ" in second["reserve"] and "теми же правилами" in second["reserve"]

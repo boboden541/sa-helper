@@ -247,6 +247,25 @@ def _report_texts(payload: dict) -> dict[str, str]:
     return texts
 
 
+async def fallback_report_error(session, task, report) -> str | None:
+    """Отчёт резервного JSON-канала (мимо submit_report, где правило проверено
+    в сессии): то же правило источника при применении — иначе предохранитель
+    сдачи («повторный отказ → резервный канал») был бы обходом."""
+    if getattr(report, "via_tool", False):
+        return None
+    payload = {
+        "summary_md": report.summary_md,
+        "blocked_reason": report.blocked_reason,
+        "artifact_md": report.artifact_md,
+        "handoff_md": report.handoff_md,
+        "comments": report.comments,
+        "claims": report.claims,
+        "proposed_transition": report.proposed_transition,
+    }
+    errors = await check_owner_sources(session, task, _report_texts(payload))
+    return format_error(errors) if errors else None
+
+
 async def report_owner_error(maker, task_id, payload: dict) -> str | None:
     """Ошибка для submit_report или None. Без maker — только проверка формы."""
     texts = _report_texts(payload)

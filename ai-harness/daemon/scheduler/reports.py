@@ -36,6 +36,15 @@ class ReportMixin:
         прогона (контракт agent_runner REPORT_CONTRACT) — к тому моменту дети
         уже созданы. Сбой создания не теряется: повторный прогон досоздаёт по
         идемпотентности title (AH-195)."""
+        from daemon.scheduler.owner_source import fallback_report_error
+
+        owner_err = await fallback_report_error(session, task, report)
+        if owner_err and report.proposed_transition:
+            report.proposed_transition = None
+            session.add(
+                _chronicle(task.id, "engine", f"Переход не применён (резервный канал): {owner_err}")
+            )
+            await session.commit()
         applied = await self._apply_report_txn(session, task, agent, report, cfg, run_id)
         if applied and report.tasks_create:
             try:

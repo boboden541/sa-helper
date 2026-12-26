@@ -459,9 +459,16 @@ def submit_report_impl(req: RunRequest):
                 error_text = str(verdict.get("error") or "")[:300]
                 req.submit_errors.append(error_text)
                 reserve_directive = ""
+                if verdict.get("semantic"):
+                    # FNR-22: требование к содержанию резервный канал не снимает —
+                    # демон проверяет его же при применении отчёта
+                    reserve_directive = (
+                        " Это требование к содержанию отчёта: резервный канал проверяется "
+                        "теми же правилами — без исправления переход не применится."
+                    )
                 same = sum(1 for e in req.submit_errors if e == error_text)
                 if same >= 2 or len(req.submit_errors) >= 3:
-                    reserve_directive = (
+                    reserve_directive += (
                         " ПОВТОРНЫЙ ОТКАЗ — НЕ ретраи submit_report: сдай отчёт резервным "
                         "каналом — один JSON-объект ПОСЛЕДНЕЙ строкой ответа без markdown "
                         "(status, summary_md, comments; при blocked ещё blocked_reason) — "
@@ -496,6 +503,7 @@ def submit_report_impl(req: RunRequest):
             )
         raw_text = json.dumps(payload, ensure_ascii=False)
         report = _report_from(payload, raw_text)
+        report.via_tool = True
         req.submitted_report = report
         await req.emit(
             "system",
