@@ -27,6 +27,7 @@ from repository.models import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from usecase.story.psi_claims import reject_unlinked_automated_claims
 from usecase.story.reference import psi_plan_ref_version
 
 
@@ -201,6 +202,7 @@ async def create_version(
     них остался хотя бы переносимый пункт — заголовки опустевших секций не
     тянутся пустыми группами (AH-307). Иначе — полный документ (прежний контракт)."""
     story = await _story(session, story_code)
+    await reject_unlinked_automated_claims(session, story, sections, preamble_md)  # FNR-22 4.1.5
     version = (
         await session.execute(
             sa.select(sa.func.coalesce(sa.func.max(PsiDocument.version), 0)).where(

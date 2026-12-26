@@ -440,6 +440,7 @@ class RunMixin:
                 req.validate_report = validate_report_factory(
                     self._maker, task.id, agent_id, status_key
                 )
+                req.resolve_records = self._resolve_records_factory(task, kind)
                 # канал доставки команды остановки (СТ §4.3.2, AH-287): хук
                 # остановки крепится раннером только при непустом колбэке опроса
                 if run_id:

@@ -350,7 +350,7 @@ class VerificationMixin:
                             s.add(_chronicle(fresh.id, "agent", session_msg))
                         await self._maybe_check_crank(s, fresh, outcomes, cfg)
                         await self._mint_checks_stamp_if_green(s, fresh, cwd, outcomes)
-                    await self._record_claims(s, fresh, run_id, report, cwd)
+                    await self._record_claims(s, fresh, run_id, report, cwd, stage_kind=kind)
                 await self._record_unknowns(s, fresh, run_id, report)
                 if not status_left:
                     await self._record_stall(s, fresh, fp, report, outcomes)
@@ -683,9 +683,9 @@ class VerificationMixin:
                 base_branch=base_branch,
             )
             async with maker() as s:
-                await self._record_checks(s, task.id, run_id, outcomes, origin="agent")
+                rows = await self._record_checks(s, task.id, run_id, outcomes, origin="agent")
                 await s.commit()
-            return _checks_payload(outcomes)
+            return _checks_payload(outcomes, rows[0].batch_id if rows else None)
 
         return self_check
 
@@ -724,8 +724,9 @@ class VerificationMixin:
         )
 
 
-def _checks_payload(outcomes: list[CheckOutcome]) -> dict:
-    """Ответ harness_check агенту: машинный JSON + короткая сводка."""
+def _checks_payload(outcomes: list[CheckOutcome], batch_id=None) -> dict:
+    """Ответ harness_check агенту: машинный JSON + короткая сводка; batch —
+    ссылка на пачку для доказательств (FNR-22 4.1.5: check:<пачка>[/<id>])."""
     failed = [o for o in outcomes if not (o.passed and not o.unknowns)]
     lines = []
     for o in outcomes:
@@ -756,4 +757,5 @@ def _checks_payload(outcomes: list[CheckOutcome]) -> dict:
         "passed": not failed,
         "summary": summary,
         "report": "\n".join(line for line in lines if line.strip()),
+        "batch": f"check:{str(batch_id)[:8]}" if batch_id else None,
     }
