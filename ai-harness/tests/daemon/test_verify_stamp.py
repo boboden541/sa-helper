@@ -207,6 +207,51 @@ async def test_infra_and_main_merge_keep_stamp(_test_db, repo):
         assert await stamp_valid(s, task, "review") is not None
 
 
+async def test_hand_resolved_merge_conflict_burns_stamp(_test_db, repo):
+    """AH-388 26.12: разработчик разрешил конфликт догона в merge-коммите —
+    печати ревью/теста не должны пропускать эту правку в «Готово» без агентов.
+    Чистый догон (тот же файл, разные строки, без ручной правки) печать держит."""
+
+    def git(*args):
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+
+    lines = [str(i) for i in range(1, 31)]
+    _branch_commit(repo, "AH-ST", "app.py", "\n".join(lines) + "\n", "base")
+    git("checkout", "-q", "main")
+    git("merge", "-q", "task/AH-ST")
+    git("checkout", "-q", "task/AH-ST")
+    (repo / "app.py").write_text("\n".join(["TASK", *lines[1:]]) + "\n", encoding="utf-8")
+    git("commit", "-qam", "task work")
+    maker, _task_id, _agent, _code = await _stamp_task(_test_db, repo, "in_review")
+    async with maker() as s:
+        task = await _task_by_code(s, "AH-ST")
+        await mint_stamp(s, task, "review")
+        await s.commit()
+    git("checkout", "-q", "main")
+    (repo / "app.py").write_text("\n".join([*lines[:-1], "MAIN"]) + "\n", encoding="utf-8")
+    git("commit", "-qam", "main far edit")
+    git("checkout", "-q", "task/AH-ST")
+    git("merge", "-q", "--no-edit", "main")
+    async with maker() as s:
+        task = await _task_by_code(s, "AH-ST")
+        assert await stamp_valid(s, task, "review") is not None, "чистый догон держит печать"
+    git("checkout", "-q", "main")
+    (repo / "app.py").write_text("\n".join(["MAIN0", *lines[1:-1], "MAIN"]) + "\n", "utf-8")
+    git("commit", "-qam", "main near edit")
+    git("checkout", "-q", "task/AH-ST")
+    subprocess.run(["git", "merge", "-q", "main"], cwd=repo, capture_output=True)
+    (repo / "app.py").write_text("\n".join(["MERGED", *lines[1:-1], "MAIN"]) + "\n", "utf-8")
+    git("commit", "-qam", "resolve conflict")
+    async with maker() as s:
+        task = await _task_by_code(s, "AH-ST")
+        assert await stamp_valid(s, task, "review") is None, "ручное разрешение сжигает печать"
+
+
 async def test_fast_path_review_to_qa_ready(_test_db, repo):
     _branch_commit(repo, "AH-ST", "feature.py", "x = 1", "work")
     maker, task_id, _agent, _code = await _stamp_task(_test_db, repo, "in_review")
