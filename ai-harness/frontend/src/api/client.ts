@@ -39,8 +39,52 @@ export interface TaskCheck {
   claims: { title?: string; passed?: boolean; detail?: string }[]
   detail: string | null
   durationMs: number | null
+  artifacts?: CheckArtifacts | null
   createdAt: string
 }
+
+// FNR-22 4.3.2 / 4.3.3: отчёт визуальной сверки и дизайн-ревью (task_check.artifacts);
+// пути файлов — относительно корня проекта, файл отдаёт checkArtifactUrl
+export interface VisualStyleDiff { prop: string; ref: string; svc: string }
+export interface VisualScenario {
+  id: string
+  title?: string | null
+  theme: string
+  width: number
+  pass: boolean
+  pixelRatio: number
+  pixelApplied: boolean
+  classRatio?: number | null
+  elements?: number
+  missing: string[]
+  mismatches: { element: string; diffs: VisualStyleDiff[] }[]
+  notes?: string[]
+  images: { ref?: string; svc?: string; diff?: string }
+}
+export interface DesignDifference {
+  screen: string
+  place: string
+  reference: string
+  service: string
+  verdict: 'violation' | 'allowed'
+  ref?: string | null
+  note?: string
+}
+export interface CheckArtifacts {
+  kind?: 'visual' | 'design_review'
+  state?: string            // done | unknown | not_connected | error
+  report?: string
+  pixelThreshold?: number
+  pixelApplied?: boolean
+  total?: number
+  failed?: number
+  scenarios?: VisualScenario[]
+  differences?: DesignDifference[]
+  allowed?: { id: string; text: string; source: string }[]
+}
+
+export const checkArtifactUrl = (code: string, checkId: string, path: string) =>
+  `/api/v1/tasks/${encodeURIComponent(code)}/checks/${encodeURIComponent(checkId)}/artifact?path=${encodeURIComponent(path)}`
 
 export interface TaskClaim {
   id: string

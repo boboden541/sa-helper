@@ -14,6 +14,7 @@ from api.controllers.journal import (
     artifacts,
     assistant,
     attachments,
+    check_artifacts,
     checklists,
     chronicle,
     psi,
@@ -32,3 +33,4 @@ router.include_router(checklists.router)
 router.include_router(artifacts.router)
 router.include_router(verification.router)
 router.include_router(attachments.router)
+router.include_router(check_artifacts.router)

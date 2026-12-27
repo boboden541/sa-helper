@@ -6,6 +6,7 @@ import { useState } from 'react'
 import { api, type TaskCheck, type TaskClaim, type TaskUnknown } from '../../../api/client'
 import { toast } from '../../../shared/toast'
 import { Collapsible } from './Collapsible'
+import { checkState, DesignReviewList, VisualGallery } from './VisualReport'
 
 const CONFIDENCE: Record<string, string> = { observed: 'видел в коде', derived: 'вывел', inferred: 'предположил' }
 const CLAIM_STATUS: Record<string, { label: string; mark: string }> = {
@@ -40,17 +41,28 @@ export function ChecksBlock({ code, checks, claims, unknowns, reload }: {
       {checks.length > 0 && (
         <>
           <div className="muted">Программные проверки проекта (.harness/checks.json) — последняя пачка:</div>
-          {checks.map((c) => (
-            <div key={c.id} className="check-row" style={{ marginTop: 6 }}>
-              <span>{checkOk(c) ? '✅' : '❌'} <b>{c.title}</b></span>
-              <span className="muted"> · {c.origin === 'agent' ? 'самопроверка агента' : 'демон'}
-                {c.durationMs != null ? ` · ${(c.durationMs / 1000).toFixed(1)} с` : ''}</span>
-              {c.unknowns.map((u, i) => <div key={i} className="muted">не удалось проверить: {u}</div>)}
-              {!checkOk(c) && c.detail && (
-                <details className="tech"><summary>вывод</summary><pre>{c.detail}</pre></details>
-              )}
-            </div>
-          ))}
+          {checks.map((c) => {
+            // FNR-22 5.2: визуальная сверка и дизайн-ревью — статус словами, галерея, отличия
+            const kind = c.artifacts?.kind
+            const st = checkState(c)
+            return (
+              <div key={c.id}>
+                <div className="check-row" style={{ marginTop: 6 }}>
+                  <span>{st.tone === 'off' ? '○' : checkOk(c) ? '✅' : '❌'} <b>{c.title}</b>
+                    {kind && <span className={`vr-state ${st.tone}`}>{st.label}</span>}</span>
+                  <span className="muted"> · {c.origin === 'agent' ? 'самопроверка агента' : 'демон'}
+                    {c.durationMs != null ? ` · ${(c.durationMs / 1000).toFixed(1)} с` : ''}</span>
+                  {c.unknowns.map((u, i) => <div key={i} className="muted">не удалось проверить: {u}</div>)}
+                  {st.tone === 'off' && c.detail && <div className="muted">{c.detail}</div>}
+                  {!checkOk(c) && c.detail && (
+                    <details className="tech"><summary>вывод</summary><pre>{c.detail}</pre></details>
+                  )}
+                </div>
+                {kind === 'visual' && <VisualGallery code={code} check={c} />}
+                {kind === 'design_review' && <DesignReviewList check={c} />}
+              </div>
+            )
+          })}
         </>
       )}
       {claims.length > 0 && (
