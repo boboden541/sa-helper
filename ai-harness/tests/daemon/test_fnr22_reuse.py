@@ -211,6 +211,11 @@ async def test_e2e_and_visual_rerun_style_carried(_test_db, tmp_path):
         {"id": "vis", "title": "Вид", "cmd": "echo v >> ../vis_runs.txt", "scope": "visual"},
     ]
     repo_dir = _repo_with_checks(tmp_path, code, checks)
+    # FNR-22 4.2.1: e2e/visual без паспорта проверки проекта — неизвестность
+    (repo_dir / ".harness" / "passport.json").write_text(
+        '{"start": "true", "stop": "true", "health": "", "urls": {"web": "http://x"}}',
+        encoding="utf-8",
+    )
     async with maker() as s:
         old = await _project_path(s, repo_dir)
     try:

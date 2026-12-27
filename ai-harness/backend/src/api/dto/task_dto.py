@@ -99,6 +99,9 @@ class TaskCardOut(BaseModel):
     checks: list[dict] = []
     claims: list[dict] = []
     allowed_commands: list[str] = Field(default_factory=list, alias="allowedCommands")
+    # FNR-22 UI 5.4: последнее остановленное вливание (удаляет работу соседа /
+    # ломает проверки истории), пока задача не влилась успешно
+    stopped_merge: str | None = Field(default=None, alias="stoppedMerge")
 
 
 class TaskListOut(BaseModel):

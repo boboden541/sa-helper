@@ -62,7 +62,18 @@ def parse_ui_mask(value: str | None) -> tuple[str, ...]:
     return tuple(str(g).strip() for g in data if str(g).strip())
 
 
-async def ui_mask(session: AsyncSession) -> tuple[str, ...]:
+async def ui_mask(session: AsyncSession, project_root: str | None = None) -> tuple[str, ...]:
+    """Маска интерфейса: паспорт проверки проекта (FNR-22 4.1.3 п. 1, 4.2.1) —
+    иначе настройка конвейера stamps.ui_mask."""
+    if project_root:
+        from infrastructure.passport import PassportError, load_passport
+
+        try:
+            passport = load_passport(project_root)
+        except PassportError:
+            passport = None
+        if passport is not None and passport.ui_mask is not None:
+            return passport.ui_mask
     value = (
         await session.execute(sa.select(AppSetting.value).where(AppSetting.key == UI_MASK_KEY))
     ).scalar_one_or_none()
@@ -217,7 +228,7 @@ async def product_files_since(
         )
         # FNR-22 4.1.3: что принесли догоны (разница merge с первым родителем) —
         # файлы интерфейса сжигают печать, остальное чужое — нет
-        globs = await ui_mask(session)
+        globs = await ui_mask(session, str(root))
         if globs:
             brought = await _git(
                 [

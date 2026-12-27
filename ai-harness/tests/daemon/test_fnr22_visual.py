@@ -183,19 +183,25 @@ async def test_no_passport_is_unknown(tmp_path):
 
 def test_passport_view_reads_viewports_themes_and_web(tmp_path):
     (tmp_path / ".harness").mkdir()
-    (tmp_path / ".harness" / "passport.json").write_text(
-        json.dumps(
-            {
-                "viewports": [1280],
-                "themes": ["light", "dark"],
-                "urls": {"web": "http://127.0.0.1:{port}", "api": "x"},
-            }
-        ),
-        "utf-8",
-    )
+    passport = {
+        "start": "scripts/stand.sh up {code}",
+        "stop": "scripts/stand.sh down {code}",
+        "health": "",
+        "viewports": [1280],
+        "themes": ["light", "dark"],
+        "env_file": ".env.stand.{code_lc}",
+        "urls": {"web": "http://127.0.0.1:{env.WEB_PORT}", "api": "x"},
+    }
+    (tmp_path / ".harness" / "passport.json").write_text(json.dumps(passport), "utf-8")
     view = passport_view(tmp_path)
     assert view["present"] and view["viewports"] == [1280] and view["themes"] == ["light", "dark"]
-    assert view["web"] == "http://127.0.0.1:{port}"
+    assert view["web"] == "http://127.0.0.1:{env.WEB_PORT}"  # без кода стенда порт неизвестен
+    (tmp_path / ".env.stand.ah1").write_text("WEB_PORT=21014\n", "utf-8")
+    assert passport_view(tmp_path, "AH-1")["web"] == "http://127.0.0.1:21014"
+    (tmp_path / ".harness" / "passport.json").write_text(
+        json.dumps({**passport, "auth": {"mode": "form", "password": "x"}}), "utf-8"
+    )
+    assert not passport_view(tmp_path, "AH-1")["present"]  # паспорт с секретом не принят
 
 
 async def test_unresolved_stand_address_is_unknown(tmp_path):
@@ -344,7 +350,17 @@ async def test_daemon_reruns_visual_each_transition_and_records_artifacts(
     ]
     repo_dir = _repo_with_checks(tmp_path, code, checks)
     (repo_dir / ".harness" / "passport.json").write_text(
-        json.dumps({"viewports": [800], "themes": ["light"]}), "utf-8"
+        json.dumps(
+            {
+                "start": "true",
+                "stop": "true",
+                "health": "",
+                "urls": {"web": "http://127.0.0.1:9"},
+                "viewports": [800],
+                "themes": ["light"],
+            }
+        ),
+        "utf-8",
     )
     async with maker() as s:
         old = await _project_path(s, repo_dir)

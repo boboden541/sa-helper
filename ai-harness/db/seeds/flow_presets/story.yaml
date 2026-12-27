@@ -22,7 +22,7 @@ statuses:
     alias: testing
     kind: review
     behaviors: [ensure_worktree]
-    stage_desc: "Все дочерние закрыты; ПСИ-составитель актуализирует план (дельта)"
+    stage_desc: "Все дочерние закрыты, пакет приёмки истории зелёный; ПСИ-составитель актуализирует план (дельта)"
   - key: psi_review
     label: На ревизии ПСИ
     alias: review
@@ -62,7 +62,7 @@ transitions:
   - {from: todo, to: in_progress, runner: auto, display: "Автоматически", rule: M1, when: [children_any_active]}
   - {from: todo, to: canceled, runner: human, display: "Ручное вмешательство"}
   - {from: todo, to: blocked, runner: human, display: "Ручное вмешательство"}
-  - {from: in_progress, to: qa_ready, runner: auto, display: "Автоматически", rule: M2, when: [children_all_closed]}
+  - {from: in_progress, to: qa_ready, runner: auto, display: "Автоматически", rule: M2, when: [children_all_closed, story_acceptance_green]}
   - {from: in_progress, to: blocked, runner: auto, display: "Автоматически", rule: M5, when: [children_all_blocked]}
   - {from: in_progress, to: canceled, runner: human, display: "Ручное вмешательство"}
   - {from: qa_ready, to: psi_review, runner: auto, display: "Автоматически", rule: M3a, when: [psi_plan_registered_current]}
@@ -79,5 +79,5 @@ transitions:
   - {from: in_testing, to: in_progress, runner: auto, display: "Автоматически", rule: M1, when: [children_any_active]}
   - {from: in_testing, to: canceled, runner: human, display: "Ручное вмешательство"}
   - {from: blocked, to: in_progress, runner: auto, display: "Автоматически", rule: M1, when: [children_any_active]}
-  - {from: blocked, to: qa_ready, runner: auto, display: "Автоматически", rule: M2, when: [children_all_closed, blocked_by_children]}
+  - {from: blocked, to: qa_ready, runner: auto, display: "Автоматически", rule: M2, when: [children_all_closed, blocked_by_children, story_acceptance_green]}
   - {from: blocked, to: canceled, runner: human, display: "Ручное вмешательство"}

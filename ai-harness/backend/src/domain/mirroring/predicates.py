@@ -102,6 +102,18 @@ async def blocked_by_conveyor(session, task, ctx) -> bool:
     return ctx.blocked_rule != MANUAL_BLOCK
 
 
+@predicate(
+    "story_acceptance_green",
+    "последняя пачка пакета приёмки на ветке истории зелёная (нет пакета — как раньше)",
+    uses=("story_pack",),
+)
+async def story_acceptance_green(session, task, ctx) -> bool:
+    # FNR-22 4.2.5 п. 5: неизвестность зелёной не считается; пачка-заглушка
+    # «исполняется» — тоже не зелёная; истории без пакета (до FNR-22) — п. 7
+    pack = getattr(ctx, "story_pack", "absent") or "absent"
+    return pack == "absent" or pack.startswith("green:")
+
+
 @predicate("story_in_progress", "история находится в работе", uses=("story_status",))
 async def story_in_progress(session, task, ctx) -> bool:
     return ctx.story_status == "in_progress"

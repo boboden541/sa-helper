@@ -19,4 +19,6 @@ mongo_backup/
 !.harness/checks.json
 # проверки приёмки историй (СТ FNR-22 4.2.4) — часть проекта, живут в ветках истории
 !.harness/acceptance/
+# паспорт проверки проекта (СТ FNR-22 4.2.1): как поднять стенд — без секретов
+!.harness/passport.json
 .claude/settings.local.json

@@ -139,7 +139,10 @@ async def build_task_card(session: AsyncSession, code: str, actor: User) -> Task
     from usecase.settings.command_policy import allowed_commands
 
     verification = await card_verification(session, task)
+    from usecase.task.merge_guard_note import stopped_merge_message
+
     return TaskCardOut(
+        stoppedMerge=await stopped_merge_message(session, task),
         questions=verification["questions"],
         unknowns=verification["unknowns"],
         checks=verification["checks"],

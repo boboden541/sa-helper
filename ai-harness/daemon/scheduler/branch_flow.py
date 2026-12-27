@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 
 import sqlalchemy as sa
@@ -221,9 +222,9 @@ class BranchFlowMixin:
         ).scalar_one()
 
     async def _merge_into_story(self, session, project, task, refs) -> None:
-        from infrastructure.git.merge_guard import MergeGuardConfig
+        from infrastructure.git.merge_guard import MergeGuardConfig, SiblingWorkLoss, loss_listing
         from infrastructure.git.protected_paths import allowed_deletions
-        from infrastructure.git.worktree import ensure_task_worktree, merge_into_branch
+        from infrastructure.git.worktree import _git, ensure_task_worktree
 
         from daemon.config import load_daemon_settings
 
@@ -249,15 +250,30 @@ class BranchFlowMixin:
         from daemon.scheduler.acceptance_merge import acceptance_freeze, note_acceptance_merge
 
         guard = await acceptance_freeze(session, task, guard)  # FNR-22 4.2.4 п.4
-        git_info = await merge_into_branch(
-            host_to_container(project.path),
-            task.code,
-            refs.story_branch,
-            story.code,
-            repo_path=task.repo_path,
-            keep_paths=[story.psi_path or "", ".harness"],
-            guard=guard,
-        )
+        # СТ FNR-22 4.2.5: пакет приёмки истории на предварительном слиянии —
+        # пачка не готова → StoryPackPending (очередь), регрессия → возврат
+        await self._merge_prechecks(refs, guard)  # дешёвые отказы — до дорогого пакета
+        pack = await self._story_pack_gate(session, story, task, refs)
+        try:
+            git_info = await self._merge_story_child(project, task, refs, story, guard)
+        except SiblingWorkLoss as loss:
+            # 4.1.2 п. 7: удаление допускается, если проверки соседа зелёные
+            allowed = await self._sibling_checks_green(session, story, pack, loss.violations)
+            if not allowed:
+                raise
+            codes = (guard.sibling_codes or frozenset()) - allowed
+            git_info = await self._merge_story_child(
+                project, task, refs, story, dataclasses.replace(guard, sibling_codes=codes)
+            )
+            session.add(
+                _chronicle(
+                    story.id,
+                    "MERGE_GUARD",
+                    f"{task.code}: удаление сданной работы {', '.join(sorted(allowed))} допущено "
+                    f"— проверки соседа зелёные на предварительном слиянии "
+                    f"(check:{str(pack.batch_id)[:8]}):\n{loss_listing(loss.violations)}",
+                )
+            )
         tb = await self._branch_row(session, project, task, refs.branch)
         tb.head_commit = git_info.get("head_commit") or tb.head_commit
         tb.diff_stats = git_info.get("diff_stats") or tb.diff_stats
@@ -267,6 +283,10 @@ class BranchFlowMixin:
             tb.merge_commit = merge_commit
             tb.merged_at = sa.func.now()
             await note_acceptance_merge(session, task, story, refs.root, merge_commit)
+            if pack is not None:  # 4.2.5 п. 4: тот же пакет — на вершине ветки истории
+                head = await _git(["rev-parse", f"refs/heads/{refs.story_branch}"], cwd=refs.root)
+                self._mark_story_branch_pending(session, story, head)
+                self._schedule_story_branch_pack(story, str(refs.root), refs.story_branch, head)
             session.add(
                 _chronicle(
                     task.id,
@@ -281,6 +301,35 @@ class BranchFlowMixin:
         if git_info.get("rerere"):  # СТ FNR-22 4.6.7 п.2
             session.add(_chronicle(task.id, "auto", rerere_note(git_info["rerere"])))
         await session.commit()
+
+    async def _merge_prechecks(self, refs, guard) -> None:
+        """Детерминированные отказы вливания без стенда: удаление защищённых
+        файлов (4.6.6) и правка каталога приёмки (4.2.4) — пакет истории не
+        поднимается ради вливания, которое всё равно будет остановлено."""
+        from infrastructure.git.branches import branch_exists
+        from infrastructure.git.frozen_paths import check_frozen_paths
+        from infrastructure.git.protected_paths import check_protected_deletions
+
+        root = Path(refs.root)
+        if not await branch_exists(root, refs.branch):
+            return
+        await check_protected_deletions(
+            root, refs.branch, refs.story_branch, guard.protected_paths, guard.allowed_deletions
+        )
+        await check_frozen_paths(root, refs.branch, refs.story_branch, guard)
+
+    async def _merge_story_child(self, project, task, refs, story, guard):
+        from infrastructure.git.worktree import merge_into_branch
+
+        return await merge_into_branch(
+            host_to_container(project.path),
+            task.code,
+            refs.story_branch,
+            story.code,
+            repo_path=task.repo_path,
+            keep_paths=[story.psi_path or "", ".harness"],
+            guard=guard,
+        )
 
     async def _mark_pr_ready(self, session, project, task, refs) -> None:
         from infrastructure.git.branches import branch_summary

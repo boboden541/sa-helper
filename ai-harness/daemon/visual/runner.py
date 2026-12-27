@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from usecase.attachment.refs import AttRef, substitute_att, used_versions
+from usecase.attachment.refs import AttRef, att_names, substitute_att, used_versions
 
 from daemon.checks import CheckDef, CheckOutcome
 
@@ -61,44 +61,42 @@ class KindContext:
     project_root: str
     att_refs: dict[str, AttRef] = field(default_factory=dict)
     passport: dict = field(default_factory=dict)
+    # FNR-22 4.3.1 п.9: копии вложений, изменённые в обход и не восстановленные
+    problems: tuple[str, ...] = ()
 
 
-def passport_view(project_root: str | Path | None) -> dict:
-    """Ширины, темы и адреса стенда из `.harness/passport.json` основной копии.
+def passport_view(project_root: str | Path | None, code: str | None = None) -> dict:
+    """Ширины, темы и адреса стенда из паспорта основной копии (Т6); адреса —
+    с портами стенда задачи (code). Паспорт не принят — как будто его нет."""
+    from infrastructure.passport import PassportError, load_passport, stand_values
 
-    Временный адаптер до загрузчика паспорта (Т6): читает только поля, нужные
-    визуальной сверке; ошибка чтения — паспорта нет."""
     view = {"present": False, "viewports": [1440, 980], "themes": ["light"], "web": None}
-    if not project_root:
-        return view
-    path = Path(project_root) / ".harness" / "passport.json"
+    view["api"] = None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        passport = load_passport(project_root)
+    except PassportError:
         return view
-    if not isinstance(data, dict):
+    if passport is None:
         return view
+    values = stand_values(passport, project_root, code) if code else {}
     view["present"] = True
-    vp = [int(v) for v in data.get("viewports") or [] if isinstance(v, int | float) and v > 0]
-    if vp:
-        view["viewports"] = vp[:6]
-    themes = [str(t) for t in data.get("themes") or [] if str(t).strip()]
-    if themes:
-        view["themes"] = themes[:4]
-    urls = data.get("urls") if isinstance(data.get("urls"), dict) else {}
-    view["web"] = str(urls.get("web") or "").strip() or None
-    view["api"] = str(urls.get("api") or "").strip() or None
+    view["viewports"] = list(passport.viewports)[:6] or view["viewports"]
+    view["themes"] = list(passport.themes)[:4] or view["themes"]
+    for key in ("web", "api"):
+        view[key] = (values.get(key) or passport.urls.get(key) or "").strip() or None
     return view
 
 
 async def visual_context(session, task, project_root: str | None) -> KindContext | None:
-    """Контекст визуальной сверки задачи; None — нет корня проекта."""
+    """Контекст визуальной сверки задачи; None — нет корня проекта. Перед сверкой
+    снимаются свежие версии вложений и сверяются копии в хранилище (4.3.1 п.5, п.9)."""
     if not project_root:
         return None
-    from usecase.attachment.refs import current_attachment_refs
+    from usecase.attachment.refresh import prepare_for_check
 
-    refs = await current_attachment_refs(session, task)
-    return KindContext(task.code, str(project_root), refs, passport_view(project_root))
+    refs, problems = await prepare_for_check(session, task)
+    view = passport_view(project_root, task.code)
+    return KindContext(task.code, str(project_root), refs, view, tuple(problems))
 
 
 def _unknown(defn: CheckDef, reason: str, started: float | None = None) -> CheckOutcome:
@@ -294,6 +292,8 @@ async def run_visual_check(
         return _unknown(defn, "в описании визуальной сверки нет reference (эталон)")
     if not isinstance(spec.get("scenarios"), list) or not spec["scenarios"]:
         return _unknown(defn, "в описании визуальной сверки нет сценариев")
+    if ctx.problems and (att_names(spec.get("reference")) | att_names(spec.get("reference_data"))):
+        return _unknown(defn, "; ".join(ctx.problems))
     texts: dict[str, str | None] = {}
     for key in ("reference", "reference_data"):
         raw = spec.get(key)
