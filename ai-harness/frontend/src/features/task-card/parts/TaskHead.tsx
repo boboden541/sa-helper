@@ -9,6 +9,7 @@ import { PrioBadge, StChip, TagChip, TypeChip } from '../../../shared/chips'
 import { TokSplit } from '../../../shared/tokens'
 import { toast } from '../../../shared/toast'
 import { PENCIL, type LiveRun } from './common'
+import { FileScopeItem } from './FileScope'
 
 export function TaskHead({ code, card, liveRun, reload }: {
   code: string
@@ -97,6 +98,9 @@ export function TaskHead({ code, card, liveRun, reload }: {
               {(card.project ? repoOptions : []).map((r) =>
                 <option key={r.repoPath ?? ''} value={r.repoPath ?? ''}>{r.label}</option>)}
             </select></span>
+        )}
+        {['common_task', 'story', 'bug'].includes(card.type) && (
+          <FileScopeItem code={code} type={card.type} scope={card.fileScope} reload={reload} />
         )}
         {card.repoUrl && (
           <span className="meta-item">
