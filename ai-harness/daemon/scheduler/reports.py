@@ -378,7 +378,11 @@ class ReportMixin:
                 # транзакции — их коммитит возврат (как _defer_merge ниже)
                 task_id = task.id
                 await self._return_on_conflict(
-                    session, task, conflict.files, getattr(conflict, "violations", None)
+                    session,
+                    task,
+                    conflict.files,
+                    getattr(conflict, "violations", None),
+                    note=getattr(conflict, "note", None),
                 )
                 await release_reservation(
                     session,

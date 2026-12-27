@@ -253,6 +253,9 @@ class BranchFlowMixin:
             cfg.get("daemon.merge_guard_exclude"),
             list(siblings),
         )
+        from daemon.scheduler.acceptance_merge import acceptance_freeze, note_acceptance_merge
+
+        guard = await acceptance_freeze(session, task, guard)  # FNR-22 4.2.4 п.4
         git_info = await merge_into_branch(
             host_to_container(project.path),
             task.code,
@@ -270,6 +273,7 @@ class BranchFlowMixin:
         if merge_commit:
             tb.merge_commit = merge_commit
             tb.merged_at = sa.func.now()
+            await note_acceptance_merge(session, task, story, refs.root, merge_commit)
             session.add(
                 _chronicle(
                     task.id,

@@ -25,6 +25,8 @@
     приёмке; scope story — пакет приёмки истории, в прогонах задач не
     исполняется. Проверки областей e2e/visual/story не пере-используются
     никогда — исполняются перед каждым переходом заново (NO_REUSE_SCOPES).
+    FNR-22 4.2.4: scope acceptance — проверки приёмки истории на ветках её
+    детей (daemon/acceptance.py), как e2e: только на приёмке, без переноса.
 """
 
 from __future__ import annotations
@@ -43,11 +45,11 @@ MAX_CHECKS = 20
 MAX_CMD_LEN = 2000
 OUTPUT_TAIL = 1500
 CONFIG_CHECK = "checks-config"
-SCOPES = ("", "fast", "full", "e2e", "visual", "story")
+SCOPES = ("", "fast", "full", "e2e", "visual", "story", "acceptance")
 # FNR-22 4.1.3: результат этих областей зависит от чужих изменений (общие стили,
 # вливания соседей) — зелёная пачка по ним не переносится
-NO_REUSE_SCOPES = frozenset({"e2e", "visual", "story"})
-_ACCEPTANCE_SCOPES = ("e2e", "visual")
+NO_REUSE_SCOPES = frozenset({"e2e", "visual", "story", "acceptance"})
+_ACCEPTANCE_SCOPES = ("e2e", "visual", "acceptance")
 
 
 class CheckConfigError(Exception):

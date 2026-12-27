@@ -17,4 +17,6 @@ mongo_backup/
 # отслеживаемая (СТ FNR-19 4.1.1.2 п.3: файл живёт в ветках задач и слияниях)
 .harness/*
 !.harness/checks.json
+# проверки приёмки историй (СТ FNR-22 4.2.4) — часть проекта, живут в ветках истории
+!.harness/acceptance/
 .claude/settings.local.json

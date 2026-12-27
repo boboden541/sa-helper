@@ -62,6 +62,8 @@ class MergeGuardConfig:
     max_sibling_lines: int = 10
     extra_exclude: tuple[str, ...] = ()
     sibling_codes: frozenset[str] | None = None
+    # FNR-22 4.2.4: пути, которые вливаемая задача менять не может (каталог приёмки)
+    frozen_paths: tuple[str, ...] = ()
 
     @classmethod
     def from_settings(

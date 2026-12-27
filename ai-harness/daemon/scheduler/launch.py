@@ -261,6 +261,10 @@ class LaunchMixin:
             ).all()
             active_pairs = {(str(tid), str(aid)) for tid, aid in act}
 
+        # FNR-22 4.2.4: задачу приёмки ведёт только «Подготовщик приёмки», других — нет
+        from daemon.scheduler.acceptance_routing import acceptance_routing, route_agents
+
+        acc_agents, acc_tasks = await acceptance_routing(session, [r.Task.id for r in rows])
         ready = []
         for row in rows:
             task = row.Task
@@ -276,7 +280,11 @@ class LaunchMixin:
                 continue
             if task.reserved_by is not None:
                 continue  # эксклюзивный резерв держит другая копия демона — не трогаем
-            agent_rows = assignments.get((str(task.task_type_id), task.status_key))
+            agent_rows = route_agents(
+                assignments.get((str(task.task_type_id), task.status_key)),
+                str(task.id) in acc_tasks,
+                acc_agents,
+            )
             if not agent_rows:
                 continue
             # режим ведущей записи (первой по position): parallel — работают все

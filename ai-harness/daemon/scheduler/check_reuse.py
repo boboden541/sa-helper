@@ -18,6 +18,7 @@ from pathlib import Path
 import sqlalchemy as sa
 from repository.models import TaskCheck
 
+from daemon.acceptance import ACC_ID_PREFIX
 from daemon.checks import (
     NO_REUSE_SCOPES,
     CheckConfigError,
@@ -85,7 +86,9 @@ async def reuse_plan(
     async with maker() as s:
         verdict, batch_ids = await latest_batch_verdict(s, task.id)
         committed = await product_files_since(s, task, head_part, mask=_checks_mask)
-    if verdict != "green" or set(batch_ids) != set(applicable):
+    # проверки приёмки истории (acc-, FNR-22 4.2.4) добавляются к пачке отдельно
+    own_ids = {i for i in batch_ids if not i.startswith(ACC_ID_PREFIX)}
+    if verdict != "green" or own_ids != set(applicable):
         return None
     parts = await checks_stamp_fingerprint(Path(cwd))
     if parts is None or parts[1] != dirty_part or committed:
