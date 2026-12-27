@@ -1,0 +1,25 @@
+/* Отчёт визуальной сверки и дизайн-ревью (СТ FNR-22 5.2) — свой файл, не общий styles.css */
+.vr-state{font-size:12px; font-weight:600; margin-left:6px}
+.vr-state.ok{color:var(--ok)}
+.vr-state.bad{color:var(--danger)}
+.vr-state.unknown{color:var(--warn)}
+.vr-state.off{color:var(--text3); font-weight:500}
+.vr{margin-top:8px}
+.vr-list{display:flex; flex-wrap:wrap; gap:6px; margin:8px 0}
+.vr-chip{font:inherit; font-size:12px; border:1px solid var(--border); background:var(--surface);
+  color:var(--text2); border-radius:var(--r-s); padding:3px 8px; cursor:pointer}
+.vr-chip.bad{color:var(--danger)}
+.vr-chip.on{border-color:var(--accent); background:var(--accent-weak); color:var(--accent-text)}
+.vr-scn{display:flex; flex-direction:column; gap:8px}
+.vr-views{display:flex; flex-wrap:wrap; align-items:center; gap:6px}
+.vr-views .btn.on{border-color:var(--accent); color:var(--accent-text)}
+.vr-img{display:block; max-width:100%; border:1px solid var(--border); border-radius:var(--r-s)}
+.vr-missing{font-size:13px; color:var(--danger)}
+.vr-table{border-collapse:collapse; font-size:12px; width:100%}
+.vr-table th, .vr-table td{border-bottom:1px solid var(--border); padding:4px 8px; text-align:left;
+  vertical-align:top; font-family:var(--mono)}
+.vr-table th{font-family:inherit; color:var(--text3); font-weight:600}
+.vr-dr{margin:6px 0 0; padding-left:18px; font-size:13px; display:flex; flex-direction:column; gap:4px}
+.vr-dr .vr-verdict{font-weight:600}
+.vr-dr .bad .vr-verdict{color:var(--danger)}
+.vr-dr .ok .vr-verdict{color:var(--ok)}
