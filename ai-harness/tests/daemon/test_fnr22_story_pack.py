@@ -338,3 +338,158 @@ async def test_tick_restarts_abandoned_pack_and_notes_red_gate_once(_test_db, tm
         assert sum("Переход к ПСИ закрыт" in n for n in notes) == 1
     finally:
         await _restore(maker, code, old)
+
+
+async def test_pack_takes_unbound_story_and_visual_acceptance_checks(_test_db, tmp_path):
+    """В пакет истории идут проверки каталога приёмки области story, не
+    привязанные к детям (поле tasks / «AC истории N» в постановке ребёнка) и
+    визуальные сверки без явной области; критерий попадает в пачку."""
+    daemon, maker, root, code, story_code, story_branch, _agent, old = await _setup(
+        _test_db, tmp_path
+    )
+    try:
+        swt = root / ".harness" / "worktrees" / story_code  # ветка истории — в её копии
+        acc = swt / ".harness" / "acceptance" / story_code
+        acc.mkdir(parents=True)
+        (acc / "checks.json").write_text(
+            json.dumps(
+                {
+                    "checks": [
+                        {
+                            "id": "lvl",
+                            "title": "Уровень истории",
+                            "cmd": "true",
+                            "criterion": "AC истории 3",
+                        },
+                        {
+                            "id": "kid",
+                            "title": "Критерий ребёнка",
+                            "cmd": "true",
+                            "criterion": "AC истории 1",
+                        },
+                        {"id": "own", "title": "Задача ребёнка", "cmd": "true", "tasks": [code]},
+                        {
+                            "id": "st",
+                            "title": "Явно история",
+                            "cmd": "true",
+                            "scope": "story",
+                            "tasks": [code],
+                        },
+                        {
+                            "id": "vis",
+                            "title": "Вид",
+                            "kind": "visual",
+                            "reference": "{att:p}/index.html",
+                            "criterion": "AC истории 1",
+                        },
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        _git(swt, "add", "-f", ".harness/acceptance")
+        _git(swt, "commit", "-qm", "проверки приёмки")
+        async with maker() as s:
+            story = (await s.execute(sa.select(Task).where(Task.code == story_code))).scalar_one()
+            children = await daemon._story_children(s, story.id)
+        defs, error, criteria = await daemon._story_pack_defs(
+            str(root), story_code, story_branch, children
+        )
+        ids = {d.id for d in defs}
+        assert error is None
+        assert {"acc-lvl", "acc-st", "acc-vis"} <= ids, ids
+        assert "acc-kid" not in ids, "критерий ребёнка — в его ветке (сосед ссылается на AC 1)"
+        assert "acc-own" not in ids, "проверка из tasks ребёнка — в его ветке"
+        assert {"feat", "base", "later"} <= ids, "область story проекта — как раньше"
+        assert criteria["acc-lvl"] == "AC истории 3" and criteria["feat"] == "AC истории 1"
+    finally:
+        await _restore(maker, code, old)
+
+
+async def _story_with_branch_row(daemon, maker, root, code, story_code, story_branch):
+    async with maker() as s:
+        story = (await s.execute(sa.select(Task).where(Task.code == story_code))).scalar_one()
+        await s.execute(
+            sa.text(
+                "INSERT INTO task_branch (id, task_id, branch_name, worktree_path) "
+                "VALUES (gen_random_uuid(), :t, :b, :p) ON CONFLICT (task_id) DO NOTHING"
+            ),
+            {"t": str(story.id), "b": story_branch, "p": str(root)},
+        )
+        await s.execute(sa.update(Task).where(Task.code == code).values(status_key="done"))
+        await s.commit()
+        return story
+
+
+async def _age_batches(maker, story_id, minutes: int) -> None:
+    async with maker() as s:
+        await s.execute(
+            sa.text(
+                "UPDATE task_check SET created_at = created_at - make_interval(mins => :m) "
+                "WHERE task_id = :t"
+            ),
+            {"m": minutes, "t": str(story_id)},
+        )
+        await s.commit()
+
+
+async def test_tick_reruns_unknown_only_or_moved_story_pack(_test_db, tmp_path):
+    """Красная пачка ветки истории из одних неизвестностей перезапускается тиком,
+    не чаще раза в story_pack.retry_minutes; явный провал на той же вершине — нет;
+    сменилась вершина ветки истории — перезапуск (зелёная — сразу «исполняется»)."""
+    daemon, maker, root, code, story_code, story_branch, _agent, old = await _setup(
+        _test_db, tmp_path
+    )
+    passport = root / ".harness" / "passport.json"
+    good = passport.read_text(encoding="utf-8")
+    try:
+        story = await _story_with_branch_row(daemon, maker, root, code, story_code, story_branch)
+        passport.write_text(
+            json.dumps({"start": "exit 1", "stop": "true", "health": "", "urls": {"web": "w"}}),
+            encoding="utf-8",
+        )
+        head = _git(root, "rev-parse", story_branch)
+        await daemon._story_branch_job(story.project_id, story.id, str(root), story_branch, head)
+        async with maker() as s:
+            batch = await latest_batch(s, story.id, label=STORY_BRANCH_LABEL)
+            assert batch.rows and all(r.unknowns for r in batch.rows), "только неизвестности"
+            assert await daemon._tick_story_pack(s) == 1, "запись об отказе гейта"
+            assert await daemon._tick_story_pack(s) == 0, "свежая пачка — ждём интервал"
+        passport.write_text(good, encoding="utf-8")
+        await _age_batches(maker, story.id, 31)
+        async with maker() as s:
+            assert await daemon._tick_story_pack(s) == 1, "перезапуск после интервала"
+        await _wait_jobs(daemon)
+        async with maker() as s:
+            batch = await latest_batch(s, story.id, label=STORY_BRANCH_LABEL)
+            assert {r.check: r.green for r in batch.rows} == {
+                "feat": True,
+                "base": True,
+                "later": False,
+            }
+            # явный провал на той же вершине: перезапуска нет, только запись (новый перечень)
+            await daemon._tick_story_pack(s)
+        await _age_batches(maker, story.id, 31)
+        async with maker() as s:
+            assert await daemon._tick_story_pack(s) == 0
+        swt = root / ".harness" / "worktrees" / story_code
+        (swt / "later.txt").write_text("готово\n", encoding="utf-8")
+        _commit(swt, "догон базы принёс later")
+        await _age_batches(maker, story.id, 31)
+        async with maker() as s:
+            assert await daemon._tick_story_pack(s) == 1, "вершина сменилась"
+        await _wait_jobs(daemon)
+        async with maker() as s:
+            assert (await story_pack_state(s, story.id)).startswith("green:")
+        (swt / "more.txt").write_text("ещё\n", encoding="utf-8")
+        _commit(swt, "ещё догон")
+        async with maker() as s:
+            assert await daemon._tick_story_pack(s) == 1
+            assert (await story_pack_state(s, story.id)).startswith("pending:"), (
+                "зелёная пачка старой вершины гейт не открывает"
+            )
+        await _wait_jobs(daemon)
+    finally:
+        passport.write_text(good, encoding="utf-8")
+        await _restore(maker, code, old)

@@ -69,14 +69,21 @@ async def wait_health(url: str, deadline_s: float, interval: float = 3.0) -> boo
         await asyncio.sleep(interval)
 
 
-async def bring_up(passport: Passport, root: str | Path, code: str) -> StandUp:
+async def bring_up(
+    passport: Passport, root: str | Path, code: str, src: str | Path | None = None
+) -> StandUp:
     """Подъём стенда командой start (идемпотентность — на стороне команды
-    проекта) и ожидание готовности по health. Пустой health — без пробы."""
-    vals = code_vars(code, str(root))
+    проекта) и ожидание готовности по health. Пустой health — без пробы.
+    {cwd} в командах — копия проверяемого кода (src: для пакета истории — копия
+    предварительного слияния или ветки истории); без src — основная копия.
+    Команда исполняется из основной копии: там инфраструктура стенда."""
+    vals = code_vars(code, str(src or root))
     rc, out = await run_cmd(render(passport.start, vals), root, passport.start_timeout_sec)
     if rc != 0:
         return StandUp(False, vals, f"подъём стенда не удался: {out.strip()[-240:]}")
     vals = stand_values(passport, root, code)
+    if src:
+        vals["cwd"] = str(src)
     health = render(passport.health, vals)
     if health:
         if "{" in health:

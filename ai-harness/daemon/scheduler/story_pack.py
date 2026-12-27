@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import inspect
 import logging
 import re
 import uuid
@@ -39,6 +38,7 @@ from daemon.scheduler.helpers import _chronicle
 
 log = logging.getLogger("daemon")
 _AC_REF = re.compile(r"AC\s+истории\s+(\d+)", re.I)
+_NEED_WORK = "Нужны доработки дочерними задачами"
 
 
 class StoryPackPending(GitError):
@@ -110,18 +110,34 @@ def _raw_criteria(root: str) -> dict[str, str]:
     }
 
 
-async def _load_acceptance(root: str, story_code: str, story_branch: str) -> list[CheckDef]:
-    """Проверки приёмки истории из ветки истории (контракт G3: daemon.acceptance)."""
-    try:
-        from daemon.acceptance import load_story_acceptance_checks  # type: ignore[import-not-found]
-    except ImportError:
-        return []
-    res = load_story_acceptance_checks(root, story_code, story_branch)
-    if inspect.isawaitable(res):
-        res = await res
-    if isinstance(res, tuple) and res and isinstance(res[0], list):
-        res = res[0]
-    return [d for d in (res or []) if isinstance(d, CheckDef)]
+async def _load_acceptance(
+    root: str, story_code: str, story_branch: str, children: list[tuple[str, str]]
+) -> tuple[list[CheckDef], dict[str, str]]:
+    """Проверки каталога приёмки истории для пакета (4.2.4 п. 3, 4.2.5): область
+    story, проверки, не привязанные к детям (по полю tasks и «AC истории N» в
+    постановках детей), и визуальные сверки — вид экрана зависит от слитого целого.
+    Вторым значением — критерии проверок («AC истории N») для пачки."""
+    from daemon.acceptance import (
+        acceptance_dir,
+        bind_dir,
+        checks_for_child,
+        read_story_acceptance,
+    )
+
+    spec = await read_story_acceptance(root, story_code, story_branch)
+    if spec is None:
+        return [], {}
+    bound: set[str] = set()
+    for code, desc in children:
+        bound |= {d.id for d in checks_for_child(spec, code, desc)}
+    chosen = [
+        d
+        for d in spec.checks
+        if d.kind != "design_review"  # дизайн-ревью — после пачки (run_design_reviews)
+        and (d.scope == "story" or d.kind == "visual" or d.id not in bound)
+    ]
+    defs = bind_dir(chosen, story_code, "{cwd}/" + acceptance_dir(story_code))
+    return defs, dict(spec.criteria)
 
 
 class StoryPackMixin:
@@ -147,26 +163,39 @@ class StoryPackMixin:
         return locks.setdefault(str(story_id), asyncio.Lock())
 
     async def _story_pack_defs(
-        self, root: str, story_code: str, story_branch: str
-    ) -> tuple[list[CheckDef], str | None]:
-        """Проверки области story: декларация основной копии проекта и
-        проверки приёмки истории из её ветки. ([], None) — пакета нет."""
+        self, root: str, story_code: str, story_branch: str, children=()
+    ) -> tuple[list[CheckDef], str | None, dict[str, str]]:
+        """Проверки пакета истории: область story декларации основной копии и
+        проверки каталога приёмки из ветки истории. ([], None, {}) — пакета нет.
+        Третье значение — критерии проверок («AC истории N»)."""
         error: str | None = None
         try:
             own = [d for d in load_checks(Path(root)) if d.scope == "story"]
         except CheckConfigError as err:
             own, error = [], str(err)
+        criteria = _raw_criteria(root)
         try:
-            acc = [d for d in await _load_acceptance(root, story_code, story_branch)]
+            acc, acc_criteria = await _load_acceptance(
+                root, story_code, story_branch, list(children)
+            )
+            criteria.update(acc_criteria)
         except CheckConfigError as err:
             acc, error = [], str(err)
         seen: set[str] = set()
         defs = []
-        for d in own + [d for d in acc if d.scope in ("story", "")]:
+        for d in own + acc:
             if d.id not in seen:
                 seen.add(d.id)
                 defs.append(d)
-        return defs, error
+        return defs, error, criteria
+
+    async def _story_children(self, session, story_id) -> list[tuple[str, str]]:
+        rows = (
+            await session.execute(
+                sa.select(Task.code, Task.description_md).where(Task.story_id == story_id)
+            )
+        ).all()
+        return [(code, desc or "") for code, desc in rows]
 
     # --- точка вливания ----------------------------------------------------
 
@@ -174,7 +203,9 @@ class StoryPackMixin:
         """Пачка предварительного слияния для текущих вершин или отложить вливание.
         None — у истории нет пакета приёмки (вливание как раньше)."""
         root = str(refs.root)
-        defs, error = await self._story_pack_defs(root, story.code, refs.story_branch)
+        defs, error, _crit = await self._story_pack_defs(
+            root, story.code, refs.story_branch, await self._story_children(session, story.id)
+        )
         if not defs and not error:
             return None
         story_head = await _git(["rev-parse", f"refs/heads/{refs.story_branch}"], cwd=Path(root))
@@ -288,7 +319,9 @@ class StoryPackMixin:
         async with self._pack_lock(story_id):
             async with self._maker() as session:
                 story = await session.get(Task, story_id)
-                defs, error = await self._story_pack_defs(root, story.code, story_branch)
+                defs, error, criteria = await self._story_pack_defs(
+                    root, story.code, story_branch, await self._story_children(session, story.id)
+                )
                 wt = pack_worktree_path(root, story.code, "pre")
                 ok, reason = await premerge_worktree(
                     root, wt, heads["story_head"], heads["task_head"]
@@ -303,7 +336,7 @@ class StoryPackMixin:
                     await drop_worktree(root, wt)
                 label = premerge_label(heads["task"])
                 batch_id = self._record_pack(
-                    session, story, outcomes, label, {"premerge": heads}, defs, root
+                    session, story, outcomes, label, {"premerge": heads}, defs, criteria
                 )
                 await session.flush()
                 batch = await latest_batch(session, story.id, label=label)
@@ -338,7 +371,9 @@ class StoryPackMixin:
         async with self._pack_lock(story_id):
             async with self._maker() as session:
                 story = await session.get(Task, story_id)
-                defs, error = await self._story_pack_defs(root, story.code, story_branch)
+                defs, error, criteria = await self._story_pack_defs(
+                    root, story.code, story_branch, await self._story_children(session, story.id)
+                )
                 wt = pack_worktree_path(root, story.code, "branch")
                 ok, reason = await detached_worktree(root, wt, head)
                 try:
@@ -352,7 +387,7 @@ class StoryPackMixin:
                 if not outcomes:
                     outcomes = [_unknown("story-pack", "Пакет приёмки истории", "проверок нет")]
                 batch_id = self._record_pack(
-                    session, story, outcomes, STORY_BRANCH_LABEL, {"head": head}, defs, root
+                    session, story, outcomes, STORY_BRANCH_LABEL, {"head": head}, defs, criteria
                 )
                 passed = sum(1 for o in outcomes if o.passed and not o.unknowns)
                 session.add(
@@ -382,7 +417,7 @@ class StoryPackMixin:
             return out + [_unknown(d.id, d.title, problem) for d in defs]
         passport = load_passport(root)
         await session.commit()
-        up = await bring_up(passport, root, story.code)
+        up = await bring_up(passport, root, story.code, src=cwd)  # {cwd} — слитый код
         await session.execute(
             sa.text(
                 "INSERT INTO qa_resource (id, run_id, task_id, kind, ref, note) "
@@ -452,11 +487,10 @@ class StoryPackMixin:
         return await run_check(defn, cwd, timeout, att_refs=vctx.att_refs)
 
     def _record_pack(
-        self, session, story, outcomes, label: str, meta: dict, defs, root: str | None = None
+        self, session, story, outcomes, label: str, meta: dict, defs, criteria=None
     ) -> uuid.UUID:
         batch, at = uuid.uuid4(), _now()
-        raw = _raw_criteria(root) if root else {}
-        crit = {d.id: getattr(d, "criterion", None) or raw.get(d.id) for d in defs}
+        crit = {d.id: getattr(d, "criterion", None) or (criteria or {}).get(d.id) for d in defs}
         for o in outcomes:
             art = dict(getattr(o, "artifacts", None) or {})
             if crit.get(o.check):
@@ -482,13 +516,66 @@ class StoryPackMixin:
 
     # --- тик: восстановление и отказ гейта ----------------------------------
 
-    async def _tick_story_pack(self, session) -> int:
-        """Пачка ветки истории «исполняется», а задания нет (перезапуск демона) —
-        перезапуск; красная пачка при закрытых детях — одна запись и уведомление."""
-        from domain.mirroring.predicates import CHILD_CLOSED
+    async def _story_branch_location(self, session, story) -> tuple[str, str, str] | None:
+        """(корень репозитория, ветка истории, её вершина) или None."""
         from infrastructure.paths import host_to_container, task_repo_root
-        from usecase.journal.notifications import raise_event
         from usecase.task.git_refs import stored_branch
+
+        project = await session.get(Project, story.project_id)
+        branch = await stored_branch(session, story.id)
+        if not project or not project.path or not branch:
+            return None
+        root = host_to_container(task_repo_root(project.path, story.repo_path))
+        try:
+            head = await _git(["rev-parse", f"refs/heads/{branch}"], cwd=Path(root))
+        except GitError:
+            return None
+        return root, branch, head
+
+    async def _retry_minutes(self, session) -> float:
+        raw = (
+            await session.execute(
+                sa.text("SELECT value FROM app_setting WHERE key = 'story_pack.retry_minutes'")
+            )
+        ).scalar_one_or_none()
+        try:
+            return max(0.0, float(raw)) if raw not in (None, "") else 30.0
+        except ValueError:
+            return 30.0
+
+    async def _maybe_rerun_story_pack(self, session, story, batch: PackBatch, jobs) -> bool:
+        """Пачка ветки истории перезапускается, если она устарела: вершина ветки
+        истории сменилась (догон базы вливаний не делает) или в ней нет явных
+        провалов — одни неизвестности (стенд не поднялся, таймаут), а вливаний
+        больше не будет. Не чаще раза в story_pack.retry_minutes (30 мин)."""
+        import datetime as dt
+
+        running = jobs.get(f"{story.code}:branch")
+        if running is not None and not running.done():
+            return False
+        loc = await self._story_branch_location(session, story)
+        if loc is None:
+            return False
+        root, branch, head = loc
+        moved = head != batch.meta.get("head")
+        if batch.green and moved:
+            self._mark_story_branch_pending(session, story, head)  # гейт ждёт новую пачку
+            await session.commit()
+        elif batch.green or (any(r.red for r in batch.rows) and not moved):
+            return False
+        else:
+            age = dt.datetime.now(dt.timezone.utc) - batch.created_at
+            if age < dt.timedelta(minutes=await self._retry_minutes(session)):
+                return False
+        self._schedule_story_branch_pack(story, root, branch, head)
+        return True
+
+    async def _tick_story_pack(self, session) -> int:
+        """Брошенная пачка «исполняется» (перезапуск демона) и устаревшая пачка
+        ветки истории — перезапуск; красная пачка при закрытых детях — запись
+        и уведомление (повтор записи — только при новом перечне провалов)."""
+        from domain.mirroring.predicates import CHILD_CLOSED
+        from usecase.journal.notifications import raise_event
 
         ids = (
             (
@@ -514,16 +601,16 @@ class StoryPackMixin:
                 running = jobs.get(f"{story.code}:branch")
                 if running is not None and not running.done():
                     continue
-                project = await session.get(Project, story.project_id)
-                branch = await stored_branch(session, story.id)
-                if not project or not project.path or not branch:
+                loc = await self._story_branch_location(session, story)
+                if loc is None:
                     continue
-                root = host_to_container(task_repo_root(project.path, story.repo_path))
-                try:
-                    head = await _git(["rev-parse", f"refs/heads/{branch}"], cwd=Path(root))
-                except GitError:
-                    continue
-                self._schedule_story_branch_pack(story, root, branch, head)
+                self._schedule_story_branch_pack(story, *loc)
+                acted += 1
+                continue
+            batch = await latest_batch(session, story_id, label=STORY_BRANCH_LABEL)
+            if batch is None:
+                continue
+            if await self._maybe_rerun_story_pack(session, story, batch, jobs):
                 acted += 1
                 continue
             if not state.startswith("red:"):
@@ -540,23 +627,23 @@ class StoryPackMixin:
             ).scalar_one()
             if open_children or not total:
                 continue
-            batch = await latest_batch(session, story_id, label=STORY_BRANCH_LABEL)
             ref = batch_ref(batch.batch_id)
-            noted = (
+            failed = ", ".join(failed_titles(batch))
+            last = (
                 await session.execute(
                     sa.text(
-                        "SELECT count(*) FROM chronicle WHERE task_id = :t "
-                        "AND rule_code = 'STORY_PACK' AND message LIKE :m"
+                        "SELECT message FROM chronicle WHERE task_id = :t "
+                        "AND rule_code = 'STORY_PACK' AND message LIKE 'Переход к ПСИ закрыт%' "
+                        "ORDER BY created_at DESC LIMIT 1"
                     ),
-                    {"t": str(story_id), "m": f"Переход к ПСИ закрыт%{ref}%"},
+                    {"t": str(story_id)},
                 )
-            ).scalar_one()
-            if noted:
+            ).scalar_one_or_none()
+            if last and (ref in last or last.endswith(f"не пройдены: {failed}. {_NEED_WORK}")):
                 continue
-            failed = ", ".join(failed_titles(batch))
             message = (
                 f"Переход к ПСИ закрыт: все дочерние закрыты, но пакет приёмки истории "
-                f"красный ({ref}) — не пройдены: {failed}. Нужны доработки дочерними задачами"
+                f"красный ({ref}) — не пройдены: {failed}. {_NEED_WORK}"
             )
             session.add(_chronicle(story_id, "STORY_PACK", message[:1500]))
             await raise_event(session, story.code, "story_pack_red", message[:500])
