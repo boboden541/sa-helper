@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import uuid
@@ -493,6 +494,15 @@ async def delete_project(
         raise ProjectDeleteError(
             500, "Не удалось удалить проект — изменения отменены", tech=str(err)
         ) from err
+    # FNR-22 4.3.1 п.11: версии вложений уходят вместе с задачами (строки — каскадом)
+    from usecase.attachment.service import remove_project_store
+
+    try:
+        remove_project_store(project.path)
+    except OSError:  # хранилище — не данные трекера: сбой уборки не отменяет удаление
+        logging.getLogger("api").warning(
+            "attachments store cleanup failed for %s", project.mnemonic, exc_info=True
+        )
     return {
         "ok": True,
         "deleted": {

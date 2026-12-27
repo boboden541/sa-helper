@@ -1,0 +1,33 @@
+{
+  "start": "bash scripts/sandbox.sh stand up {code}",
+  "stop": "bash scripts/sandbox.sh stand down {code}",
+  "health": "{api}/api/v1/healthz",
+  "start_timeout_sec": 900,
+  "env_file": "ai-harness/.env.stand.{code_lc}",
+  "urls": {
+    "api": "http://host.docker.internal:{env.AH_BACKEND_PORT}",
+    "web": "http://host.docker.internal:{env.AH_PREVIEW_PORT}"
+  },
+  "auth": {
+    "mode": "none"
+  },
+  "seed": null,
+  "viewports": [
+    1440,
+    980
+  ],
+  "themes": [
+    "light",
+    "dark"
+  ],
+  "ui_mask": [
+    "ai-harness/frontend/**"
+  ],
+  "notes": [
+    "стенд — копия живой БД со своим backend; БД стенда: host.docker.internal:{env.AH_POSTGRES_PORT}/{env.POSTGRES_DB} (harness/harness)",
+    "превью фронтенда своей ветки: `npm run build && E2E_API_TARGET={api} E2E_PREVIEW_PORT={env.AH_PREVIEW_PORT} npx vite preview --config vite.preview.e2e.mjs &`, затем PLAYWRIGHT_BASE_URL=http://localhost:{env.AH_PREVIEW_PORT}",
+    "на стенде можно всё: создавать и удалять задачи, публиковать схему, править колонки, гонять e2e с мутациями",
+    "живой трекер :8000/:8088 — только чтение: записи из агентской зоны отклоняются (403); тесты и прокси направляй на стенд",
+    "ограничение: стенд AI-Harness — копия живой БД и backend из образа основной копии, код проверяемой ветки он не исполняет, а превью на порту web само не поднимается; браузерные проверки пакета приёмки сами собирают превью фронтенда из каталога проверки (плейсхолдер cwd команды проверки) против api стенда, визуальная сверка — через service_build"
+  ]
+}

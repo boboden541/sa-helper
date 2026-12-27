@@ -195,11 +195,9 @@ async def build_resume_delta_prompt(
         )
 
     if sync_conflict:
-        parts.append(
-            f"## Конфликт догона `{base_branch}`\n"
-            f"Файлы: {', '.join(sync_conflict[:10])}. "
-            f"Выполни `git merge {base_branch}`, объедини ОБЕ стороны, удали `<<<<<<<` и закоммить."
-        )
+        from daemon.scheduler.base_sync import sync_conflict_resume
+
+        parts.append(sync_conflict_resume(base_branch, sync_conflict))
 
     # Новые комментарии (ревью/QA/человек) с момента окончания прошлого прогона
     if plan.prev_finished_at is not None:

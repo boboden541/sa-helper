@@ -14,6 +14,7 @@ import { toast } from '../../shared/toast'
 import { TaskHead } from './parts/TaskHead'
 import { TransBlock } from './parts/TransBlock'
 import { DescBlock } from './parts/DescBlock'
+import { AttachmentsBlock } from './parts/AttachmentsBlock'
 import { ChecklistBlock } from './parts/ChecklistBlock'
 import { PsiBlock } from './parts/PsiBlock'
 import { ChronicleBlock } from './parts/ChronicleBlock'
@@ -190,6 +191,8 @@ function TaskBody({ code, page }: { code: string; page?: boolean }) {
   const flow = (
     <>
       <DescBlock code={code} card={card} reload={reload} />
+      {/* вложения — часть постановки (СТ FNR-22 5.5): в карточке с вкладками — на «Постановке» */}
+      <AttachmentsBlock code={code} />
       <ChecksBlock code={code} checks={card.checks ?? []} claims={card.claims ?? []}
         unknowns={card.unknowns ?? []} reload={reload} />
       {typeVisible.developer && (

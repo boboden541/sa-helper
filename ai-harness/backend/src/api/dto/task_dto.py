@@ -18,6 +18,7 @@ class TaskCreateIn(BaseModel):
     story_code: str | None = Field(default=None, alias="storyCode")
     psi_path: str | None = Field(default=None, alias="psiPath", max_length=500)
     repo_path: str | None = Field(default=None, alias="repoPath", max_length=200)
+    file_scope: list[str] | None = Field(default=None, alias="fileScope")
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
 
@@ -30,6 +31,8 @@ class TaskPatchIn(BaseModel):
     # пустая строка снимает досье
     dossier_path: str | None = Field(default=None, alias="dossierPath", max_length=500)
     tags: list[str] | None = None
+    # охват файлов (FNR-22 4.6.2): пустой список снимает охват
+    file_scope: list[str] | None = Field(default=None, alias="fileScope")
     if_updated_at: datetime | None = Field(default=None, alias="ifUpdatedAt")
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
@@ -62,6 +65,8 @@ class TaskCardOut(BaseModel):
     repo_path: str | None = Field(default=None, alias="repoPath")
     # досье постановки: каталог документов этапов анализа
     dossier_path: str | None = Field(default=None, alias="dossierPath")
+    # охват файлов задачи / зона истории (FNR-22 4.6.2, 4.6.4)
+    file_scope: list[str] | None = Field(default=None, alias="fileScope")
     # ссылка на GitHub/GitLab-репозиторий проекта и ветка задачи
     # (решение владельца 09.12.2026); ветка появляется после создания
     # worktree прогона, репо-ссылка — у git-проектов с origin
@@ -94,6 +99,9 @@ class TaskCardOut(BaseModel):
     checks: list[dict] = []
     claims: list[dict] = []
     allowed_commands: list[str] = Field(default_factory=list, alias="allowedCommands")
+    # FNR-22 UI 5.4: последнее остановленное вливание (удаляет работу соседа /
+    # ломает проверки истории), пока задача не влилась успешно
+    stopped_merge: str | None = Field(default=None, alias="stoppedMerge")
 
 
 class TaskListOut(BaseModel):

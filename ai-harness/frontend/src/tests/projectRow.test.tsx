@@ -62,6 +62,7 @@ const { apiMock, state } = vi.hoisted(() => {
   } = { records: [], live: [], pauseCalls: [], pauseImpl: null }
   const apiMock = {
     projects: () => Promise.resolve(state.records),
+    projectPassports: () => Promise.resolve({}),
     pipelineStatus: () =>
       Promise.resolve({
         warnings: [] as unknown[],

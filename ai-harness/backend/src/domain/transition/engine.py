@@ -31,6 +31,7 @@ ARTIFACT_MISSING = "artifact_missing"
 CHECK_FAILED = "check_failed"  # программные проверки (сборка/тесты) не пройдены
 EVIDENCE_MISMATCH = "evidence_mismatch"  # ссылки-доказательства не резолвятся
 UNKNOWNS_OPEN = "unknowns_open"  # открытые неизвестности высокой важности
+PROTECTED_DELETED = "protected_deleted"  # ветка истории удаляет защищённые файлы
 
 
 @dataclass(frozen=True)
@@ -56,7 +57,7 @@ class GateData:
     """Данные гейтов задачи на момент решения."""
 
     checklists: dict[str, ChecklistState] = field(default_factory=dict)
-    open_blockers: tuple[tuple[str, str], ...] = ()  # (code, title)
+    open_blockers: tuple[tuple[str, ...], ...] = ()  # (code, title[, причина])
     artifacts: dict[str, bool] = field(default_factory=dict)  # kind -> present
     psi_failed: int = 0  # непройденные пункты ПСИ истории
     # план не заверен текущей версией эталона: (ref_version, stamp) —
@@ -72,6 +73,9 @@ class GateData:
     # (число без записей нельзя было закрыть: полный текст для хэша агент
     # не видел, и «открытых: 3» висели вечно через 5 прогонов)
     unknown_samples: tuple[str, ...] = ()
+    # СТ FNR-22 4.6.6 п.4: защищённые файлы (.claude/**), которые ветка истории
+    # удаляет относительно базы — переход в «Готово» (готовность к PR) закрыт
+    protected_deletions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -173,9 +177,10 @@ def check_edge(
 
     # --- гейты (ФТ-ah-9): жёсткие связи, ПСИ, чеклисты, артефакты ---
     if edge.cond_links and target in ACTIVE_STATUSES and gates.open_blockers:
-        code, title = gates.open_blockers[0]
+        code, title = gates.open_blockers[0][:2]
+        why = gates.open_blockers[0][2] if len(gates.open_blockers[0]) > 2 else "не закрыта"
         return Decision(
-            False, f"жёсткая связь blocked by {code} — «{title}» не закрыта", code=LINKS_BLOCKED
+            False, f"жёсткая связь blocked by {code} — «{title}» {why}", code=LINKS_BLOCKED
         )
 
     if target == "done" and gates.plan_stale:
@@ -192,6 +197,16 @@ def check_edge(
             False,
             f"прогон ПСИ не пройден полностью: {gates.psi_failed} пунктов «не пройден»",
             code=PSI_FAILED,
+        )
+    if target == "done" and gates.protected_deletions:
+        files = gates.protected_deletions
+        shown = ", ".join(files[:5]) + (f" (и ещё {len(files) - 5})" if len(files) > 5 else "")
+        return Decision(
+            False,
+            "ветка истории удаляет относительно базы защищённые файлы правил агентов: "
+            f"{shown} — верни их из базы (git checkout <база> -- <путь>) или укажи "
+            "задуманное удаление строкой «Удаляет: <путь>» в постановке",
+            code=PROTECTED_DELETED,
         )
 
     # --- внешние оракулы: работу агента проверяет программа, не его отчёт ---

@@ -93,6 +93,7 @@ async def create_task_view(
             story_code=payload.story_code,
             psi_path=payload.psi_path,
             repo_path=payload.repo_path,
+            file_scope=payload.file_scope,
         ),
     )
     task = await _get_task_by_code(session, created.code)

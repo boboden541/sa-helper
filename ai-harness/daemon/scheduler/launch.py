@@ -39,6 +39,7 @@ class LaunchMixin:
         )
 
         promoted = 0
+        waited = False
         for row in rows:
             task = row.Task
             st = standing.get(task.project_id)
@@ -67,6 +68,13 @@ class LaunchMixin:
             target = auto_edges[0].to_status
             if not assignments.get((str(task.task_type_id), target)):
                 continue
+            # FNR-22 4.6.2: общий горячий файл с работающей соседкой истории — ждать
+            if task.story_id is not None:
+                from daemon.scheduler.file_scope import hot_file_wait
+
+                if await hot_file_wait(session, task):
+                    waited = True
+                    continue
             try:
                 await apply_transition(
                     session,
@@ -81,8 +89,8 @@ class LaunchMixin:
                 promoted += 1
             except TransitionDenied:
                 continue
-        if promoted:
-            await session.commit()
+        if promoted or waited or session.new:
+            await session.commit()  # связи «после» и записи хроники ожидания тоже
         return promoted
 
     async def _launch_ready(
@@ -261,6 +269,10 @@ class LaunchMixin:
             ).all()
             active_pairs = {(str(tid), str(aid)) for tid, aid in act}
 
+        # FNR-22 4.2.4: задачу приёмки ведёт только «Подготовщик приёмки», других — нет
+        from daemon.scheduler.acceptance_routing import acceptance_routing, route_agents
+
+        acc_agents, acc_tasks = await acceptance_routing(session, [r.Task.id for r in rows])
         ready = []
         for row in rows:
             task = row.Task
@@ -276,7 +288,11 @@ class LaunchMixin:
                 continue
             if task.reserved_by is not None:
                 continue  # эксклюзивный резерв держит другая копия демона — не трогаем
-            agent_rows = assignments.get((str(task.task_type_id), task.status_key))
+            agent_rows = route_agents(
+                assignments.get((str(task.task_type_id), task.status_key)),
+                str(task.id) in acc_tasks,
+                acc_agents,
+            )
             if not agent_rows:
                 continue
             # режим ведущей записи (первой по position): parallel — работают все
@@ -522,18 +538,10 @@ class LaunchMixin:
             # жёсткая связь blocked_by: задачу не берём в работу, пока блокер не
             # закрыт (СТ «Влияние связей»). Проверка ДО резерва: агент не
             # сжигает попытки и токены на отказ гейта (VITRINA-36, 29.10.2026)
-            hard_blocked_res = await session.execute(
-                sa.select(sa.func.count())
-                .select_from(TaskRelation)
-                .join(Task, Task.id == TaskRelation.to_task)
-                .where(
-                    TaskRelation.from_task == task.id,
-                    TaskRelation.kind == "blocked_by",
-                    Task.status_key.notin_(("done", "canceled")),
-                )
-            )
-            hard_blocked = hard_blocked_res.scalar_one()
-            if hard_blocked:
+            # FNR-22 4.2.3: у детей одной истории связь снимает вливание предшественника
+            from usecase.task.blockers import open_blocker_count
+
+            if await open_blocker_count(session, task):
                 continue
             run_id = await reserve_task(
                 session,

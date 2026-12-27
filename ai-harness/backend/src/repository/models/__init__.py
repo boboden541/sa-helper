@@ -1,5 +1,6 @@
 """Все ORM-модели: импорт регистрирует метаданные для Alembic autogenerate."""
 
+from repository.models.attachment import TaskAttachment, TaskAttachmentVersion
 from repository.models.base import Base
 from repository.models.core import AppSetting, DeadMnemonic, Project, Session, TaskType, User
 from repository.models.flow import AliasColumn, FlowPreset, FlowStatus, FlowTransition, FlowVersion
@@ -73,6 +74,8 @@ __all__ = [
     "ChecklistItem",
     "Task",
     "TaskArtifact",
+    "TaskAttachment",
+    "TaskAttachmentVersion",
     "TaskAssignee",
     "TaskBranch",
     "TaskComment",

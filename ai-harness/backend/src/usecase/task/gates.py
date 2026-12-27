@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlalchemy as sa
 from domain.transition.engine import ChecklistState, GateData
-from repository.models import Checklist, ChecklistItem, Task, TaskArtifact, TaskRelation, TaskType
+from repository.models import Checklist, ChecklistItem, Task, TaskArtifact, TaskType
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from usecase.journal.checklist_rules import OPEN_STATUSES
@@ -42,18 +42,11 @@ async def load_gate_data(session: AsyncSession, task: Task) -> GateData:
     for kind in kinds:
         checklists.setdefault(kind, ChecklistState(exists=True))
 
-    # жёсткие связи: каноническая запись (this blocked_by other) — other не закрыт
-    blockers = (
-        await session.execute(
-            sa.select(Task.code, Task.title)
-            .join(TaskRelation, TaskRelation.to_task == Task.id)
-            .where(
-                TaskRelation.from_task == task.id,
-                TaskRelation.kind == "blocked_by",
-                Task.status_key.notin_(("done", "canceled")),
-            )
-        )
-    ).all()
+    # жёсткие связи: каноническая запись (this blocked_by other); у детей одной
+    # истории связь снимает вливание предшественника (FNR-22 4.2.3)
+    from usecase.task.blockers import open_blockers
+
+    blockers = await open_blockers(session, task)
 
     # артефакты этапов: какие kind уже записаны (гейт cond_artifact, engine.py)
     artifact_kinds = (
@@ -106,6 +99,11 @@ async def load_gate_data(session: AsyncSession, task: Task) -> GateData:
     failed_checks, mismatched, open_unknowns, unknown_samples = await load_oracle_gate_data(
         session, task
     )
+    protected_deletions: tuple[str, ...] = ()
+    if tkey == "story" and task.status_key not in ("done", "canceled"):
+        from usecase.task.protected_gate import story_protected_deletions
+
+        protected_deletions = await story_protected_deletions(session, task)
 
     # FNR-21 FR-3.3: политика строгости гейта claims (strict | auto | warn | off).
     # По умолчанию strict (совместимость); auto = strict только для analyse_task.
@@ -124,7 +122,7 @@ async def load_gate_data(session: AsyncSession, task: Task) -> GateData:
 
     return GateData(
         checklists=checklists,
-        open_blockers=tuple((code, title) for code, title in blockers),
+        open_blockers=tuple((b.code, b.title, b.reason) for b in blockers),
         artifacts={k: True for k in artifact_kinds},
         psi_failed=psi_failed,
         plan_stale=plan_stale,
@@ -133,6 +131,19 @@ async def load_gate_data(session: AsyncSession, task: Task) -> GateData:
         claims_enforced=claims_enforced,
         open_unknowns=open_unknowns,
         unknown_samples=unknown_samples,
+        protected_deletions=protected_deletions,
+    )
+
+
+def _own_batch():
+    """Пачки предварительного слияния (FNR-22 4.2.5) — проверка вливания
+    ребёнка, а не состояния самой истории: гейты истории их не читают."""
+    from repository.models import TaskCheck
+
+    from usecase.story.story_pack import PREMERGE_PREFIX
+
+    return sa.or_(
+        TaskCheck.batch_label.is_(None), ~TaskCheck.batch_label.startswith(PREMERGE_PREFIX)
     )
 
 
@@ -149,7 +160,7 @@ async def load_oracle_gate_data(
     latest_batch = (
         await session.execute(
             sa.select(TaskCheck.batch_id)
-            .where(TaskCheck.task_id == task.id)
+            .where(TaskCheck.task_id == task.id, _own_batch())
             .order_by(TaskCheck.created_at.desc())
             .limit(1)
         )
@@ -233,7 +244,7 @@ async def latest_batch_verdict(
     latest = (
         await session.execute(
             sa.select(TaskCheck.batch_id)
-            .where(TaskCheck.task_id == task_id)
+            .where(TaskCheck.task_id == task_id, _own_batch())
             .order_by(TaskCheck.created_at.desc())
             .limit(1)
         )
@@ -261,7 +272,7 @@ async def latest_explicit_failures(session: AsyncSession, task_id) -> list[str]:
     latest = (
         await session.execute(
             sa.select(TaskCheck.batch_id)
-            .where(TaskCheck.task_id == task_id)
+            .where(TaskCheck.task_id == task_id, _own_batch())
             .order_by(TaskCheck.created_at.desc())
             .limit(1)
         )

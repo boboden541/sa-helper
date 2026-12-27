@@ -26,6 +26,7 @@ from pathlib import Path
 
 from daemon.runner.harness_tools import COMMAND_POLICY_NOTE, attach_harness, harness_tools_note
 from daemon.runner.migration_tools import apply_migration_outcome
+from daemon.runner.tool_log import _short_input, _tool_input_for_log  # noqa: F401
 from daemon.runner.tools_link import (
     _link_agent_dir,
     link_tools_for_cwd,
@@ -125,6 +126,8 @@ class RunRequest:
     # тексты отказов submit_report (предохранитель AH-374): та же ошибка дважды —
     # резервный JSON-канал вместо кругов формы
     submit_errors: list[str] = field(default_factory=list)
+    # охрана путей (FNR-22 4.2.4/4.3.1): каталоги приёмки и вложений; None — выкл.
+    path_guard: dict | None = None
 
     async def emit(self, kind: str, text: str | None = None, data: dict | None = None) -> None:
         if self.on_event is None:
@@ -699,52 +702,6 @@ def _accumulate_usage(message, acc: dict) -> None:
     acc["total"] = acc["input"] + acc["output"] + acc["cache"]
     if (raw_in or raw_cache) and not hasattr(message, "num_turns"):
         acc["last_context"] = raw_in + raw_cache
-
-
-def _short_input(inp, n: int = 400) -> dict | None:
-    """Краткая форма аргументов инструмента для лога (без сырья целиком)."""
-    if isinstance(inp, dict):
-        return {k: _tail(str(v), 200) for k, v in list(inp.items())[:6]}
-    if inp is None:
-        return None
-    return {"raw": _tail(str(inp), n)}
-
-
-def _tool_input_for_log(tool_name: str, inp) -> dict | None:
-    """Структурированные аргументы инструмента для красивого рендера в RunLogPanel
-    (FNR-21 FR-8.2): сохраняет команду Bash и строки diff для Edit/Write с
-    безопасным лимитом размера."""
-    if not isinstance(inp, dict):
-        return _short_input(inp)
-    if tool_name == "Bash":
-        out = {}
-        if "command" in inp:
-            out["command"] = _tail(str(inp["command"]), 1500)
-        if "description" in inp:
-            out["description"] = str(inp["description"])[:300]
-        return out or _short_input(inp)
-    if tool_name == "Edit":
-        out = {}
-        for k, lim in (
-            ("file_path", 400),
-            ("old_string", 3000),
-            ("new_string", 3000),
-        ):
-            if k in inp:
-                val = str(inp[k])
-                out[k] = val if len(val) <= lim else val[:lim] + "\n…[сокращено]"
-        if "replace_all" in inp:
-            out["replace_all"] = bool(inp["replace_all"])
-        return out or _short_input(inp)
-    if tool_name == "Write":
-        out = {}
-        if "file_path" in inp:
-            out["file_path"] = str(inp["file_path"])[:400]
-        if "content" in inp:
-            val = str(inp["content"])
-            out["content"] = val if len(val) <= 3000 else val[:3000] + "\n…[сокращено]"
-        return out or _short_input(inp)
-    return {k: _tail(str(v), 300) for k, v in list(inp.items())[:6]}
 
 
 def _is_missing_session_error(err: Exception) -> bool:

@@ -26,6 +26,9 @@ if TYPE_CHECKING:
 CHILD_ACTIVE = frozenset({"in_progress", "in_review", "in_testing"})
 CHILD_CLOSED = frozenset({"done", "canceled"})
 CHILD_BLOCKED = frozenset({"blocked"})
+# blocked_rule ручной блокировки человеком: автоправила из blocked её не снимают
+# (FNR-22 4.2.3 п.4 — блокировка AH-384 снята M1 через 44 мс, 26.12.2026)
+MANUAL_BLOCK = "MANUAL"
 
 
 @dataclass(frozen=True)
@@ -88,6 +91,27 @@ async def children_all_blocked(session, task, ctx) -> bool:
 async def blocked_by_children(session, task, ctx) -> bool:
     # инцидент VITRINA-1: из blocked поднимается только «детский» блокер
     return ctx.blocked_rule == "M5"
+
+
+@predicate(
+    "blocked_by_conveyor",
+    "история заблокирована конвейером, а не человеком",
+    uses=("blocked_rule",),
+)
+async def blocked_by_conveyor(session, task, ctx) -> bool:
+    return ctx.blocked_rule != MANUAL_BLOCK
+
+
+@predicate(
+    "story_acceptance_green",
+    "последняя пачка пакета приёмки на ветке истории зелёная (нет пакета — как раньше)",
+    uses=("story_pack",),
+)
+async def story_acceptance_green(session, task, ctx) -> bool:
+    # FNR-22 4.2.5 п. 5: неизвестность зелёной не считается; пачка-заглушка
+    # «исполняется» — тоже не зелёная; истории без пакета (до FNR-22) — п. 7
+    pack = getattr(ctx, "story_pack", "absent") or "absent"
+    return pack == "absent" or pack.startswith("green:")
 
 
 @predicate("story_in_progress", "история находится в работе", uses=("story_status",))

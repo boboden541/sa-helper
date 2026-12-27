@@ -91,14 +91,18 @@ def harness_tools_note(req: RunRequest) -> str:
     if req.create_tasks is not None:
         lines.append(
             "- mcp__harness__create_tasks — создать подзадачи истории по ходу работы "
-            "(список {title, description_md, priority, type_key, tags, depends_on}); "
+            "(список {title, description_md, priority, type_key, tags, depends_on, "
+            "file_scope}); всех детей — одним вызовом; "
             "демон вернёт коды. description_md — ПОЛНАЯ постановка по шаблону "
             "decomposer-methodology (разделы: как сейчас/как будет, что сделать, "
             "контракты, эталон интерфейса для ui, затрагиваемые компоненты, критерии "
             "приёмки, границы) — неполная вернётся в failed с перечнем недостающего. "
             "tags: обязателен контур ui|backend|db (+ needs_e2e для e2e в AC). "
             "depends_on: заголовки соседей этого вызова или коды задач — демон заведёт "
-            "связь «заблокирована до», и автостарт подождёт."
+            "связь «заблокирована до», и автостарт подождёт. file_scope: шаблоны путей, "
+            "которые задача меняет (обязателен). Первый ребёнок — «Проверки приёмки» с тегом "
+            "acceptance; каждый критерий истории — «AC истории N» у ребёнка или «уровень "
+            "истории» в плане."
         )
     lines.append(
         "- mcp__harness__verify_claims — ПРОВЕРЬ доказательства (claims) этим "
@@ -736,9 +740,9 @@ def attach_harness(sdk, req: RunRequest, options, fields: set[str]) -> None:
             or int(getattr(req, "read_output_max_chars", 0) or 0)
         )
     )
-    if (
-        not policy_active and not req.soft_turns and stop_cb is None and not truncator_active
-    ) or "hooks" not in fields:
+    guarded = bool(getattr(req, "path_guard", None))  # FNR-22 4.2.4: охрана путей
+    hooked = policy_active or req.soft_turns or stop_cb is not None or truncator_active
+    if not (hooked or guarded) or "hooks" not in fields:
         return  # без канала остановки, политики, лимита ходов и обрезки хуки не крепятся
     matcher_cls = getattr(sdk, "HookMatcher", None)
     if matcher_cls is None:
@@ -775,6 +779,10 @@ def attach_harness(sdk, req: RunRequest, options, fields: set[str]) -> None:
         guard = read_guard_hook(req, req.read_full_max_lines)
         additions.append(matcher_cls(matcher="Read", hooks=[guard], timeout=15))
         additions.append(matcher_cls(matcher="Bash", hooks=[guard], timeout=15))
+    if guarded:
+        from daemon.runner.path_guard import guard_matcher
+
+        additions.append(guard_matcher(matcher_cls, req))
     existing["PreToolUse"] = additions + list(existing.get("PreToolUse", []))
     if truncator_active:
         # FNR-21 FR-8.1: PostToolUse-трейнкатор (Bash/MCP лимит и Read — свои);

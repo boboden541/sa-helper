@@ -154,11 +154,22 @@ async def build_context_md(session: AsyncSession, task: Task, light: bool = Fals
             "Handoff ниже) и открытых пунктов чеклиста — код, ветка и коммиты "
             "уже в worktree; репозиторий заново не сканируй.",
         )
+    # FNR-22 4.2.2: правила истории дословно — сразу после постановки ребёнка;
+    # 4.6.2/4.6.4/4.6.5: охват файлов, правки вне охвата, зона чужой истории
+    from usecase.task.scope_bundle import scope_block
+    from usecase.task.story_rules_block import story_rules_block
+
+    parts += [b for b in (await story_rules_block(session, task),) if b]
+    parts += [b for b in (await scope_block(session, task, type_key),) if b]
     # СТ FNR-22 4.1.2: остановленное вливание — и в лёгком старте (это поручение)
     from usecase.task.merge_guard_note import stopped_merge_block
 
     if stopped := await stopped_merge_block(session, task):
         parts.append(stopped)
+    from usecase.attachment.context import attachments_block  # FNR-22 4.3.1 п.7
+
+    if att_block := await attachments_block(session, task):
+        parts.append(att_block)
 
     # здоровье psi-плана: сравнение версий эталона и заверки плана —
     # вычисляемый факт, агент обязан увидеть дрейф (решение владельца 03.11.2026)

@@ -19,3 +19,6 @@ class MirrorCtx:
     manager_review_version: int | None = None
     manager_latest: int | None = None
     story_kind: str | None = None  # ключ типа задачи (story | common_task | …)
+    # FNR-22 4.2.5: состояние пакета приёмки истории — absent | green:<пачка> |
+    # red:<пачка> | pending:<пачка> (usecase.story.story_pack.story_pack_state)
+    story_pack: str = "absent"

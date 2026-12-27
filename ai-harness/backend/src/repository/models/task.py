@@ -98,6 +98,9 @@ class Task(Base):
     # проверок с явным провалом; порог — daemon.check_fail_limit; зелёная
     # пачка и снятие блокировки человеком обнуляют
     check_fail_streak: Mapped[int] = mapped_column(SmallInteger, default=0, server_default="0")
+    # охват файлов (FNR-22 4.6.2): шаблоны путей, которые задача будет менять;
+    # у истории — её зона (4.6.4)
+    file_scope: Mapped[list | None] = mapped_column(JSONB)
 
 
 class Checklist(Base):

@@ -34,6 +34,18 @@ class CreateTaskInput:
     )
     # Модерация состоялась в чате Eve (ФТ-ah-19, третье исключение); проставляет только контур Eve
     eve_confirmed: bool = False
+    # охват файлов (FNR-22 4.6.2): шаблоны путей; у истории — её зона (4.6.4)
+    file_scope: list[str] | None = None
+
+
+def _validate_scope(raw) -> list[str] | None:
+    """Охват файлов: шаблоны от корня репозитория; ошибка — DomainError (400)."""
+    from domain.model.story_rules import normalize_scope
+
+    scope, problems = normalize_scope(raw)
+    if problems:
+        raise DomainError("; ".join(problems), field="fileScope")
+    return scope or None
 
 
 @dataclass
@@ -130,6 +142,7 @@ async def create_task(session: AsyncSession, actor: User, data: CreateTaskInput)
         story_id=story.id if story else None,
         psi_path=(data.psi_path or None) if data.type_key == "story" else None,
         repo_path=await _validate_repo_path(project, data.repo_path),
+        file_scope=_validate_scope(data.file_scope),
         author_id=actor.id,
     )
     session.add(task)

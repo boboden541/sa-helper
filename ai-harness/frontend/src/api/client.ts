@@ -39,8 +39,52 @@ export interface TaskCheck {
   claims: { title?: string; passed?: boolean; detail?: string }[]
   detail: string | null
   durationMs: number | null
+  artifacts?: CheckArtifacts | null
   createdAt: string
 }
+
+// FNR-22 4.3.2 / 4.3.3: отчёт визуальной сверки и дизайн-ревью (task_check.artifacts);
+// пути файлов — относительно корня проекта, файл отдаёт checkArtifactUrl
+export interface VisualStyleDiff { prop: string; ref: string; svc: string }
+export interface VisualScenario {
+  id: string
+  title?: string | null
+  theme: string
+  width: number
+  pass: boolean
+  pixelRatio: number
+  pixelApplied: boolean
+  classRatio?: number | null
+  elements?: number
+  missing: string[]
+  mismatches: { element: string; diffs: VisualStyleDiff[] }[]
+  notes?: string[]
+  images: { ref?: string; svc?: string; diff?: string }
+}
+export interface DesignDifference {
+  screen: string
+  place: string
+  reference: string
+  service: string
+  verdict: 'violation' | 'allowed'
+  ref?: string | null
+  note?: string
+}
+export interface CheckArtifacts {
+  kind?: 'visual' | 'design_review'
+  state?: string            // done | unknown | not_connected | error
+  report?: string
+  pixelThreshold?: number
+  pixelApplied?: boolean
+  total?: number
+  failed?: number
+  scenarios?: VisualScenario[]
+  differences?: DesignDifference[]
+  allowed?: { id: string; text: string; source: string }[]
+}
+
+export const checkArtifactUrl = (code: string, checkId: string, path: string) =>
+  `/api/v1/tasks/${encodeURIComponent(code)}/checks/${encodeURIComponent(checkId)}/artifact?path=${encodeURIComponent(path)}`
 
 export interface TaskClaim {
   id: string
@@ -65,6 +109,7 @@ export interface TaskCard {
   psiPath?: string | null
   repoPath?: string | null
   dossierPath?: string | null
+  fileScope?: string[] | null
   repoUrl?: string | null
   branch?: string | null
   branchParent?: string | null
@@ -88,6 +133,8 @@ export interface TaskCard {
   checks?: TaskCheck[]
   claims?: TaskClaim[]
   allowedCommands?: string[]
+  // FNR-22 UI 5.4: остановленное вливание (удаляет работу соседа / ломает проверки истории)
+  stoppedMerge?: string | null
 }
 
 export interface GateInfo { allowed: string[]; denied: { to: string; reason: string }[] }
@@ -151,6 +198,18 @@ export interface ProjectInfo {
   pathStatus?: string | null     // ok | missing | readonly | unknown
   pathDetail?: string | null
   commandPolicyMode?: string     // '' | auto | interactive | enforce | off
+}
+
+// Паспорт проверки проекта (FNR-22 4.2.1, UI 5.3): GET /api/v1/projects/passports
+export interface ProjectPassport {
+  state: 'filled' | 'missing' | 'error'
+  reason?: string
+  start?: string
+  auth?: string
+  seed?: string | null
+  urls?: Record<string, string>
+  viewports?: number[]
+  themes?: string[]
 }
 
 // Живое состояние проекта: раздел projects потока /api/v1/activity/stream (AH-295)
@@ -424,6 +483,7 @@ export const api = {
       alerts: { code: string; message: string }[];
     }>(`/api/v1/pipeline-health?hours=${hours}`),
   projects: () => request<ProjectInfo[]>('/api/v1/projects'),
+  projectPassports: () => request<Record<string, ProjectPassport>>('/api/v1/projects/passports'),
   // предпросмотр удаления — только чтение (СТ FNR_17 §4.7.2); ошибки —
   // двухслойный request(): err.message + err.status
   deletePreview: (id: string) =>

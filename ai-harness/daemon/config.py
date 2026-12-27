@@ -153,6 +153,16 @@ _DEFAULTS = {
     # шаблоны fnmatch через запятую/перевод строки
     "daemon.merge_guard_max_lines": "10",
     "daemon.merge_guard_exclude": "",
+    # СТ FNR-22 4.6.6: защищённые пути — их удаление останавливает вливание
+    # задачи в историю и переход истории в «Готово» (off — выключено)
+    "merge.protected_paths": ".claude/**",
+    # СТ FNR-22 4.6.3: файл-магнит — длиннее порога строк (маски файлов ниже),
+    # за окно дней его меняли ≥ N задач; пересчёт раз в сутки. Ключ с суффиксом
+    # .<МНЕМОНИКА> (merge.magnet_lines.AH) перекрывает общий для проекта
+    "merge.magnet_lines": "600",
+    "merge.magnet_globs": "*.css,*.scss,*.less,*.tsx,*.jsx",
+    "merge.magnet_window_days": "14",
+    "merge.magnet_min_tasks": "2",
     # глобальная папка инструментов (одна на все проекты) — приоритет ниже,
     # чем свой agent_dir агента; ключ пишет backend (usecase/settings/tools.py)
     "agents.tools_dir": "",

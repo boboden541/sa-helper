@@ -17,6 +17,11 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from infrastructure.git.protected_paths import (
+    DEFAULT_PROTECTED,
+    check_protected_deletions,
+    parse_patterns,
+)
 from infrastructure.git.worktree import _GIT_FLAGS, _GIT_TIMEOUT, GitError, MergeConflict
 
 # служебные и генерируемые файлы: их «удаление» — шум перегенерации, а не потеря работы
@@ -62,10 +67,27 @@ class MergeGuardConfig:
     max_sibling_lines: int = 10
     extra_exclude: tuple[str, ...] = ()
     sibling_codes: frozenset[str] | None = None
+    # СТ FNR-22 4.6.6: защищённые пути (merge.protected_paths) и задуманные
+    # удаления из строк постановки «Удаляет: <путь>»
+    protected_paths: tuple[str, ...] = DEFAULT_PROTECTED
+    allowed_deletions: tuple[str, ...] = ()
+    # FNR-22 4.2.4: пути, которые вливаемая задача менять не может (каталог
+    # приёмки своей истории); frozen_same_as — ссылка (база у задачи догона),
+    # совпадение с которой правкой не считается
+    frozen_paths: tuple[str, ...] = ()
+    frozen_same_as: str | None = None
+    # FNR-22 4.6.1: задача догона — удаление защищённого файла, которого нет и
+    # в базе (ссылка), пришло из базы и нарушением не считается
+    base_deletions_ref: str | None = None
 
     @classmethod
     def from_settings(
-        cls, max_lines: str | None, exclude: str | None, sibling_codes=None
+        cls,
+        max_lines: str | None,
+        exclude: str | None,
+        sibling_codes=None,
+        protected: str | None = None,
+        allowed: tuple[str, ...] = (),
     ) -> MergeGuardConfig:
         raw = str(max_lines or "").strip().lower()
         enabled = raw not in ("off", "false", "no")
@@ -75,7 +97,7 @@ class MergeGuardConfig:
             limit = 10
         extra = tuple(p.strip() for p in re.split(r"[,\n]", exclude or "") if p.strip())
         codes = frozenset(c.upper() for c in sibling_codes) if sibling_codes is not None else None
-        return cls(enabled, limit, extra, codes)
+        return cls(enabled, limit, extra, codes, parse_patterns(protected), tuple(allowed))
 
 
 @dataclass
@@ -371,10 +393,13 @@ async def check_sibling_work_loss(
     cfg: MergeGuardConfig | None,
     keep_paths: list[str] | None = None,
 ) -> None:
-    """Шаг вливания: нарушение → SiblingWorkLoss; предсказание не удалось → GitError."""
-    violations = await find_sibling_work_loss(
-        root, branch, target, cfg or MergeGuardConfig(), keep_paths
+    """Шаг вливания: удаление защищённых файлов → ProtectedPathDeletion (4.6.6);
+    нарушение → SiblingWorkLoss; предсказание не удалось → GitError."""
+    cfg = cfg or MergeGuardConfig()
+    await check_protected_deletions(
+        root, branch, target, cfg.protected_paths, cfg.allowed_deletions, cfg.base_deletions_ref
     )
+    violations = await find_sibling_work_loss(root, branch, target, cfg, keep_paths)
     if violations:
         raise SiblingWorkLoss(
             f"Вливание остановлено: {branch} удаляет сданную работу соседних задач истории "

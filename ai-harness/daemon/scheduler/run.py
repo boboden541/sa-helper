@@ -193,6 +193,9 @@ class RunMixin:
                         },
                     )
                 ).first()
+                from usecase.attachment.refresh import refresh_for_run  # FNR-22 4.3.1 п.5
+
+                await refresh_for_run(self._maker, task.id)
                 base_ctx = await self._context_md(session, task, light=bool(mig_prev))
                 if mig_prev:
                     diff_stat = await git_diff_stat_summary(
@@ -255,17 +258,9 @@ class RunMixin:
                     if denied_block:
                         base_ctx = base_ctx + "\n\n" + denied_block
                 if sync_conflict:
-                    base_ctx += (
-                        "\n\n## Синхронизация ветки с родительской — конфликт (важно)\n"
-                        f"Перед прогоном демон не смог слить «{parent_branch}» в ветку "
-                        f"задачи — конфликт в файлах: "
-                        f"{', '.join(sync_conflict) or '(список недоступен)'}.\n"
-                        "Разреши конфликт сам и продолжай работу этапа на объединённом "
-                        "коде (незакоммиченные правки этих файлов — сначала коммит): "
-                        f"`git merge {parent_branch}`, устрани маркеры `<<<<<<<` "
-                        "(ЧУЖИЕ секции не выбрасывай — объединяй обе стороны), `git add`, "
-                        "`git commit` с осмысленным сообщением."
-                    )
+                    from daemon.scheduler.base_sync import sync_conflict_section
+
+                    base_ctx += sync_conflict_section(parent_branch, sync_conflict)
 
                 # handoff следующего прогона (СТ FNR_17 §4.3.4): последний
                 # закрытый прогон — обрыв ЭТОГО ЖЕ агента на том же статусе
@@ -294,6 +289,7 @@ class RunMixin:
                         )
                 # FNR-21 FR-2: умный --resume с коротким дельта-промтом для отказов
                 # гейта, no_report, ранних обрывов и свежего возврата на доработку
+                from daemon.scheduler.acceptance_checks import run_path_guard
                 from daemon.scheduler.live_tools import (
                     checklist_sync_factory,
                     default_checklist_kind,
@@ -405,6 +401,7 @@ class RunMixin:
                     # имена — для скилл-первого запуска: первый скилл вызовом
                     req_kwargs["skills"] = tuple(skill_names)
                 req = RunRequest(**req_kwargs)
+                req.path_guard = await run_path_guard(session, task)  # FNR-22 4.2.4/4.3.1
                 # внешние оракулы и диалог (0021): инструменты прогона и политика команд
                 run_cwd = str(worktree) if worktree else (host_to_container(root) if root else None)
                 req.ask_person = self._ask_person_factory(task, agent_id, run_id, cfg)
