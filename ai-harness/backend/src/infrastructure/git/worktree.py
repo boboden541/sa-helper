@@ -381,6 +381,9 @@ async def _merge_locked(
     from infrastructure.git.merge_guard import check_sibling_work_loss
 
     await check_sibling_work_loss(root, branch, target_branch, guard, keep_paths)
+    from infrastructure.git.frozen_paths import check_frozen_paths  # FNR-22 4.2.4
+
+    await check_frozen_paths(root, branch, target_branch, guard)
     # отмена тоже без ссылки: иначе abort пишет .claude/* в живую папку инструментов
     async with _tools_link_detached(target_wt):
         merge_commit, replayed = await _merge_or_conflict(branch, target_branch, target_wt)

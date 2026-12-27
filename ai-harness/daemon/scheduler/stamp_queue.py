@@ -77,7 +77,11 @@ class StampQueueMixin:
                     await self._merge_before_done(session, task)
                 except MergeConflict as conflict:
                     await self._return_on_conflict(
-                        session, task, conflict.files, getattr(conflict, "violations", None)
+                        session,
+                        task,
+                        conflict.files,
+                        getattr(conflict, "violations", None),
+                        note=getattr(conflict, "note", None),
                     )
                     continue
                 except GitError:
@@ -133,7 +137,11 @@ class StampQueueMixin:
             # каждый тик его не разрешит; задача возвращается разработчику с
             # перечнем файлов (работа ревью/теста сохранена — прицельный круг)
             return await self._return_on_conflict(
-                session, task, conflict.files, getattr(conflict, "violations", None)
+                session,
+                task,
+                conflict.files,
+                getattr(conflict, "violations", None),
+                note=getattr(conflict, "note", None),
             )
         except GitError as err:
             # одно уведомление на эпизод ожидания: закрытое человеком не
@@ -179,7 +187,7 @@ class StampQueueMixin:
         return 1
 
     async def _return_on_conflict(
-        self, session: AsyncSession, task, files: list[str], violations=None
+        self, session: AsyncSession, task, files: list[str], violations=None, note=None
     ) -> int:
         """Конфликт вливания → задача обратно в работу разработчику с точным
         поручением; уведомление очереди снимается (ждать нечего). violations —
@@ -195,6 +203,11 @@ class StampQueueMixin:
         agent = await self._assigned_agent(session, task)
         if violations:
             comment = await self._note_sibling_loss(session, task, agent, violations)
+            rule = "MERGE_GUARD"
+        elif note:  # FNR-22: готовый текст остановки (замороженные пути и т. п.)
+            from daemon.scheduler.merge_stop_note import note_merge_stop
+
+            comment = await note_merge_stop(session, task, agent, note)
             rule = "MERGE_GUARD"
         else:
             comment = (

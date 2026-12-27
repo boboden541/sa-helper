@@ -736,9 +736,9 @@ def attach_harness(sdk, req: RunRequest, options, fields: set[str]) -> None:
             or int(getattr(req, "read_output_max_chars", 0) or 0)
         )
     )
-    if (
-        not policy_active and not req.soft_turns and stop_cb is None and not truncator_active
-    ) or "hooks" not in fields:
+    guarded = bool(getattr(req, "path_guard", None))  # FNR-22 4.2.4: охрана путей
+    hooked = policy_active or req.soft_turns or stop_cb is not None or truncator_active
+    if not (hooked or guarded) or "hooks" not in fields:
         return  # без канала остановки, политики, лимита ходов и обрезки хуки не крепятся
     matcher_cls = getattr(sdk, "HookMatcher", None)
     if matcher_cls is None:
@@ -775,6 +775,10 @@ def attach_harness(sdk, req: RunRequest, options, fields: set[str]) -> None:
         guard = read_guard_hook(req, req.read_full_max_lines)
         additions.append(matcher_cls(matcher="Read", hooks=[guard], timeout=15))
         additions.append(matcher_cls(matcher="Bash", hooks=[guard], timeout=15))
+    if guarded:
+        from daemon.runner.path_guard import guard_matcher
+
+        additions.append(guard_matcher(matcher_cls, req))
     existing["PreToolUse"] = additions + list(existing.get("PreToolUse", []))
     if truncator_active:
         # FNR-21 FR-8.1: PostToolUse-трейнкатор (Bash/MCP лимит и Read — свои);

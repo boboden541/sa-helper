@@ -313,6 +313,11 @@ class VerificationMixin:
 
                 async with maker() as s:
                     outcomes = await carried_outcomes(s, task.id, plan.reuse) + outcomes
+            from daemon.scheduler.acceptance_checks import add_story_acceptance  # FNR-22 4.2.4
+
+            outcomes, reused = await add_story_acceptance(
+                maker, task, cwd, status_key, kind, has_gate, cfg, outcomes, plan, reused
+            )
             fp = await worktree_fingerprint(Path(cwd) if cwd else None)
             async with maker() as s:
                 fresh = (
@@ -681,6 +686,11 @@ class VerificationMixin:
                 cfg,
                 has_gate,
                 base_branch=base_branch,
+            )
+            from daemon.scheduler.acceptance_checks import story_acceptance_outcomes
+
+            outcomes += await story_acceptance_outcomes(
+                maker, task, cwd, status_key, status_kind, has_gate, cfg, force=True
             )
             async with maker() as s:
                 rows = await self._record_checks(s, task.id, run_id, outcomes, origin="agent")

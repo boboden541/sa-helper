@@ -294,6 +294,7 @@ class RunMixin:
                         )
                 # FNR-21 FR-2: умный --resume с коротким дельта-промтом для отказов
                 # гейта, no_report, ранних обрывов и свежего возврата на доработку
+                from daemon.scheduler.acceptance_checks import run_path_guard
                 from daemon.scheduler.live_tools import (
                     checklist_sync_factory,
                     default_checklist_kind,
@@ -405,6 +406,7 @@ class RunMixin:
                     # имена — для скилл-первого запуска: первый скилл вызовом
                     req_kwargs["skills"] = tuple(skill_names)
                 req = RunRequest(**req_kwargs)
+                req.path_guard = await run_path_guard(session, task)  # FNR-22 4.2.4/4.3.1
                 # внешние оракулы и диалог (0021): инструменты прогона и политика команд
                 run_cwd = str(worktree) if worktree else (host_to_container(root) if root else None)
                 req.ask_person = self._ask_person_factory(task, agent_id, run_id, cfg)

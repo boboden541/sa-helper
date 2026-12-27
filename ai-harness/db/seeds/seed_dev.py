@@ -41,6 +41,11 @@ PRESET_AGENTS = [
         "Разработчик",
         "ведёт TDD-разработку в ветке задачи task/<код>, ведёт чеклист, пишет отчёт",
     ),
+    (
+        "Подготовщик приёмки",
+        "до старта разработки превращает критерии приёмки истории в исполняемые "
+        "проверки (.harness/acceptance/<код истории>/); ведёт задачи с тегом acceptance",
+    ),
     ("Ревьюер-подготовщик", "готовит smart-чеклист ревьюера на статусе «Готово к ревью»"),
     ("Ревьюер", "составляет чеклист ревьюера, проверяет диф и отчёт, пишет отчёт о ревью"),
     (
@@ -89,6 +94,8 @@ PRESET_AGENTS = [
 AGENT_SKILLS = {
     "Планировщик": ["decomposer-methodology"],
     "Разработчик": ["developer-methodology"],
+    # FNR-22 4.2.4: проверки приёмки готовит не исполнитель детей истории
+    "Подготовщик приёмки": ["acceptance-preparation"],
     "Ревьюер-подготовщик": ["review-preparation"],
     "Ревьюер": ["reviewer-methodology"],
     "Ревьюер-критик": ["reviewer-critic-methodology"],
@@ -118,6 +125,8 @@ DEFAULT_MATRIX = {
     ],
     "common_task": [
         ("in_progress", "Разработчик", "replacement"),
+        # задачу с тегом acceptance ведёт только он (daemon/scheduler/acceptance_routing.py)
+        ("in_progress", "Подготовщик приёмки", "replacement"),
         ("in_review", "Ревьюер", "parallel"),
         ("in_review", "Ревьюер-критик", "parallel"),
         ("in_testing", "Тестировщик", "replacement"),
