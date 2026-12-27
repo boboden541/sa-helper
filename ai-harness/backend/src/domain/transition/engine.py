@@ -31,6 +31,7 @@ ARTIFACT_MISSING = "artifact_missing"
 CHECK_FAILED = "check_failed"  # программные проверки (сборка/тесты) не пройдены
 EVIDENCE_MISMATCH = "evidence_mismatch"  # ссылки-доказательства не резолвятся
 UNKNOWNS_OPEN = "unknowns_open"  # открытые неизвестности высокой важности
+PROTECTED_DELETED = "protected_deleted"  # ветка истории удаляет защищённые файлы
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,9 @@ class GateData:
     # (число без записей нельзя было закрыть: полный текст для хэша агент
     # не видел, и «открытых: 3» висели вечно через 5 прогонов)
     unknown_samples: tuple[str, ...] = ()
+    # СТ FNR-22 4.6.6 п.4: защищённые файлы (.claude/**), которые ветка истории
+    # удаляет относительно базы — переход в «Готово» (готовность к PR) закрыт
+    protected_deletions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -192,6 +196,16 @@ def check_edge(
             False,
             f"прогон ПСИ не пройден полностью: {gates.psi_failed} пунктов «не пройден»",
             code=PSI_FAILED,
+        )
+    if target == "done" and gates.protected_deletions:
+        files = gates.protected_deletions
+        shown = ", ".join(files[:5]) + (f" (и ещё {len(files) - 5})" if len(files) > 5 else "")
+        return Decision(
+            False,
+            "ветка истории удаляет относительно базы защищённые файлы правил агентов: "
+            f"{shown} — верни их из базы (git checkout <база> -- <путь>) или укажи "
+            "задуманное удаление строкой «Удаляет: <путь>» в постановке",
+            code=PROTECTED_DELETED,
         )
 
     # --- внешние оракулы: работу агента проверяет программа, не его отчёт ---

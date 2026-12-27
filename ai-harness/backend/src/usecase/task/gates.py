@@ -106,6 +106,11 @@ async def load_gate_data(session: AsyncSession, task: Task) -> GateData:
     failed_checks, mismatched, open_unknowns, unknown_samples = await load_oracle_gate_data(
         session, task
     )
+    protected_deletions: tuple[str, ...] = ()
+    if tkey == "story" and task.status_key not in ("done", "canceled"):
+        from usecase.task.protected_gate import story_protected_deletions
+
+        protected_deletions = await story_protected_deletions(session, task)
 
     # FNR-21 FR-3.3: политика строгости гейта claims (strict | auto | warn | off).
     # По умолчанию strict (совместимость); auto = strict только для analyse_task.
@@ -133,6 +138,7 @@ async def load_gate_data(session: AsyncSession, task: Task) -> GateData:
         claims_enforced=claims_enforced,
         open_unknowns=open_unknowns,
         unknown_samples=unknown_samples,
+        protected_deletions=protected_deletions,
     )
 
 

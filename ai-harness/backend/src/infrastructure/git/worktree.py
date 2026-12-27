@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -115,7 +116,25 @@ async def ensure_task_worktree(
         return await _ensure_worktree_locked(root, wt, branch, base_branch)
 
 
+async def enable_rerere(root: Path) -> None:
+    """СТ FNR-22 4.6.7: запоминание решений конфликтов — в общем config
+    репозитория (решения в общем rr-cache видны всем рабочим копиям, коммит
+    агента записывает решение). Запись только при отсутствии: config.lock
+    лишний раз не берётся. Сбой не критичен — слияние работает и без него."""
+    try:
+        current = await _git(["config", "--get", "rerere.enabled"], cwd=root)
+    except GitError:
+        current = ""
+    if current.strip().lower() == "true":
+        return
+    try:
+        await _git(["config", "rerere.enabled", "true"], cwd=root)
+    except GitError:
+        log.warning("rerere.enabled не выставлен в %s", root, exc_info=True)
+
+
 async def _ensure_worktree_locked(root: Path, wt: Path, branch: str, base_branch: str) -> Path:
+    await enable_rerere(root)
     if wt.exists() and (wt / ".git").exists():
         exclude_link_patterns(wt, ["node_modules", ".claude"])
         return wt
@@ -364,11 +383,12 @@ async def _merge_locked(
     await check_sibling_work_loss(root, branch, target_branch, guard, keep_paths)
     # отмена тоже без ссылки: иначе abort пишет .claude/* в живую папку инструментов
     async with _tools_link_detached(target_wt):
-        merge_commit = await _merge_or_conflict(branch, target_branch, target_wt)
+        merge_commit, replayed = await _merge_or_conflict(branch, target_branch, target_wt)
     return {
         "head_commit": head_commit.strip() if head_commit else None,
         "merge_commit": merge_commit.strip() if merge_commit else None,
         "diff_stats": {"stat": diff_stat.strip()} if diff_stat.strip() else None,
+        "rerere": replayed,
     }
 
 
@@ -423,14 +443,45 @@ async def _git_env(args: list[str], cwd: Path, env: dict[str, str]) -> str:
     return out.decode(errors="replace").strip()
 
 
-async def _merge_or_conflict(branch: str, target_branch: str, target_wt: Path) -> str:
+_RERERE = ["-c", "rerere.enabled=true", "-c", "rerere.autoupdate=true"]
+_RERERE_LINE = re.compile(r"^(?:Staged|Resolved) '(.+)' using previous resolution", re.MULTILINE)
+
+
+async def _finish_with_rerere(wt: Path, err: GitError) -> list[str]:
+    """СТ FNR-22 4.6.7: конфликт целиком закрыт запомненными решениями (git
+    уже применил и проиндексировал их) — слияние дозавершается коммитом.
+    Возвращает файлы с применённым решением; [] — решать по-прежнему нужно."""
+    files = _RERERE_LINE.findall(err.stderr or "")
+    if not files or not await _merge_in_progress(wt):
+        return []
+    try:
+        left = await _git(["diff", "--name-only", "--diff-filter=U"], cwd=wt)
+    except GitError:
+        return []
+    if left.strip():
+        return []
+    try:
+        await _git([*_RERERE, "commit", "--no-edit"], cwd=wt)
+    except GitError:
+        log.warning("коммит слияния по запомненному решению не удался в %s", wt, exc_info=True)
+        return []
+    return files
+
+
+async def _merge_or_conflict(
+    branch: str, target_branch: str, target_wt: Path
+) -> tuple[str, list[str]]:
+    """(merge-коммит, файлы с применённым запомненным решением конфликта)."""
     try:
         await _git(
-            ["merge", "--no-ff", "-m", f"Merge {branch} into {target_branch}", branch],
+            [*_RERERE, "merge", "--no-ff", "-m", f"Merge {branch} into {target_branch}", branch],
             cwd=target_wt,
         )
-        return await _git(["rev-parse", "HEAD"], cwd=target_wt)
+        return await _git(["rev-parse", "HEAD"], cwd=target_wt), []
     except GitError as err:
+        replayed = await _finish_with_rerere(target_wt, err)
+        if replayed:
+            return await _git(["rev-parse", "HEAD"], cwd=target_wt), replayed
         conflicted: list[str] = []
         if await _merge_in_progress(target_wt):
             try:
@@ -544,11 +595,16 @@ async def _sync_merge(root: Path, wt: Path, branch: str, base_branch: str) -> di
         pass  # base не предок ветки — ветка отстала, синхронизируем
     try:
         await _git(
-            ["merge", "--no-ff", "-m", f"sync: {base_branch} → {branch}", base_branch], cwd=wt
+            [*_RERERE, "merge", "--no-ff", "-m", f"sync: {base_branch} → {branch}", base_branch],
+            cwd=wt,
         )
         commit = await _git(["rev-parse", "HEAD"], cwd=wt)
         return {"synced": True, "commit": commit}
     except GitError as err:
+        replayed = await _finish_with_rerere(wt, err)
+        if replayed:
+            commit = await _git(["rev-parse", "HEAD"], cwd=wt)
+            return {"synced": True, "commit": commit, "rerere": replayed}
         raw = err.stderr or ""
         stderr = raw.lower()
         dirty_marks = (
