@@ -237,17 +237,21 @@ class StampQueueMixin:
         хроника задачи и истории начинается с «Вливание остановлено:» — по
         этому маркеру контекст следующего прогона показывает перечень."""
         from infrastructure.git.merge_guard import loss_listing, loss_summary
+        from infrastructure.git.protected_paths import ProtectedFileDeletion, deletion_texts
         from repository.models import TaskComment
 
-        summary = loss_summary(violations)
-        listing = loss_listing(violations)
-        head = f"Вливание остановлено: задача удаляет сданную работу соседних задач ({summary})"
-        body = (
-            f"{head}.\nСосед → файл → строк соседа → первые строки:\n{listing}\n"
-            "Разработчику: верни удалённое (работа соседей сдана и влита в ветку истории). "
-            "Если мешают старые тесты — переписывай тесты под постановку, а не код под тесты. "
-            "Чужую сданную работу не откатывать."
-        )
+        if isinstance(violations[0], ProtectedFileDeletion):  # СТ FNR-22 4.6.6
+            head, body = deletion_texts(violations)
+        else:
+            summary = loss_summary(violations)
+            listing = loss_listing(violations)
+            head = f"Вливание остановлено: задача удаляет сданную работу соседних задач ({summary})"
+            body = (
+                f"{head}.\nСосед → файл → строк соседа → первые строки:\n{listing}\n"
+                "Разработчику: верни удалённое (работа соседей сдана и влита в ветку истории). "
+                "Если мешают старые тесты — переписывай тесты под постановку, а не код под "
+                "тесты. Чужую сданную работу не откатывать."
+            )
         session.add(_chronicle(task.id, "MERGE_GUARD", body))
         if task.story_id:
             session.add(_chronicle(task.story_id, "MERGE_GUARD", f"{task.code}: {head}"))
