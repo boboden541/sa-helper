@@ -116,6 +116,11 @@ async def apply_transition(
         _clear_auto_latches(task)
     if to == "blocked" and rule_code:
         task.blocked_rule = rule_code[:16]  # источник блокера — гейт M2 зеркала
+    elif to == "blocked" and subject.kind in ("human", "eve"):
+        # ручная блокировка человека: автоправила её не снимают (FNR-22 4.2.3 п.4)
+        from domain.mirroring.predicates import MANUAL_BLOCK
+
+        task.blocked_rule = MANUAL_BLOCK
     elif prev_key == "blocked":
         # выход из blocked (человек/автомат): блокер снят — чистим причину и
         # сбрасываем бюджет прогонов: «человек разобрался», счётчик с нуля
@@ -358,7 +363,14 @@ async def apply_force(session: AsyncSession, actor: User, code: str, to: str, re
     task.stall_count = 0
     task.updated_at = dt.datetime.now(dt.timezone.utc)
     _clear_auto_latches(task)
-    if prev_key == "blocked":
+    if to == "blocked":
+        # форс человека в blocked — ручная блокировка: автоправила её не снимают
+        # (FNR-22 4.2.3 п.4)
+        from domain.mirroring.predicates import MANUAL_BLOCK
+
+        task.blocked_rule = MANUAL_BLOCK
+        task.blocked_reason = reason.strip()[:500] or task.blocked_reason
+    elif prev_key == "blocked":
         # форс-выход из blocked: тот же контракт, что у apply_transition —
         # человек разобрался, счётчик прогонов с нуля (инцидент VITRINA-1)
         task.blocked_reason = None

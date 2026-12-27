@@ -503,18 +503,11 @@ class TicksMixin:
             )
             if not blockers:
                 continue  # природа блокера не зависимости — человеку (СТ)
-            still_open = (
-                await session.execute(
-                    sa.select(sa.func.count())
-                    .select_from(TaskRelation)
-                    .join(Task, Task.id == TaskRelation.to_task)
-                    .where(
-                        TaskRelation.from_task == task.id,
-                        TaskRelation.kind == "blocked_by",
-                        Task.status_key.notin_(("done", "canceled")),
-                    )
-                )
-            ).scalar_one()
+            # FNR-22 4.2.3: дети одной истории ждут вливания предшественника,
+            # отменённый предшественник не разблокирует
+            from usecase.task.blockers import open_blocker_count
+
+            still_open = await open_blocker_count(session, task)
             if still_open:
                 continue
             graph = await load_graph(session, await task_flow_version_id(session, task))

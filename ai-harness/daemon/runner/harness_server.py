@@ -171,7 +171,7 @@ def harness_server(sdk, req: RunRequest):
             tool(
                 "create_tasks",
                 "Создать подзадачи истории (список {title, description_md, priority, "
-                "type_key, tags, depends_on}); description_md — полная постановка по "
+                "type_key, tags, depends_on, file_scope}); description_md — полная постановка по "
                 "шаблону Планировщика (неполная вернётся в failed с перечнем); tags — "
                 "контур ui|backend|db обязателен; depends_on — заголовки соседей или "
                 "коды: связь «заблокирована до»; возвращает коды созданных задач",

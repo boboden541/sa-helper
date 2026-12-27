@@ -354,6 +354,9 @@ class VerificationMixin:
                 await self._record_unknowns(s, fresh, run_id, report)
                 if not status_left:
                     await self._record_stall(s, fresh, fp, report, outcomes)
+                from daemon.scheduler.file_scope import note_zone_hits  # FNR-22 4.6.4
+
+                await note_zone_hits(s, fresh)
                 await s.commit()
         except Exception:  # noqa: BLE001 — оракулы не должны ронять отчёт
             import logging
@@ -489,12 +492,17 @@ class VerificationMixin:
                 active = await active_child_titles(s, story_id)
                 created: list[dict] = []
                 skipped: list[str] = []
-                failed: list[str] = []
+                failed: list[str] = [
+                    f"элемент не объект: {str(i)[:80]}" for i in tasks if not isinstance(i, dict)
+                ]
                 pending_deps: list[tuple[str, list[str]]] = []
-                for item in tasks:
-                    if not isinstance(item, dict):
-                        failed.append(f"элемент не объект: {str(item)[:80]}")
-                        continue
+                # FNR-22: план детей — покрытие критериев, приёмка первой, порядок, охват
+                from daemon.scheduler.child_plan_rules import check_children_batch
+
+                plan = await check_children_batch(s, story, tasks, cfg_spec_mode)
+                if plan.blocked:
+                    failed.append("дети не созданы — " + plan.report())
+                for item in [] if plan.blocked else plan.items:
                     title = norm_task_title(str(item.get("title") or ""))
                     title, desc = fit_child_title(title, str(item.get("description_md") or ""))
                     if not title:
@@ -518,6 +526,9 @@ class VerificationMixin:
                                 "нет тега контура (ui | backend | db) — по нему демон "
                                 "поднимает стенд задачи"
                             )
+                        extra = plan.item_problems(item)
+                        spec.problems += extra
+                        spec.ok = spec.ok and not extra
                         if not spec.ok and spec_mode == "strict":
                             failed.append(f"«{title[:80]}» — {spec.message()}")
                             continue
@@ -545,6 +556,7 @@ class VerificationMixin:
                     except DomainError as err:  # noqa: PERF203 — один элемент не роняет остальные
                         failed.append(f"«{title[:80]}» — {err.message}")
                         continue
+                    await plan.after_create(s, child, item)
                     created.append({"code": child.code, "title": title})
                     active.add(title)  # повтор title внутри одного вызова — тоже дубль
                     deps = item.get("depends_on") or []
@@ -556,7 +568,10 @@ class VerificationMixin:
                 # вызова (зависимость может указывать на соседа по заголовку)
                 from daemon.scheduler.child_deps import _link_child_dependencies
 
+                pending_deps += plan.acceptance_deps()
                 linked = await _link_child_dependencies(s, pending_deps, created, failed)
+                if plan.warnings:
+                    s.add(_chronicle(story_id, "agent", "План детей: " + plan.report()[:600]))
                 s.add(
                     _chronicle(
                         story_id,

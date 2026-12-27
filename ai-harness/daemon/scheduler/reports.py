@@ -48,7 +48,7 @@ class ReportMixin:
         applied = await self._apply_report_txn(session, task, agent, report, cfg, run_id)
         if applied and report.tasks_create:
             try:
-                await self._apply_tasks_create(task, agent, report)
+                await self._apply_tasks_create(task, agent, report, cfg)
             except Exception:  # noqa: BLE001 — отчёт уже закоммичен: сбой создания
                 # детей не отменяет переход (повторный прогон досоздаст)
                 log.exception("tasks_create apply failed: %s", task.code)
@@ -666,7 +666,7 @@ class ReportMixin:
             session.add(_chronicle(task.id, "agent", f"Связи обновлены агентом ({applied} шт.)"))
         return applied
 
-    async def _apply_tasks_create(self, task, agent, report) -> None:
+    async def _apply_tasks_create(self, task, agent, report, cfg: dict | None = None) -> None:
         """Блок tasks_create отчёта (AH-195): дети истории создаются доменным
         create_task от агента прогона — агент + история минуют модерацию и
         стартуют сразу todo (create_task.py skip_moderation), коды — очередные
@@ -716,13 +716,21 @@ class ReportMixin:
             created: list[str] = []
             skipped = 0
             failed: list[str] = []
-            for item in report.tasks_create:
+            # FNR-22: те же правила плана детей, что у инструмента create_tasks
+            from daemon.scheduler.child_plan_rules import check_children_batch, link_after
+
+            mode = (cfg or {}).get("daemon.task_spec_check") or "off"
+            plan = await check_children_batch(s, story, list(report.tasks_create), mode)
+            for item in [] if plan.blocked else plan.items:
                 title = norm_task_title(str(item.get("title") or ""))
                 title, desc = fit_child_title(title, str(item.get("description_md") or ""))
                 if not title:
                     continue  # парсер фильтрует пустые — защита от ручной сборки отчёта
                 if title in active_titles:
                     skipped += 1
+                    continue
+                if (bad := plan.item_problems(item)) and plan.mode == "strict":
+                    failed.append(f"«{title[:80]}» — " + "; ".join(bad))
                     continue
                 priority = item.get("priority")
                 if priority not in ("low", "medium", "high", "critical"):
@@ -748,8 +756,10 @@ class ReportMixin:
                 except DomainError as err:  # noqa: PERF203 — один элемент не роняет остальные
                     failed.append(f"«{title[:80]}» — {err.message}")
                     continue
+                await plan.after_create(s, child, item)
                 created.append(child.code)
                 active_titles.add(title)  # повтор title внутри одного отчёта — тоже дубль
+            failed += await link_after(s, plan)
             s.add(
                 _chronicle(
                     story_id,

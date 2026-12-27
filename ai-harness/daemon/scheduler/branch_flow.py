@@ -278,6 +278,9 @@ class BranchFlowMixin:
                     f"({str(merge_commit)[:10]}); в базовую ветку историю вливает человек через PR",
                 )
             )
+        elif tb.merged_at is None:
+            # ветка уже в истории (нечего вливать) — факт вливания для соседей (FNR-22 4.2.3)
+            tb.merged_at = sa.func.now()
         await session.commit()
 
     async def _mark_pr_ready(self, session, project, task, refs) -> None:

@@ -158,6 +158,7 @@ async def build_task_card(session: AsyncSession, code: str, actor: User) -> Task
         psiPath=task.psi_path,
         repoPath=task.repo_path,
         dossierPath=task.dossier_path,
+        fileScope=task.file_scope,
         repoUrl=repo_url,
         branch=branch,
         branchParent=branch_parent,

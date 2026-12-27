@@ -81,6 +81,14 @@ async def patch_task(
             task.repo_path = new_repo
             events.append("изменён целевой репозиторий задачи")
 
+    if "fileScope" in fields and fields["fileScope"] is not None:
+        from usecase.task.create_task import _validate_scope
+
+        new_scope = _validate_scope(fields["fileScope"])
+        if new_scope != task.file_scope:
+            task.file_scope = new_scope
+            events.append("изменён охват файлов")
+
     if "tags" in fields and fields["tags"] is not None:
         from domain.model.enums import AUTHOR_TAGS
         from domain.model.validators import validate_tags

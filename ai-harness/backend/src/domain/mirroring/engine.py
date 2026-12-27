@@ -73,6 +73,8 @@ async def decide_mirror(
     применялось при тех же фактах (и не перезаряжено). latches — словарь
     задачи task.auto_latches {ключ_ребра: {fp, armed, notified}}."""
     graph = await load_graph(session, flow_version_id)
+    if _manual_block(task, ctx):
+        return None
     for edge in graph.auto_when_edges_from(task.status_key):
         if not await predicates.satisfied(session, task, ctx, edge.when):
             continue
@@ -121,7 +123,16 @@ async def find_mirror_transition(
     Один вызов — максимум один переход (остальное — следующий тик).
     Без защёлок: золотой эталон и старые вызовы."""
     graph = await load_graph(session, flow_version_id)
+    if _manual_block(task, ctx):
+        return None
     for edge in graph.auto_when_edges_from(task.status_key):
         if await predicates.satisfied(session, task, ctx, edge.when):
             return (edge.rule_code or "", edge.to_status)
     return None
+
+
+def _manual_block(task, ctx) -> bool:
+    """Ручную блокировку человека снимает только человек (FNR-22 4.2.3 п.4):
+    авто-рёбра из blocked (M1 «есть активный ребёнок», M2) её не трогают."""
+    blocked = task.status_key in predicates.CHILD_BLOCKED
+    return blocked and ctx.blocked_rule == predicates.MANUAL_BLOCK

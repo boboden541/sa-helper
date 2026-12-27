@@ -56,7 +56,7 @@ class GateData:
     """Данные гейтов задачи на момент решения."""
 
     checklists: dict[str, ChecklistState] = field(default_factory=dict)
-    open_blockers: tuple[tuple[str, str], ...] = ()  # (code, title)
+    open_blockers: tuple[tuple[str, ...], ...] = ()  # (code, title[, причина])
     artifacts: dict[str, bool] = field(default_factory=dict)  # kind -> present
     psi_failed: int = 0  # непройденные пункты ПСИ истории
     # план не заверен текущей версией эталона: (ref_version, stamp) —
@@ -173,9 +173,10 @@ def check_edge(
 
     # --- гейты (ФТ-ah-9): жёсткие связи, ПСИ, чеклисты, артефакты ---
     if edge.cond_links and target in ACTIVE_STATUSES and gates.open_blockers:
-        code, title = gates.open_blockers[0]
+        code, title = gates.open_blockers[0][:2]
+        why = gates.open_blockers[0][2] if len(gates.open_blockers[0]) > 2 else "не закрыта"
         return Decision(
-            False, f"жёсткая связь blocked by {code} — «{title}» не закрыта", code=LINKS_BLOCKED
+            False, f"жёсткая связь blocked by {code} — «{title}» {why}", code=LINKS_BLOCKED
         )
 
     if target == "done" and gates.plan_stale:
