@@ -71,8 +71,11 @@ class MergeGuardConfig:
     # удаления из строк постановки «Удаляет: <путь>»
     protected_paths: tuple[str, ...] = DEFAULT_PROTECTED
     allowed_deletions: tuple[str, ...] = ()
-    # FNR-22 4.2.4: пути, которые вливаемая задача менять не может (каталог приёмки)
+    # FNR-22 4.2.4: пути, которые вливаемая задача менять не может (каталог
+    # приёмки своей истории); frozen_same_as — ссылка (база у задачи догона),
+    # совпадение с которой правкой не считается
     frozen_paths: tuple[str, ...] = ()
+    frozen_same_as: str | None = None
 
     @classmethod
     def from_settings(

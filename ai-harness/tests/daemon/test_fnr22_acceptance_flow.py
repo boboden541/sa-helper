@@ -274,7 +274,12 @@ async def test_routing_and_path_guard_config_from_db(_test_db, tmp_path):
         agents, tasks = await acceptance_routing(s, [task.id])
         assert str(prep) in agents and str(task.id) in tasks
         cfg = await run_path_guard(s, task)
-        assert cfg == {"task": code, "story": story_code, "acceptance_owner": True}
+        assert cfg == {
+            "task": code,
+            "story": story_code,
+            "acceptance_owner": True,
+            "story_branch": f"story/{story_code}",
+        }
         story = await s.get(Task, task.story_id)
         assert (await run_path_guard(s, story))["acceptance_owner"] is False
 
@@ -311,3 +316,88 @@ async def test_live_db_script_is_idempotent(_test_db, tmp_path):
 def test_subprocess_isolation_marker():
     # тесты выше создают репозитории: окружение git — своё (conftest чистит GIT_*)
     assert "GIT_DIR" not in subprocess.os.environ
+
+
+async def test_acceptance_freeze_narrowed_to_own_story_and_base_for_sync(_test_db, tmp_path):
+    """Заморожен только каталог своей истории; у задачи догона базы пути,
+    совпадающие с базой, правкой не считаются (иначе каталог другой истории
+    или самой истории, пришедший из main, навсегда остановил бы догон)."""
+    from infrastructure.git.frozen_paths import find_frozen_changes
+    from infrastructure.git.merge_guard import MergeGuardConfig
+
+    from daemon.scheduler.acceptance_merge import acceptance_freeze
+
+    maker, _agent, code, story_code, story_branch, root = await _story_setup(
+        _test_db, tmp_path, "in_progress"
+    )
+    async with maker() as s:
+        task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        guard = await acceptance_freeze(s, task, MergeGuardConfig(), base="main")
+        assert guard.frozen_paths == (f".harness/acceptance/{story_code}/",)
+        assert guard.frozen_same_as is None  # обычный ребёнок
+        await _tag(s, task, "base-sync")
+        await s.commit()
+        sync_guard = await acceptance_freeze(s, task, MergeGuardConfig(), base="main")
+        assert sync_guard.frozen_same_as == "main"
+    # в main появились каталоги приёмки: своей истории и другой
+    own = f".harness/acceptance/{story_code}/from-main.sh"
+    other = ".harness/acceptance/ZZ-7/x.sh"
+    for rel in (own, other):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text("exit 0\n", encoding="utf-8")
+    _commit_all(root, "main: каталоги приёмки")
+    _git(root, "checkout", "-qb", "task/SYNC", story_branch)
+    _git(root, "merge", "-q", "--no-ff", "-m", "догон main", "main")
+    _git(root, "checkout", "-q", "main")
+    frozen = guard.frozen_paths
+    assert await find_frozen_changes(root, "task/SYNC", story_branch, frozen) == [own]
+    assert await find_frozen_changes(root, "task/SYNC", story_branch, frozen, "main") == []
+
+
+async def test_stopped_merge_return_commands_pass_guard_and_remerge(_test_db, tmp_path):
+    """Возврат «меняет проверки приёмки» выполним: git checkout <ветка истории>
+    -- <путь> и git rm добавленного проходят охрану, следующее вливание проходит;
+    удалить файл, который есть в ветке истории, охрана не даёт."""
+    from infrastructure.git.frozen_paths import FrozenPathChange
+    from infrastructure.git.merge_guard import MergeGuardConfig
+    from infrastructure.git.worktree import ensure_task_worktree, merge_into_branch
+
+    from daemon.runner.path_guard import command_denial_reason
+    from daemon.scheduler.acceptance_checks import run_path_guard
+    from daemon.scheduler.acceptance_merge import acceptance_freeze
+
+    maker, _agent, code, story_code, story_branch, root = await _story_setup(
+        _test_db, tmp_path, "in_testing"
+    )
+    acc = f".harness/acceptance/{story_code}"
+    _git(root, "checkout", "-q", f"task/{code}")
+    (root / acc / "extra.sh").write_text("exit 0\n", encoding="utf-8")
+    _commit_all(root, "добавил свою проверку")
+    _git(root, "checkout", "-q", "main")
+    await ensure_task_worktree(str(root), story_code, "main", branch=story_branch)
+    async with maker() as s:
+        task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        guard = await acceptance_freeze(s, task, MergeGuardConfig(), base="main")
+        cfg = await run_path_guard(s, task)
+    try:
+        await merge_into_branch(str(root), code, story_branch, story_code, guard=guard)
+        raise AssertionError("вливание должно быть остановлено")
+    except FrozenPathChange as stop:
+        assert stop.files == [f"{acc}/board.sh", f"{acc}/extra.sh"]
+        assert f"git checkout {story_branch} -- <путь>" in stop.note and "git rm" in stop.note
+    wt = tmp_path / "child-wt"
+    _git(root, "worktree", "add", "-q", str(wt), f"task/{code}")
+    allowed = [
+        f"git checkout {story_branch} -- {acc}/board.sh",
+        f"git restore --source={story_branch} --staged --worktree {acc}/board.sh",
+        f"git rm -q {acc}/extra.sh",
+    ]
+    for cmd in allowed:
+        assert command_denial_reason(cmd, str(wt), cfg) == "", cmd
+    assert command_denial_reason(f"git rm -q {acc}/card.sh", str(wt), cfg)  # есть в истории
+    assert command_denial_reason(f"git checkout task/{code} -- {acc}/board.sh", str(wt), cfg)
+    _git(wt, "checkout", story_branch, "--", f"{acc}/board.sh")
+    _git(wt, "rm", "-q", f"{acc}/extra.sh")
+    _git(wt, "commit", "-qm", "вернул проверки приёмки к версии истории")
+    info = await merge_into_branch(str(root), code, story_branch, story_code, guard=guard)
+    assert info["merge_commit"]

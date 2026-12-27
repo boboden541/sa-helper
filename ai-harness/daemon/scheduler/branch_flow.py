@@ -249,7 +249,7 @@ class BranchFlowMixin:
         )
         from daemon.scheduler.acceptance_merge import acceptance_freeze, note_acceptance_merge
 
-        guard = await acceptance_freeze(session, task, guard)  # FNR-22 4.2.4 п.4
+        guard = await acceptance_freeze(session, task, guard, refs.base)  # FNR-22 4.2.4 п.4
         # СТ FNR-22 4.2.5: пакет приёмки истории на предварительном слиянии —
         # пачка не готова → StoryPackPending (очередь), регрессия → возврат
         await self._merge_prechecks(refs, guard)  # дешёвые отказы — до дорогого пакета

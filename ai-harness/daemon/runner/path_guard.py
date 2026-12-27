@@ -38,18 +38,26 @@ _GIT_WRITE = frozenset({"checkout", "restore", "rm", "mv", "clean", "stash", "re
 _INTERP = frozenset({"python", "python3", "node", "ruby", "perl", "bash", "sh", "zsh"})
 _SCRIPT_WRITE = re.compile(
     r"write|['\"][wax]\+?b?['\"]|unlink|remove\(|rmtree|rename|replace\(|"
-    r"appendFile|rmSync|copyFile|cpSync|truncate|mkdir|chmod|\bmv\b|\brm\b|>"
-)
+    r"appendFile|rmSync|copyFile|cpSync|truncate|mkdir|chmod|\bmv\b|\brm\b"
+)  # «>» в коде — сравнение; перенаправления оболочки ловит _REDIRECT
 
 log = logging.getLogger("daemon")
 
 
-def guard_config(task_code: str, story_code: str | None, is_acceptance_task: bool) -> dict:
-    """Конфиг охраны прогона: чей прогон и какой каталог приёмки ему разрешён."""
+def guard_config(
+    task_code: str,
+    story_code: str | None,
+    is_acceptance_task: bool,
+    story_branch: str | None = None,
+) -> dict:
+    """Конфиг охраны прогона: чей прогон, какой каталог приёмки ему разрешён и
+    ветка истории — возврат каталога к её версии разрешён всем (поручение
+    остановки вливания, infrastructure/git/frozen_paths.py)."""
     return {
         "task": task_code,
         "story": story_code,
         "acceptance_owner": bool(is_acceptance_task and story_code),
+        "story_branch": story_branch,
     }
 
 
@@ -193,7 +201,12 @@ def _simple_reason(simple: str, cwd: Any, cfg: dict) -> str:
     if name == "git" and args:
         sub = next((a for a in args if not a.startswith("-")), "")
         if sub in _GIT_WRITE:
-            return _first_hit(args[args.index(sub) + 1 :], cwd, cfg)
+            rest = args[args.index(sub) + 1 :]
+            if _restores_from_story(sub, rest, cfg):
+                return ""  # вернуть каталог к версии ветки истории — можно всем
+            if sub == "rm":  # удалить добавленное, чего нет в ветке истории, — можно
+                rest = [a for a in rest if not _absent_in_story(a, cwd, cfg)]
+            return _first_hit(rest, cwd, cfg)
     if name in _INTERP:
         code = _inline_code(args)
         if code is None:
@@ -210,6 +223,46 @@ def _inline_code(args: list[str]) -> str | None:
         if a in ("-c", "-e", "-p", "--eval", "--print") and i + 1 < len(args):
             return args[i + 1]
     return None
+
+
+def _restores_from_story(sub: str, rest: list[str], cfg: dict) -> bool:
+    """git checkout <ветка истории> [--] <пути> / git restore --source=<ветка истории>."""
+    sb = cfg.get("story_branch")
+    if not sb:
+        return False
+    if sub == "checkout":
+        head = rest[: rest.index("--")] if "--" in rest else rest[:1]
+        return [a for a in head if not a.startswith("-")] == [sb]
+    if sub == "restore":
+        return any(
+            a == f"--source={sb}" or (a in ("-s", "--source") and rest[i + 1 : i + 2] == [sb])
+            for i, a in enumerate(rest)
+        )
+    return False
+
+
+def _absent_in_story(arg: str, cwd: Any, cfg: dict) -> bool:
+    """Путь каталога приёмки, которого нет в ветке истории (добавлен задачей)."""
+    sb = cfg.get("story_branch")
+    hit = protected_kind(arg, cwd) if not arg.startswith("-") else None
+    if not sb or not cwd or not hit or hit[0] != ACCEPTANCE:
+        return False
+    rel = posixpath.relpath(_norm(arg, cwd), str(cwd))
+    if rel.startswith(".."):
+        return False
+    import subprocess
+
+    try:
+        res = subprocess.run(
+            ["git", "ls-tree", "-r", "--name-only", sb, "--", rel],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return res.returncode == 0 and not res.stdout.strip()
 
 
 def _script_reason(text: str, cwd: Any, cfg: dict) -> str:

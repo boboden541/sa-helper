@@ -113,6 +113,8 @@ def test_child_commands_writing_acceptance_are_denied(cmd):
         "cat .harness/attachments/AH-1/prototype/v2/inventory.md",
         "git diff main -- .harness/acceptance/",
         "echo готово > /tmp/acceptance-notes.txt",
+        f"python3 -c \"print(open('{ACC_FILE}').read().count('expect') > 3)\"",
+        f"node -e \"console.log(require('fs').readFileSync('{ACC_FILE}','utf8').length > 0)\"",
     ],
 )
 def test_reading_and_running_acceptance_is_free(cmd):
@@ -161,3 +163,25 @@ def test_attach_harness_adds_guard_only_with_config():
     attach_harness(_SDK(), req, opts, {"hooks"})
     matchers = [m.matcher for m in opts.hooks["PreToolUse"]]
     assert matchers == [GUARD_TOOLS]
+
+
+def test_restore_from_story_branch_allowed_other_sources_denied():
+    """Поручение остановки вливания: вернуть каталог к версии ветки истории."""
+    cfg = guard_config("AH-5", "AH-1", False, story_branch="story/AH-1")
+    ok = [
+        f"git checkout story/AH-1 -- {ACC_FILE}",
+        "git checkout story/AH-1 -- .harness/acceptance/AH-1",
+        f"git restore --source=story/AH-1 --staged --worktree {ACC_FILE}",
+        f"git restore -s story/AH-1 {ACC_FILE}",
+    ]
+    for cmd in ok:
+        assert command_denial_reason(cmd, WT, cfg) == "", cmd
+    bad = [
+        f"git checkout task/AH-5 -- {ACC_FILE}",
+        f"git restore --source=HEAD~2 {ACC_FILE}",
+        f"git checkout story/AH-1 -- {ACC_FILE} && echo x > {ACC_FILE}",
+    ]
+    for cmd in bad:
+        assert command_denial_reason(cmd, WT, cfg), cmd
+    # без ветки истории в конфиге возврат по-прежнему закрыт
+    assert command_denial_reason(f"git checkout story/AH-1 -- {ACC_FILE}", WT, CHILD)
