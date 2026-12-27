@@ -74,6 +74,7 @@ class VerificationMixin:
         has_gate: bool = False,
         base_branch: str | None = None,
         only_ids: frozenset[str] | None = None,
+        task=None,
     ) -> list[CheckOutcome]:
         """Проверки из .harness/checks.json корня проекта, запущенные в cwd прогона.
         Нет файла — пусто (гейт не мешает); файл нечитаем — неизвестность.
@@ -92,6 +93,7 @@ class VerificationMixin:
             return []
         timeout = int(cfg.get("daemon.check_timeout_seconds") or 600)
         profile = "fast" if status_kind == "work" else "full"
+        att_refs = await self._attachment_refs(task) if task is not None else None
         return await run_checks(
             defs,
             Path(cwd),
@@ -101,7 +103,14 @@ class VerificationMixin:
             has_gate,
             profile=profile,
             base_branch=base_branch,
+            att_refs=att_refs,
         )
+
+    async def _attachment_refs(self, task) -> dict:
+        from usecase.attachment.refs import current_attachment_refs  # FNR-22 4.3.1 п.8
+
+        async with self._maker() as s:
+            return await current_attachment_refs(s, task)
 
     async def _record_checks(
         self, session, task_id, run_id, outcomes: list[CheckOutcome], origin: str
@@ -120,6 +129,7 @@ class VerificationMixin:
                 unknowns=o.unknowns or None,
                 claims=o.claims or None,
                 duration_ms=o.duration_ms,
+                artifacts=o.artifacts,
             )
             for o in outcomes
         ]
@@ -307,6 +317,7 @@ class VerificationMixin:
                     has_gate,
                     base_branch=base_branch,
                     only_ids=plan.rerun if plan is not None else None,
+                    task=task,
                 )
             if plan is not None and plan.rerun and plan.reuse:
                 from daemon.scheduler.check_reuse import carried_outcomes
@@ -681,6 +692,7 @@ class VerificationMixin:
                 cfg,
                 has_gate,
                 base_branch=base_branch,
+                task=task,
             )
             async with maker() as s:
                 rows = await self._record_checks(s, task.id, run_id, outcomes, origin="agent")
