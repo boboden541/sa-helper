@@ -20,11 +20,14 @@ function when(iso: string | null): string {
 
 export function AttachmentsBlock({ code }: { code: string }) {
   const [items, setItems] = useState<Attachment[] | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [adding, setAdding] = useState(false)
   const [open, setOpen] = useState<string | null>(null)
   const [editing, setEditing] = useState<string | null>(null)
   const reload = () => {
-    void attachmentsApi.list(code).then((r) => setItems(r.items)).catch(() => setItems([]))
+    void attachmentsApi.list(code)
+      .then((r) => { setItems(r.items); setLoadError(null) })
+      .catch((e: Error) => { setItems(null); setLoadError(e.message) })
   }
   useEffect(reload, [code])
 
@@ -36,7 +39,12 @@ export function AttachmentsBlock({ code }: { code: string }) {
     <Collapsible id="attachments" taskId={code} title="Вложения"
       badge={items?.length ? <span className="progr">{items.length}</span> : undefined}
       right={<button className="btn small" onClick={() => setAdding(!adding)}>＋ вложение</button>}>
-      {items === null && <div className="muted" style={{ fontSize: 12 }}>Загрузка…</div>}
+      {loadError && (
+        <div className="callout bad" role="alert"><span className="ci">!</span>
+          <div className="body">Список вложений не загрузился: {loadError}{' '}
+            <button className="btn small" onClick={reload}>Повторить</button></div></div>
+      )}
+      {items === null && !loadError && <div className="muted" style={{ fontSize: 12 }}>Загрузка…</div>}
       {items?.length === 0 && !adding && (
         <div className="muted" style={{ fontSize: 12 }}>
           Вложений нет. Приложите файл или укажите путь к файлу или папке на устройстве: в git они не попадут,
@@ -71,6 +79,7 @@ export function AttachmentsBlock({ code }: { code: string }) {
                   <label className="btn small">Заменить файл
                     <input type="file" hidden onChange={(e) => {
                       const f = e.target.files?.[0]
+                      e.target.value = '' // тот же файл ещё раз — снова событие change
                       if (f) act(attachmentsApi.refresh(code, a.name, f), `Вложение ${a.name}: файл заменён`)
                     }} />
                   </label>
@@ -86,9 +95,11 @@ export function AttachmentsBlock({ code }: { code: string }) {
           </div>
           {editing === a.name && (
             <EditAttachment item={a} onCancel={() => setEditing(null)}
-              onSave={(body) => {
-                act(attachmentsApi.patch(code, a.name, body), `Вложение ${a.name} изменено`)
+              onSave={async (body) => {
+                await attachmentsApi.patch(code, a.name, body)
+                toast(`Вложение ${a.name} изменено`, 'auto')
                 setEditing(null)
+                reload()
               }} />
           )}
           {open === a.name && a.version !== null && <AttachmentViewer code={code} item={a} />}
@@ -109,19 +120,29 @@ export function AttachmentsBlock({ code }: { code: string }) {
 
 function EditAttachment({ item, onSave, onCancel }: {
   item: Attachment
-  onSave: (body: { description?: string; isReference?: boolean }) => void
+  onSave: (body: { description?: string; isReference?: boolean }) => Promise<void>
   onCancel: () => void
 }) {
   const [description, setDescription] = useState(item.description)
   const [isReference, setIsReference] = useState(item.isReference)
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  // форма закрывается только после ответа API: ошибка остаётся рядом с правкой
+  const save = () => {
+    setBusy(true)
+    void onSave({ description, isReference })
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setBusy(false))
+  }
   return (
     <div style={{ display: 'grid', gap: 6, marginTop: 6 }}>
+      {error && <div className="callout bad" role="alert"><span className="ci">!</span><div className="body">{error}</div></div>}
       <input aria-label="Описание вложения" value={description} onChange={(e) => setDescription(e.target.value)} />
       <label style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 13 }}>
         <input type="checkbox" checked={isReference} onChange={(e) => setIsReference(e.target.checked)} /> Это эталон
       </label>
       <div className="edit-actions">
-        <button className="btn primary" onClick={() => onSave({ description, isReference })}>Сохранить</button>
+        <button className="btn primary" disabled={busy} onClick={save}>Сохранить</button>
         <button className="btn" onClick={onCancel}>Отмена</button>
       </div>
     </div>
@@ -140,10 +161,12 @@ function AttachmentViewer({ code, item }: { code: string; item: Attachment }) {
       {item.isFolder && (
         <div style={{ maxHeight: 220, overflow: 'auto', fontSize: 12 }}>
           {listing?.files.map((f) => (
-            <div key={f.path} className="rel" onClick={() => setPath(f.path)}>
+            <button key={f.path} type="button" className="rel" aria-pressed={path === f.path}
+              style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', font: 'inherit', color: 'inherit' }}
+              onClick={() => setPath(f.path)}>
               <span className="mono rt">{f.path}</span>
               <span className="muted">{f.readability ? READ_LABEL[f.readability] : ''}</span>
-            </div>
+            </button>
           ))}
           {listing && !listing.files.length && <div className="muted">Файлов нет</div>}
         </div>
@@ -158,7 +181,17 @@ function FilePreview({ url, path }: { url: string; path: string }) {
   const isText = TEXT.test(path)
   useEffect(() => {
     setText(null)
-    if (isText) void fetch(url, { credentials: 'same-origin' }).then((r) => r.text()).then((t) => setText(t.slice(0, 20000))).catch(() => setText(''))
+    if (!isText) return
+    // переключение файла отменяет прежний запрос: ответ старого не затрёт новый
+    const ctrl = new AbortController()
+    void fetch(url, { credentials: 'same-origin', signal: ctrl.signal })
+      .then((r) => {
+        if (!r.ok) throw new Error(`файл не открылся (HTTP ${r.status})`)
+        return r.text()
+      })
+      .then((t) => setText(t.slice(0, 20000)))
+      .catch((e: Error) => { if (!ctrl.signal.aborted) setText(`⚠ ${e.message}`) })
+    return () => ctrl.abort()
   }, [url, isText])
   if (IMG.test(path)) return <img src={url} alt={path} style={{ maxWidth: '100%', marginTop: 6 }} />
   if (/\.pdf$/i.test(path)) {

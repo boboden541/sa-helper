@@ -4,7 +4,7 @@
 // Общая для карточки задачи и диалога создания.
 
 import { useState } from 'react'
-import { attachmentsApi, parseMask, type AttachmentDraft, type PathCheck } from '../../../api/attachments'
+import { attachmentsApi, draftError, parseMask, type AttachmentDraft, type PathCheck } from '../../../api/attachments'
 
 export const READ_LABEL: Record<string, string> = {
   full: 'агенты прочтут',
@@ -41,7 +41,8 @@ export function AttachmentForm({ onSubmit, onCancel, submitLabel = 'Прикре
   }
 
   const submit = async () => {
-    if (d.mode === 'upload' && !d.file) { setError('выберите файл'); return }
+    const invalid = draftError(d)
+    if (invalid) { setError(invalid); return }
     setBusy(true)
     try {
       if (!(await runCheck())) return

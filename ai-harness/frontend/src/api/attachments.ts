@@ -50,12 +50,16 @@ export interface AttachmentDraft {
   file: File | null
 }
 
+// свой заголовок интерфейса: изменяющие запросы вложений без него бэкенд
+// отклоняет (защита от межсайтовых запросов — чужая страница его не пошлёт)
+export const TRACKER_HEADER = { 'X-Harness-Request': '1' }
+
 async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
   const json = typeof init.body === 'string'
   const res = await fetch(path, {
     credentials: 'same-origin',
     ...init,
-    headers: json ? { 'Content-Type': 'application/json' } : undefined,
+    headers: json ? { ...TRACKER_HEADER, 'Content-Type': 'application/json' } : TRACKER_HEADER,
   })
   if (!res.ok) {
     const body = await res.json().catch(() => ({}))
@@ -66,6 +70,18 @@ async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
   if (res.status === 204) return undefined as T
   return res.json() as Promise<T>
+}
+
+export const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/
+export const MIN_DESCRIPTION = 10
+
+// те же правила, что у бэкенда: ошибка видна в форме до создания задачи
+export function draftError(d: AttachmentDraft): string | null {
+  if (!NAME_RE.test(d.name.trim())) return 'имя вложения: латиница, цифры и дефис, до 64 знаков'
+  if (d.description.trim().length < MIN_DESCRIPTION) return 'описание вложения — не короче 10 символов: что это и зачем'
+  if (d.mode === 'upload' && !d.file) return 'выберите файл'
+  if (d.mode === 'path' && !d.sourcePath.trim()) return 'укажите путь к файлу или папке на устройстве'
+  return null
 }
 
 export function parseMask(raw: string): string[] | undefined {
@@ -91,9 +107,9 @@ export const attachmentsApi = {
   // черновик формы → нужный вызов (карточка и диалог создания)
   addDraft: (code: string, d: AttachmentDraft) =>
     d.mode === 'upload' && d.file
-      ? attachmentsApi.upload(code, { name: d.name, description: d.description, isReference: d.isReference, file: d.file })
+      ? attachmentsApi.upload(code, { name: d.name.trim(), description: d.description, isReference: d.isReference, file: d.file })
       : attachmentsApi.addPath(code, {
-          name: d.name, description: d.description, sourcePath: d.sourcePath.trim(),
+          name: d.name.trim(), description: d.description, sourcePath: d.sourcePath.trim(),
           includeMask: parseMask(d.includeMask), isReference: d.isReference,
         }),
   patch: (code: string, name: string, body: { description?: string; isReference?: boolean; includeMask?: string[] | null }) =>
