@@ -165,6 +165,7 @@ async def checklists_snapshot(session: AsyncSession, task_id) -> dict[str, list[
                 ChecklistItem.text,
                 ChecklistItem.status,
                 ChecklistItem.level,
+                ChecklistItem.reason,
             )
             .join(ChecklistItem, ChecklistItem.checklist_id == Checklist.id)
             .where(Checklist.task_id == task_id)
@@ -172,13 +173,14 @@ async def checklists_snapshot(session: AsyncSession, task_id) -> dict[str, list[
         )
     ).all()
     out: dict[str, list[dict]] = {}
-    for c_kind, pos, i_kind, text, status, level in rows:
+    for c_kind, pos, i_kind, text, status, level, reason in rows:
         out.setdefault(c_kind, []).append(
             {
                 "position": pos,
                 "kind": i_kind,
                 "text": text,
                 "status": status,
+                "reason": reason,
                 "level": level,
             }
         )

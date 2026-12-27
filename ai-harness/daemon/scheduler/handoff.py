@@ -65,6 +65,48 @@ _CAPSULE_TITLES = {
     "workspace_state": "Состояние workspace (ветка, статус, ресурсы)",
     "code_map": "Карта кода (файл:строки — что там; не перечитывай целиком)",
 }
+# СТ FNR-22 4.1.4: необязательный раздел «Решения» — в пределах общей суммы
+# 6000; решения владельца (каждая строка с источником) отдельно от решений сессии
+CAPSULE_DECISIONS_LIMIT = 1000
+
+
+def _decision_lines(text: str) -> list[str]:
+    return [ln.strip().lstrip("-*•").strip() for ln in text.splitlines() if ln.strip()]
+
+
+def capsule_owner_lines(sections) -> list[str]:
+    """Строки подрубрики «владельца» раздела decisions — для проверки источников."""
+    dec = sections.get("decisions") if isinstance(sections, dict) else None
+    if isinstance(dec, dict) and isinstance(dec.get("owner"), str):
+        return _decision_lines(dec["owner"])
+    return []
+
+
+def _decisions_block(dec) -> tuple[list[str], list[str], int]:
+    """(строки markdown, ошибки, длина) раздела «Решения» капсулы."""
+    from daemon.scheduler.owner_source import FORMAT_HINT, has_ref
+
+    if dec is None or (isinstance(dec, str) and not dec.strip()):
+        return [], [], 0
+    if isinstance(dec, str):
+        owner, session = "", dec.strip()
+    elif isinstance(dec, dict):
+        owner = str(dec.get("owner") or "").strip()
+        session = str(dec.get("session") or "").strip()
+    else:
+        return [], ["decisions: строка или объект {owner, session}"], 0
+    errors: list[str] = []
+    size = len(owner) + len(session)
+    if size > CAPSULE_DECISIONS_LIMIT:
+        errors.append(f"decisions: {size} симв. — лимит {CAPSULE_DECISIONS_LIMIT}, сократи")
+    bare = [ln for ln in _decision_lines(owner) if not has_ref(ln)]
+    if bare:
+        errors.append(f"decisions.owner: «{bare[0][:80]}» без источника. {FORMAT_HINT}")
+    if not owner and not session:
+        return [], errors, 0
+    md = ["", "## Решения", "### Владельца (с источником)", owner or "—"]
+    md += ["### Сессии (обоснование)", session or "—"]
+    return md, errors, size
 
 
 def build_capsule_md(sections: dict) -> str:
@@ -90,7 +132,9 @@ def build_capsule_md(sections: dict) -> str:
             errors.append(f"{key}: {len(text)} симв. — лимит {limit}, сократи")
             continue
         clean[key] = text
-    total = sum(len(t) for t in clean.values())
+    decisions_md, dec_errors, dec_size = _decisions_block(sections.get("decisions"))
+    errors += dec_errors
+    total = sum(len(t) for t in clean.values()) + dec_size
     if total > CAPSULE_TOTAL:
         errors.append(f"сумма секций {total} симв. — лимит {CAPSULE_TOTAL}")
     optional: dict[str, str] = {}
@@ -106,6 +150,7 @@ def build_capsule_md(sections: dict) -> str:
     lines = ["# Handoff-капсула (миграция контекста, FNR-21)"]
     for key, _limit in CAPSULE_SECTIONS:
         lines += ["", f"## {_CAPSULE_TITLES[key]}", clean[key]]
+    lines += decisions_md
     for key, text in optional.items():
         lines += ["", f"## {_CAPSULE_TITLES[key]}", text]
     return "\n".join(lines)

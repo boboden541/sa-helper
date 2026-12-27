@@ -154,6 +154,11 @@ async def build_context_md(session: AsyncSession, task: Task, light: bool = Fals
             "Handoff ниже) и открытых пунктов чеклиста — код, ветка и коммиты "
             "уже в worktree; репозиторий заново не сканируй.",
         )
+    # СТ FNR-22 4.1.2: остановленное вливание — и в лёгком старте (это поручение)
+    from usecase.task.merge_guard_note import stopped_merge_block
+
+    if stopped := await stopped_merge_block(session, task):
+        parts.append(stopped)
 
     # здоровье psi-плана: сравнение версий эталона и заверки плана —
     # вычисляемый факт, агент обязан увидеть дрейф (решение владельца 03.11.2026)
@@ -472,7 +477,7 @@ async def build_context_md(session: AsyncSession, task: Task, light: bool = Fals
     # Комментарии: последние 8 — прямой канал человека и прошлых агентов
     comments = (
         await session.execute(
-            sa.select(TaskComment.body, User.name, User.user_type)
+            sa.select(TaskComment.body, User.name, User.user_type, TaskComment.id)
             .join(User, User.id == TaskComment.author_id)
             .where(TaskComment.task_id == task.id)
             .order_by(TaskComment.created_at.desc())
@@ -480,9 +485,11 @@ async def build_context_md(session: AsyncSession, task: Task, light: bool = Fals
         )
     ).all()
     if comments and not light:
+        # [comment:<id8>] у человеческих — источник «решения владельца» (FNR-22 4.1.4)
         lines = [
-            f"- «{body[:2000]}» — {name} ({'человек' if ut == 'human' else 'агент'})"
-            for body, name, ut in reversed(comments)
+            f"- «{body[:2000]}» — {name} "
+            + (f"(человек) [comment:{str(cid)[:8]}]" if ut == "human" else "(агент)")
+            for body, name, ut, cid in reversed(comments)
         ]
         parts.append(
             "\n## Комментарии (последние; человеческие — приоритетны)\n" + "\n".join(lines)
@@ -570,7 +577,9 @@ async def build_context_md(session: AsyncSession, task: Task, light: bool = Fals
 
     open_qs = (
         await session.execute(
-            sa.select(TaskQuestion.question, TaskQuestion.answer, TaskQuestion.status)
+            sa.select(
+                TaskQuestion.question, TaskQuestion.answer, TaskQuestion.status, TaskQuestion.id
+            )
             .where(TaskQuestion.task_id == task.id, TaskQuestion.status == "open")
             .order_by(TaskQuestion.created_at.desc())
             .limit(5)
@@ -578,8 +587,8 @@ async def build_context_md(session: AsyncSession, task: Task, light: bool = Fals
     ).all()
     if open_qs:
         lines = []
-        for q_text, q_answer, _st in open_qs:
-            line = f"- {q_text[:400]}"
+        for q_text, q_answer, _st, qid in open_qs:
+            line = f"- [question:{str(qid)[:8]}] {q_text[:400]}"
             if (q_answer or "").strip():
                 line += f" → ОТВЕТ ЧЕЛОВЕКА: {q_answer[:400]}"
             else:

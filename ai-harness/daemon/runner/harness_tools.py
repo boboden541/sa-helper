@@ -103,7 +103,8 @@ def harness_tools_note(req: RunRequest) -> str:
     lines.append(
         "- mcp__harness__verify_claims — ПРОВЕРЬ доказательства (claims) этим "
         "инструментом ПЕРЕД отчётом: битые ссылки путь:строка чинятся сразу, "
-        "а не отклоняют переход гейтом и не сжигают прогон."
+        "а не отклоняют переход гейтом и не сжигают прогон. «Проверено/пройдено» "
+        "на ревью и тестировании — только со ссылкой check:<пачка> или artifact:<вид>/v<N>."
     )
     if req.resource_register is not None:
         lines.append(
@@ -262,7 +263,9 @@ def verify_claims_impl(req: RunRequest):
                         '{"text": "...", "evidence": ["путь:строка", …]}. '
                         "Пример: "
                         '[{"text": "эндпоинт существует", '
-                        '"evidence": ["ai-harness/backend/src/api/controllers/x.py:97"]}]',
+                        '"evidence": ["ai-harness/backend/src/api/controllers/x.py:97"]}]. '
+                        "Утверждение о выполненной проверке доказывается ссылкой на "
+                        "результат: check:<пачка>[/<id проверки>] или artifact:<вид>/v<N>.",
                     }
                 ]
             }
@@ -281,7 +284,15 @@ def verify_claims_impl(req: RunRequest):
             else:
                 clean.append(raw)
         root = str(req.cwd_path or req.worktree_path or ".")
-        verifications = verify_claims(clean, Path(root))
+        # FNR-22 4.1.5: ссылки check:/artifact: резолвит демон по реестрам; на
+        # ревью/тестировании «проверено» без ссылки на результат — расхождение
+        resolved = await req.resolve_records(clean) if req.resolve_records else {}
+        verifications = verify_claims(
+            clean,
+            Path(root),
+            records=resolved.get("records") if req.resolve_records else None,
+            strict=bool(resolved.get("strict")),
+        )
         payload = {
             "summary": claims_summary(verifications),
             "results": [
@@ -448,9 +459,16 @@ def submit_report_impl(req: RunRequest):
                 error_text = str(verdict.get("error") or "")[:300]
                 req.submit_errors.append(error_text)
                 reserve_directive = ""
+                if verdict.get("semantic"):
+                    # FNR-22: требование к содержанию резервный канал не снимает —
+                    # демон проверяет его же при применении отчёта
+                    reserve_directive = (
+                        " Это требование к содержанию отчёта: резервный канал проверяется "
+                        "теми же правилами — без исправления переход не применится."
+                    )
                 same = sum(1 for e in req.submit_errors if e == error_text)
                 if same >= 2 or len(req.submit_errors) >= 3:
-                    reserve_directive = (
+                    reserve_directive += (
                         " ПОВТОРНЫЙ ОТКАЗ — НЕ ретраи submit_report: сдай отчёт резервным "
                         "каналом — один JSON-объект ПОСЛЕДНЕЙ строкой ответа без markdown "
                         "(status, summary_md, comments; при blocked ещё blocked_reason) — "
@@ -485,6 +503,7 @@ def submit_report_impl(req: RunRequest):
             )
         raw_text = json.dumps(payload, ensure_ascii=False)
         report = _report_from(payload, raw_text)
+        report.via_tool = True
         req.submitted_report = report
         await req.emit(
             "system",

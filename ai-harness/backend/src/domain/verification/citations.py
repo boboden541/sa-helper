@@ -4,6 +4,13 @@
 Правила честности: утверждение без доказательств — «unverified» (не «verified»);
 любая битая ссылка делает утверждение «mismatch»; «наблюдается» без ссылки на
 файл не может считаться проверенным.
+
+FNR-22 4.1.5: второй вид доказательства — ссылка на результат проверки
+(«check:<пачка>[/<проверка>]», «artifact:<вид>/v<N>»). Её резолвит вызывающий
+(нужна БД) и передаёт в records. Утверждение о выполненной проверке (маркеры
+«проверено», «пройдено», «валидна», «зелёный», «автоматом», VERIFIED…) в строгом режиме
+(отчёты ревью и тестирования) требует такой ссылки: ссылка на строку документа
+доказывает, что строка существует, а не что проверка проведена.
 """
 
 from __future__ import annotations
@@ -26,6 +33,20 @@ STATUS_UNVERIFIED = "unverified"
 Reader = Callable[[Path], "list[str] | None"]
 
 _REF_RE = re.compile(r"^(?P<path>.+?):(?P<line>\d+)(?:\s*[-–]\s*(?P<end>\d+))?$")
+_CHECK_REF_RE = re.compile(r"^check:(?P<batch>[0-9a-fA-F-]{4,36})(?:/(?P<check>[\w.:-]{1,32}))?$")
+_ARTIFACT_REF_RE = re.compile(r"^artifact:(?P<kind>[a-z_]{2,16})/v(?P<version>\d{1,4})$")
+RECORD_REF_FORMAT = "check:<пачка>[/<id проверки>] или artifact:<вид>/v<N>"
+# утверждение о выполненной проверке; отрицания («не проверено») не считаются
+_VERIFICATION_MARKERS = re.compile(
+    r"(?<!не)(?<!не\s)(?:провер[её]н|сверен)\w*"
+    r"|сверк\w*\s+(?:\w+\s+){0,3}выполнен"
+    r"|(?<!не)(?<!не\s)пройден\w*"
+    r"|(?<!не)(?<!не\s)валид\w*"
+    r"|зел[её]н\w*"
+    r"|автомат(?:ом|ически)"
+    r"|\bverified\b|\bpassed\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -91,6 +112,50 @@ def parse_ref(ref: object) -> dict | None:
         if path:
             return {"path": path, "line": line, "end_line": end, "quote": None}
     return {"path": text, "line": None, "end_line": None, "quote": None}
+
+
+def parse_record_ref(ref: object) -> dict | None:
+    """Ссылка на результат проверки → {kind: check|artifact, …}; None — не она."""
+    if not isinstance(ref, str):
+        return None
+    text = ref.strip().strip("`\"'").strip()
+    m = _CHECK_REF_RE.match(text)
+    if m:
+        return {
+            "kind": "check",
+            "ref": text,
+            "batch": m.group("batch").lower(),
+            "check": m.group("check"),
+        }
+    m = _ARTIFACT_REF_RE.match(text)
+    if m:
+        return {
+            "kind": "artifact",
+            "ref": text,
+            "artifact_kind": m.group("kind"),
+            "version": int(m.group("version")),
+        }
+    return None
+
+
+def record_refs(claims: list) -> list[str]:
+    """Все ссылки на результаты в утверждениях (для резолвера с БД)."""
+    out: list[str] = []
+    for raw in claims or []:
+        if not isinstance(raw, dict):
+            continue
+        evidence = raw.get("evidence") or []
+        if isinstance(evidence, (str, dict)):
+            evidence = [evidence]
+        for e in evidence if isinstance(evidence, list) else []:
+            parsed = parse_record_ref(e)
+            if parsed and parsed["ref"] not in out:
+                out.append(parsed["ref"])
+    return out
+
+
+def is_verification_claim(text: str) -> bool:
+    return bool(_VERIFICATION_MARKERS.search(text or ""))
 
 
 def ref_to_str(ref: dict) -> str:
@@ -176,11 +241,31 @@ def check_ref(ref: object, root: Path, reader: Reader = default_reader) -> RefCh
     return RefCheck(ref=shown, ok=True, path=path_text, line=line, end_line=end)
 
 
+def _record_check(ref: object, records: dict | None) -> RefCheck:
+    parsed = parse_record_ref(ref) or {}
+    shown = parsed.get("ref") or str(ref)[:300]
+    if records is None:
+        return RefCheck(ref=shown, ok=False, detail="ссылку на результат проверить нечем")
+    hit = records.get(shown)
+    if hit is None:
+        return RefCheck(ref=shown, ok=False, detail="результат не найден")
+    if isinstance(hit, RefCheck):
+        return hit
+    return RefCheck(ref=shown, ok=bool(hit.get("ok")), detail=str(hit.get("detail") or ""))
+
+
 def verify_claims(
-    claims: list[dict], root: Path, reader: Reader = default_reader, max_claims: int = 60
+    claims: list[dict],
+    root: Path,
+    reader: Reader = default_reader,
+    max_claims: int = 60,
+    records: dict | None = None,
+    strict: bool = False,
 ) -> list[ClaimVerification]:
     """Утверждения отчёта → проверки. Без доказательств — unverified;
-    все ссылки сошлись — verified; иначе mismatch."""
+    все ссылки сошлись — verified; иначе mismatch. records — резолв ссылок на
+    результаты ({ref: RefCheck|{ok, detail}}); strict — утверждение о
+    выполненной проверке без ссылки на результат — mismatch (FNR-22 4.1.5)."""
     out: list[ClaimVerification] = []
     for raw in claims[:max_claims]:
         if not isinstance(raw, dict):
@@ -193,8 +278,24 @@ def verify_claims(
             evidence = [evidence]
         if not isinstance(evidence, list):
             evidence = []
-        checks = tuple(check_ref(e, root, reader) for e in evidence[:20])
+        checks = tuple(
+            _record_check(e, records) if parse_record_ref(e) else check_ref(e, root, reader)
+            for e in evidence[:20]
+        )
         shown_evidence = tuple(e if isinstance(e, (str, dict)) else str(e) for e in evidence[:20])
+        if (
+            strict
+            and is_verification_claim(text)
+            and not any(parse_record_ref(e) for e in evidence[:20])
+        ):
+            checks = checks + (
+                RefCheck(
+                    ref="(нет ссылки на результат)",
+                    ok=False,
+                    detail="утверждение о выполненной проверке требует ссылки на результат: "
+                    + RECORD_REF_FORMAT,
+                ),
+            )
         if not checks:
             status = STATUS_UNVERIFIED
         elif all(c.ok for c in checks):

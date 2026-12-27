@@ -45,7 +45,10 @@ def harness_server(sdk, req: RunRequest):
             tool(
                 "checklist_sync",
                 "Обновить живой чеклист этапа в БД/UI (mode: set|append|update, "
-                "kind: developer|reviewer|tester|psi, items: [{text, status, position?}])",
+                "kind: developer|reviewer|tester|psi, items: [{text, status, reason?, "
+                "position?}]). status: todo|in_progress|done|failed|closed|not_done; "
+                "не выполнил — not_done с reason (почему), а не done: гейт not_done не "
+                "пропускает; closed (неактуален) — тоже с reason",
                 {"kind": str, "mode": str, "items": list},
             )(checklist_sync_impl(req))
         )
@@ -111,7 +114,10 @@ def harness_server(sdk, req: RunRequest):
                 "next_step (≤1200, с файл:строка), pitfalls_and_dead_ends (≤1200), "
                 "workspace_state (≤500). Сумма ≤6000 симв. Плюс code_map (≤2500, "
                 "сверх суммы) — КАРТА КОДА «файл:строки — что там»: следующая сессия "
-                "читает нужное адресно, а не перечитывает файлы целиком. Капсулу "
+                "читает нужное адресно, а не перечитывает файлы целиком. Плюс "
+                "decisions {owner, session} (≤1000, в сумме): owner — каждая строка "
+                "с источником (постановка vN / comment:<id> / question:<id> / "
+                "канон:<навык>), session — решения сессии с обоснованием. Капсулу "
                 "получает свежая сессия после миграции",
                 {"sections": dict},
             )(save_handoff_impl(req))
@@ -179,7 +185,9 @@ def harness_server(sdk, req: RunRequest):
             "Проверить доказательства до отчёта. Формат claims — список ОБЪЕКТОВ "
             '{"text": "...", "evidence": ["путь:строка", …]}; строки и объекты '
             "без text не проверяются — инструмент вернёт их списком skipped с "
-            "причиной, а не молчаливый пустой результат.",
+            "причиной, а не молчаливый пустой результат. Утверждение о выполненной "
+            "проверке доказывается ссылкой на результат: check:<пачка>[/<id проверки>] "
+            "(пачку даёт harness_check и блок проверок контекста) или artifact:<вид>/v<N>.",
             {
                 "type": "object",
                 "properties": {"claims": {"type": "array"}},

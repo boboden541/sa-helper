@@ -11,19 +11,39 @@ from domain.verification.citations import (
     STATUS_MISMATCH,
     STATUS_UNVERIFIED,
     STATUS_VERIFIED,
+    record_refs,
     verify_claims,
 )
 from repository.models import TaskClaim, Unknown
 
 from daemon.scheduler.helpers import _chronicle
 
+# FNR-22 4.1.5: стадии, на которых утверждение «проверено» требует ссылки на
+# результат проверки (отчёты ревью и тестирования)
+STRICT_STAGE_KINDS = frozenset({"review", "acceptance"})
+STRICT_ARTIFACTS = frozenset({"review_report", "qa_report"})
+
+
+def strict_claims(stage_kind: str | None, artifact_kind: str | None = None) -> bool:
+    return stage_kind in STRICT_STAGE_KINDS or artifact_kind in STRICT_ARTIFACTS
+
 
 class OracleRecordsMixin:
-    async def _record_claims(self, session, task, run_id, report, cwd: str | None) -> dict:
-        """Проверка доказательств отчёта программой (резолвер file:line)."""
+    async def _record_claims(
+        self, session, task, run_id, report, cwd: str | None, stage_kind: str | None = None
+    ) -> dict:
+        """Проверка доказательств отчёта программой: file:line по рабочей копии,
+        check:/artifact: — по реестрам (FNR-22 4.1.5); на ревью и тестировании
+        утверждение о выполненной проверке без ссылки на результат — расхождение."""
         if not report.claims:
             return {}
-        verifications = verify_claims(report.claims, Path(cwd)) if cwd else []
+        from usecase.task.record_refs import resolve_record_refs
+
+        records = await resolve_record_refs(session, task, record_refs(report.claims))
+        strict = strict_claims(stage_kind, getattr(report, "artifact_kind", None))
+        verifications = (
+            verify_claims(report.claims, Path(cwd), records=records, strict=strict) if cwd else []
+        )
         counts = {STATUS_VERIFIED: 0, STATUS_MISMATCH: 0, STATUS_UNVERIFIED: 0}
         if not verifications and report.claims:
             # каталога нет — проверить нельзя; честно: непроверено
@@ -73,6 +93,24 @@ class OracleRecordsMixin:
                 )
             )
         return counts
+
+    def _resolve_records_factory(self, task, stage_kind: str | None):
+        """resolve_records(claims) для самопроверки verify_claims (FNR-22 4.1.5):
+        резолв check:/artifact: по реестрам и строгий режим стадии — агент видит
+        то же, что демон проверит после отчёта."""
+        maker = self._maker
+
+        async def resolve_records(claims: list) -> dict:
+            from repository.models import Task
+            from sqlalchemy import select
+            from usecase.task.record_refs import resolve_record_refs
+
+            async with maker() as s:
+                fresh = (await s.execute(select(Task).where(Task.id == task.id))).scalar_one()
+                records = await resolve_record_refs(s, fresh, record_refs(claims))
+            return {"records": records, "strict": strict_claims(stage_kind)}
+
+        return resolve_records
 
     async def _record_unknowns(self, session, task, run_id, report) -> int:
         """Реестр неизвестностей: upsert по нормализованному тексту вопроса."""

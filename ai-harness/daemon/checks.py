@@ -21,6 +21,10 @@
     glob-фильтры по дельте ветки задачи (проверка пропускается, если ни один
     изменённый путь не подошёл; дельту вычислить не удалось — ничего не
     отсекается).
+    FNR-22 4.1.3: scope visual (визуальная сверка) — как e2e, только на
+    приёмке; scope story — пакет приёмки истории, в прогонах задач не
+    исполняется. Проверки областей e2e/visual/story не пере-используются
+    никогда — исполняются перед каждым переходом заново (NO_REUSE_SCOPES).
 """
 
 from __future__ import annotations
@@ -39,6 +43,11 @@ MAX_CHECKS = 20
 MAX_CMD_LEN = 2000
 OUTPUT_TAIL = 1500
 CONFIG_CHECK = "checks-config"
+SCOPES = ("", "fast", "full", "e2e", "visual", "story")
+# FNR-22 4.1.3: результат этих областей зависит от чужих изменений (общие стили,
+# вливания соседей) — зелёная пачка по ним не переносится
+NO_REUSE_SCOPES = frozenset({"e2e", "visual", "story"})
+_ACCEPTANCE_SCOPES = ("e2e", "visual")
 
 
 class CheckConfigError(Exception):
@@ -55,7 +64,7 @@ class CheckDef:
     statuses: tuple[str, ...] = ()
     kinds: tuple[str, ...] = ()
     env: dict = field(default_factory=dict)
-    # FNR-21 FR-5.1: scope — профиль тяжести (fast|full|e2e); проверка без
+    # FNR-21 FR-5.1: scope — профиль тяжести (fast|full|e2e; FNR-22: visual|story); без
     # scope выполняется всегда, со scope — только в совпадающем профиле
     # (fast = рабочие статусы, full = приёмка; e2e — только на приёмке);
     # paths — glob-фильтры: проверка запускается, только если дельта ветки
@@ -105,7 +114,7 @@ def load_checks(project_root: Path) -> list[CheckDef]:
         except (TypeError, ValueError):
             timeout = 600
         scope = str(raw.get("scope") or "").strip().lower()
-        if scope not in ("", "fast", "full", "e2e"):
+        if scope not in SCOPES:
             scope = ""
         raw_paths = raw.get("paths")
         paths = (
@@ -163,8 +172,12 @@ def select_checks(
             applies = has_gate
         else:
             applies = status_kind in DEFAULT_KINDS
-        if applies and d.scope and profile:
-            applies = d.scope == profile or (d.scope == "e2e" and status_kind == "acceptance")
+        if applies and d.scope == "story":
+            applies = profile == "story"  # пакет приёмки истории, не прогон задачи
+        elif applies and d.scope and profile:
+            applies = d.scope == profile or (
+                d.scope in _ACCEPTANCE_SCOPES and status_kind == "acceptance"
+            )
         if applies and d.paths and changed is not None:
             applies = any(fnmatch.fnmatch(f, g) for f in changed for g in d.paths)
         if applies:

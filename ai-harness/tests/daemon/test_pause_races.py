@@ -226,7 +226,13 @@ def _report_script(**report_kwargs):
             status="success",
             summary_md="Готово: работа выполнена, предлагаю переход на ревью.",
             checklist_updates=[
-                {"checklist_kind": "developer", "item_position": 1, "new_status": "closed"}
+                {
+                    "checklist_kind": "developer",
+                    "item_position": 1,
+                    "new_status": "closed",
+                    # FNR-22 4.1.1: «неактуален» от агента — только с причиной
+                    "reason": "покрыт соседним пунктом",
+                }
             ],
             proposed_transition={"to": "review_ready", "reason": "готово"},
             relations_updates=[

@@ -61,6 +61,7 @@ async def checklist_get(
                 "kind": i.kind,
                 "text": i.text,
                 "status": i.status,
+                "reason": i.reason,
                 "level": i.level,
             }
             for i in rows
@@ -82,7 +83,8 @@ async def checklist_put(
     session: AsyncSession = Depends(get_session),
     actor: User = Depends(get_actor),
 ):
-    """Текстовый формат `- ~ x + !` и `#`–`#####` — парсинг на backend (ФТ-ah-9)."""
+    """Текстовый формат `- ~ x + ! ?` и `#`–`#####` — парсинг на backend (ФТ-ah-9);
+    причина «не выполнено»/«неактуален» — после « — » (FNR-22 4.1.1)."""
     import sqlalchemy as sa
     from repository.models import Task
 
