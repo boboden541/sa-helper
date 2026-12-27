@@ -277,6 +277,14 @@ class Daemon(
             except Exception as err:  # noqa: BLE001 — шаг не роняет тик
                 await session.rollback()
                 logging.getLogger("daemon").warning("сводка за сутки не удалась (%s)", err)
+            # файлы-магниты (СТ FNR-22 4.6.3): пересчёт раз в сутки на проект
+            try:
+                from daemon.scheduler.magnets import tick_magnets
+
+                summary["magnets"] = await tick_magnets(session, cfg)
+            except Exception as err:  # noqa: BLE001 — шаг не роняет тик
+                await session.rollback()
+                logging.getLogger("daemon").warning("пересчёт магнитов не удался (%s)", err)
             await self._retention_tick(session)
             return summary
 

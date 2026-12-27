@@ -15,6 +15,7 @@ from domain.model.enums import GIT_TASK_TYPES
 from infrastructure.paths import host_to_container, task_repo_root
 from repository.models import Project, Task, TaskBranch
 
+from daemon.scheduler.base_sync import merge_base_into_sync_task, on_story_sync, rerere_note
 from daemon.scheduler.helpers import _chronicle, log
 
 
@@ -119,25 +120,8 @@ class BranchFlowMixin:
             st = await sync_task_branch(
                 proj, refs.story_code, refs.base, task.repo_path, branch=refs.story_branch
             )
-            if st.get("synced"):
-                session.add(
-                    _chronicle(
-                        task.story_id,
-                        "auto",
-                        f"Ветка истории догнала «{refs.base}» "
-                        f"(auto-sync, {str(st.get('commit'))[:10]})",
-                    )
-                )
-            elif st.get("reason") in ("conflict", "dirty"):
-                session.add(
-                    _chronicle(
-                        task.id,
-                        "auto",
-                        f"Догон «{refs.base}» в ветку истории {refs.story_branch} не выполнен "
-                        f"({st.get('reason')}) — задача работает на текущей ветке истории, "
-                        "конфликт с базовой разрешает этап ПСИ истории",
-                    )
-                )
+            # СТ FNR-22 4.6.1: конфликт догона базы — сразу задача догона истории
+            await on_story_sync(session, task, refs, st)
         sync = await sync_task_branch(proj, task.code, parent, task.repo_path, branch=refs.branch)
         conflict: list[str] = []
         if sync.get("synced"):
@@ -146,7 +130,8 @@ class BranchFlowMixin:
                     task.id,
                     "auto",
                     f"Ветка задачи синхронизирована с «{parent}» "
-                    f"(auto-sync, {str(sync.get('commit'))[:10]})",
+                    f"(auto-sync, {str(sync.get('commit'))[:10]})"
+                    + (f"; {rerere_note(sync['rerere'])}" if sync.get("rerere") else ""),
                 )
             )
         elif sync.get("reason") == "conflict":
@@ -173,6 +158,11 @@ class BranchFlowMixin:
                     + (" — поручено агенту: коммит, затем git merge" if conflict else ""),
                 )
             )
+        if not conflict and refs.story_code:
+            # задача догона: база вливается в её ветку, конфликт — агенту
+            override = await merge_base_into_sync_task(session, task, refs, proj)
+            if override is not None:
+                return override
         return parent, conflict
 
     async def _merge_before_done(self, session, task) -> None:
@@ -232,6 +222,7 @@ class BranchFlowMixin:
 
     async def _merge_into_story(self, session, project, task, refs) -> None:
         from infrastructure.git.merge_guard import MergeGuardConfig
+        from infrastructure.git.protected_paths import allowed_deletions
         from infrastructure.git.worktree import ensure_task_worktree, merge_into_branch
 
         from daemon.config import load_daemon_settings
@@ -252,6 +243,8 @@ class BranchFlowMixin:
             cfg.get("daemon.merge_guard_max_lines"),
             cfg.get("daemon.merge_guard_exclude"),
             list(siblings),
+            protected=cfg.get("merge.protected_paths"),
+            allowed=allowed_deletions(task.description_md),  # СТ FNR-22 4.6.6 п.5
         )
         git_info = await merge_into_branch(
             host_to_container(project.path),
@@ -278,6 +271,8 @@ class BranchFlowMixin:
                     f"({str(merge_commit)[:10]}); в базовую ветку историю вливает человек через PR",
                 )
             )
+        if git_info.get("rerere"):  # СТ FNR-22 4.6.7 п.2
+            session.add(_chronicle(task.id, "auto", rerere_note(git_info["rerere"])))
         await session.commit()
 
     async def _mark_pr_ready(self, session, project, task, refs) -> None:
