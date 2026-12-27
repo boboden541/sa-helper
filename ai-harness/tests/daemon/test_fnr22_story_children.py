@@ -341,3 +341,51 @@ async def test_hot_file_overlap_waits_with_do_after(_test_db):
         async with maker() as s:
             await s.execute(sa.delete(AppSetting).where(AppSetting.key == "merge.hot_files"))
             await s.commit()
+
+
+async def test_hot_file_ignores_sibling_in_terminal_status_of_any_flow(_test_db):
+    """Схема со своими статусами (VITRINA: «zaversheno»): закрытая соседка
+    горячий файл не держит — по признаку статуса схемы, а не по ключу."""
+    from repository.models import FlowStatus
+
+    from daemon.scheduler.file_scope import hot_file_wait
+
+    maker = await _fresh(_test_db)
+    async with maker() as s:
+        await s.execute(sa.delete(AppSetting).where(AppSetting.key == "merge.hot_files"))
+        s.add(AppSetting(key="merge.hot_files", value="frontend/src/styles.css"))
+        await s.commit()
+    status_row = None
+    try:
+        async with maker() as s:
+            story = await _mk(s, "AH-1", "story", "in_progress")
+            other = await _mk(
+                s, "AH-2", "common_task", "in_progress", story=story, scope=["frontend/src/**"]
+            )
+            queued = await _mk(
+                s, "AH-3", "common_task", "todo", story=story, scope=["frontend/src/styles.css"]
+            )
+            await s.commit()
+            assert await hot_file_wait(s, queued)  # соседка работает — ждать
+            await s.commit()
+            status_row = (
+                await s.execute(
+                    sa.select(FlowStatus).where(
+                        FlowStatus.flow_version_id == other.flow_version_id,
+                        FlowStatus.status_key == "in_progress",
+                    )
+                )
+            ).scalar_one()
+            status_row.is_terminal = True  # как «zaversheno» в своей схеме проекта
+            await s.commit()
+            assert await hot_file_wait(s, queued) is None
+    finally:
+        async with maker() as s:
+            if status_row is not None:
+                await s.execute(
+                    sa.update(FlowStatus)
+                    .where(FlowStatus.id == status_row.id)
+                    .values(is_terminal=False)
+                )
+            await s.execute(sa.delete(AppSetting).where(AppSetting.key == "merge.hot_files"))
+            await s.commit()

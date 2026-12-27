@@ -17,7 +17,7 @@ from pathlib import Path
 
 import sqlalchemy as sa
 from domain.model.story_rules import parse_list_setting, path_matches
-from repository.models import AppSetting, Chronicle, Project, Task, TaskRelation
+from repository.models import AppSetting, Chronicle, FlowStatus, Project, Task, TaskRelation
 
 from daemon.scheduler.helpers import _chronicle
 
@@ -130,10 +130,21 @@ async def hot_file_wait(session, task) -> str | None:
         return None
     running = (
         await session.execute(
-            sa.select(Task).where(
+            sa.select(Task)
+            .outerjoin(
+                FlowStatus,
+                sa.and_(
+                    FlowStatus.flow_version_id == Task.flow_version_id,
+                    FlowStatus.status_key == Task.status_key,
+                ),
+            )
+            .where(
                 Task.story_id == task.story_id,
                 Task.id != task.id,
                 Task.status_key.notin_(_NOT_RUNNING),
+                # схемы со своими статусами: закрытые и стоящие — не «работающие»
+                sa.func.coalesce(FlowStatus.is_terminal, False).is_(False),
+                sa.func.coalesce(FlowStatus.is_blocking, False).is_(False),
                 Task.file_scope.is_not(None),
             )
         )
