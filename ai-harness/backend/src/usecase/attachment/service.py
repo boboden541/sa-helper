@@ -432,21 +432,48 @@ async def attach_path(
     return describe(Visible(att, task, None, ver))
 
 
+@dataclass(frozen=True)
+class Upload:
+    """Загруженный файл: имя от пользователя и временный файл на диске."""
+
+    filename: str
+    path: Path
+
+
+async def spool_upload(filename: str, read, limit: int, size_hint: int | None = None) -> Upload:
+    """Загрузка кусками во временный файл с подсчётом: целиком в память не
+    читается; больше предела — отказ без дочитывания. Удаляет вызывающий."""
+    if size_hint is not None and size_hint > limit:
+        raise AttachmentDenied(400, "превышен размер", tech=f"{size_hint} > {limit}")
+    fd, tmp = tempfile.mkstemp(prefix="att-upload-")
+    total = 0
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            while chunk := await read(1 << 20):
+                total += len(chunk)
+                if total > limit:
+                    raise AttachmentDenied(400, "превышен размер", tech=f"> {limit}")
+                fh.write(chunk)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+    return Upload(filename, Path(tmp))
+
+
 async def _upload_version(
-    session: AsyncSession, att: TaskAttachment, task: Task, filename: str, data: bytes
+    session: AsyncSession, att: TaskAttachment, task: Task, upload: Upload
 ) -> TaskAttachmentVersion:
     project_path = await _project_path(session, task)
     limit = await max_bytes(session)
-    if len(data) > limit:
-        raise AttachmentDenied(400, "превышен размер", tech=f"{len(data)} > {limit}")
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / store.safe_name(filename)
-        path.write_bytes(data)
-        try:
-            scan = await asyncio.to_thread(store.scan_entries, [(path.name, path)], limit, None)
-        except AttachmentError as err:
-            raise _bad(err) from err
-        ver, _ = await _new_version(session, att, task, project_path, [(path.name, path)], scan)
+    size = upload.path.stat().st_size
+    if size > limit:
+        raise AttachmentDenied(400, "превышен размер", tech=f"{size} > {limit}")
+    entries = [(store.safe_name(upload.filename), upload.path)]
+    try:
+        scan = await asyncio.to_thread(store.scan_entries, entries, limit, None)
+    except AttachmentError as err:
+        raise _bad(err) from err
+    ver, _ = await _new_version(session, att, task, project_path, entries, scan)
     return ver
 
 
@@ -458,11 +485,27 @@ async def attach_upload(
     name: str,
     description: str,
     filename: str,
-    data: bytes,
+    data: bytes | None = None,
+    upload: Upload | None = None,
     is_reference: bool = False,
 ) -> dict:
+    """upload — файл, уже сохранённый кусками (API); data — байты (внутренние вызовы)."""
     ensure_human(actor)
     await _project_path(session, task)
+    if upload is None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "upload"
+            path.write_bytes(data or b"")
+            return await attach_upload(
+                session,
+                actor,
+                task,
+                name=name,
+                description=description,
+                filename=filename,
+                upload=Upload(filename, path),
+                is_reference=is_reference,
+            )
     att = await _prepare_row(
         session,
         actor,
@@ -474,7 +517,7 @@ async def attach_upload(
         include_mask=None,
         is_reference=bool(is_reference),
     )
-    ver = await _upload_version(session, att, task, filename, data)
+    ver = await _upload_version(session, att, task, upload)
     session.add(
         _chronicle(
             task.id,
@@ -523,7 +566,7 @@ async def refresh_attachment(
     actor,
     task: Task,
     name: str,
-    upload: tuple[str, bytes] | None = None,
+    upload: Upload | None = None,
 ) -> dict:
     ensure_human(actor)
     att = await _own(session, task, name)
@@ -531,12 +574,12 @@ async def refresh_attachment(
         if upload is None:
             raise AttachmentDenied(400, "для загруженного вложения приложите новый файл")
         before = await latest_version(session, att.id)
-        ver = await _upload_version(session, att, task, *upload)
+        ver = await _upload_version(session, att, task, upload)
         session.add(
             _chronicle(
                 task.id,
                 f"Вложение {name} обновлено: v{before.version if before else 0} → v{ver.version}, "
-                f"файл заменён ({store.safe_name(upload[0])})",
+                f"файл заменён ({store.safe_name(upload.filename)})",
                 actor,
             )
         )

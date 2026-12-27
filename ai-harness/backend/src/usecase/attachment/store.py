@@ -96,30 +96,63 @@ def _icloud_name(name: str) -> str | None:
     return None
 
 
+def _within(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def regular_target(path: Path, root: Path) -> Path | None:
+    """Обычный файл источника: FIFO, сокеты и устройства вешают чтение и не
+    материал; ссылка берётся, только если её цель — обычный файл внутри
+    источника (ссылка на /dev/zero или ~/.ssh не копируется)."""
+    try:
+        st = os.lstat(path)
+        if stat_mod.S_ISLNK(st.st_mode):
+            real = path.resolve(strict=True)
+            if not _within(real, root):
+                return None
+            st = os.stat(real)
+            path = real
+    except (OSError, RuntimeError):
+        return None
+    return path if stat_mod.S_ISREG(st.st_mode) else None
+
+
 def list_source(src: Path, mask: list[str] | None) -> list[tuple[str, Path]]:
-    """(относительный путь, абсолютный) файлов источника после маски.
+    """(относительный путь, абсолютный) обычных файлов источника после маски.
     Облачная заглушка внутри маски — отказ «файл в iCloud не скачан»."""
-    if src.is_file():
+    try:
+        root = src.resolve(strict=True)
+        st = os.stat(root)
+    except (OSError, RuntimeError) as err:
+        raise AttachmentError("путь не виден конвейеру — загрузите файл", tech=str(err)) from err
+    if stat_mod.S_ISREG(st.st_mode):
         stub = _icloud_name(src.name)
         if stub:
             raise AttachmentError("файл в iCloud не скачан на устройство", tech=str(src))
-        return [(src.name, src)]
+        return [(src.name, root)]
+    if not stat_mod.S_ISDIR(st.st_mode):
+        raise AttachmentError(
+            "вложением может быть только обычный файл или папка", tech=f"{src}: {st.st_mode:o}"
+        )
     found: list[tuple[str, Path]] = []
-    for dirpath, dirnames, filenames in os.walk(src):
+    for dirpath, dirnames, filenames in os.walk(root):  # по ссылкам на папки не ходит
         base = Path(dirpath)
         dirnames[:] = sorted(d for d in dirnames if d not in ALWAYS_EXCLUDE_DIRS)
         for name in sorted(filenames):
-            rel = (base / name).relative_to(src).as_posix()
+            rel = (base / name).relative_to(root).as_posix()
             stub = _icloud_name(name)
             if stub:
-                real_rel = (base / stub).relative_to(src).as_posix()
+                real_rel = (base / stub).relative_to(root).as_posix()
                 if in_mask(real_rel, mask):
                     raise AttachmentError(
                         "файл в iCloud не скачан на устройство", tech=f"{real_rel} ({src})"
                     )
                 continue
-            if in_mask(rel, mask):
-                found.append((rel, base / name))
+            if not in_mask(rel, mask):
+                continue
+            target = regular_target(base / name, root)
+            if target is not None:
+                found.append((rel, target))
     return found
 
 
@@ -150,7 +183,8 @@ def readability_of(rel: str, path: Path | None = None) -> str:
         return "partial"
     if path is not None and not ext:
         try:
-            head = path.read_bytes()[:_PROBE_BYTES]
+            with path.open("rb") as fh:
+                head = fh.read(_PROBE_BYTES)
             if b"\0" not in head:
                 head.decode("utf-8")
                 return "full"
@@ -313,7 +347,7 @@ def _stored_stats(version_dir: Path, rels: list[str]) -> dict[str, dict]:
     out: dict[str, dict] = {}
     for rel in rels:
         st = (version_dir / rel).stat()
-        out[rel] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+        out[rel] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "ctime_ns": st.st_ctime_ns}
     return out
 
 
@@ -408,9 +442,11 @@ def read_manifest(attachment_dir: Path, version: int) -> dict | None:
         return None
 
 
-def verify_version(attachment_dir: Path, version: int) -> list[str]:
+def verify_version(attachment_dir: Path, version: int, strict: bool = False) -> list[str]:
     """Файлы копии, расходящиеся с записанным конвейером (изменены, удалены,
-    добавлены). Пустой список — копия цела."""
+    добавлены). Пустой список — копия цела. Быстрый путь — размер, mtime и
+    ctime (ctime не подделать через touch -r); strict — sha каждого файла
+    (перед визуальной сверкой)."""
     manifest = read_manifest(attachment_dir, version)
     vdir = attachment_dir / f"v{version}"
     if manifest is None or not vdir.is_dir():
@@ -426,7 +462,12 @@ def verify_version(attachment_dir: Path, version: int) -> list[str]:
             bad.append(rel)
             continue
         known = stored.get(rel, {})
-        if known.get("size") == st.st_size and known.get("mtime_ns") == st.st_mtime_ns:
+        if (
+            not strict
+            and known.get("size") == st.st_size
+            and known.get("mtime_ns") == st.st_mtime_ns
+            and known.get("ctime_ns") == st.st_ctime_ns
+        ):
             continue
         if st.st_size != meta.get("size") or _sha(p) != meta.get("sha"):
             bad.append(rel)
@@ -463,5 +504,5 @@ def ensure_git_exclude(project_root: Path) -> None:
 
 
 def safe_name(filename: str) -> str:
-    name = Path(filename or "file").name.strip() or "file"
-    return re.sub(r"[\\/\x00]", "_", name)[:200]
+    name = re.sub(r"[\\/\x00]", "_", Path(filename or "file").name.strip())[:200]
+    return "file" if name in ("", ".", "..") else name

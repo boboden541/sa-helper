@@ -21,6 +21,8 @@ from usecase.task.context_bundle import build_context_md
 from usecase.task.create_task import CreateTaskInput, create_task
 
 ROOT = Path(__file__).resolve().parents[2]
+# свой заголовок интерфейса трекера: без него изменяющие запросы — 403 (CSRF)
+TRACKER = {"X-Harness-Request": "1"}
 
 
 @pytest.fixture
@@ -91,6 +93,7 @@ def _pdf() -> bytes:
 async def test_ac_4_3_1_1_story_attachments_visible_to_child_and_not_in_git(
     session, client, env, actor_id
 ):
+    client.headers.update(TRACKER)
     _, story = await _task(session, actor_id, "story", title="История с эталоном")
     _, child = await _task(session, actor_id, story_code=story.code, title="Ребёнок истории")
 
@@ -155,6 +158,7 @@ async def test_ac_4_3_1_1_story_attachments_visible_to_child_and_not_in_git(
 async def test_child_name_clash_with_story_and_inherited_is_read_only(
     session, client, env, actor_id
 ):
+    client.headers.update(TRACKER)
     _, story = await _task(session, actor_id, "story", title="История")
     _, child = await _task(session, actor_id, story_code=story.code, title="Ребёнок")
     ok = await client.post(
@@ -187,6 +191,7 @@ async def test_child_name_clash_with_story_and_inherited_is_read_only(
 async def test_ac_4_3_1_2_outside_roots_and_icloud_stub_rejected(
     session, client, env, actor_id, tmp_path
 ):
+    client.headers.update(TRACKER)
     _, task = await _task(session, actor_id)
     outside = tmp_path / "elsewhere"
     outside.mkdir()
@@ -230,6 +235,7 @@ async def test_ac_4_3_1_2_outside_roots_and_icloud_stub_rejected(
 
 
 async def test_size_limit_and_single_source(session, client, env, actor_id):
+    client.headers.update(TRACKER)
     _, task = await _task(session, actor_id)
     session.add(AppSetting(key=service.MAX_MB_KEY, value="1"))
     await session.commit()
@@ -341,6 +347,7 @@ async def test_source_unavailable_keeps_last_version_with_warning(session, env, 
 async def test_ac_4_3_1_4_agent_cannot_create_or_change(
     session, client, env, actor_id, monkeypatch
 ):
+    client.headers.update(TRACKER)
     human, task = await _task(session, actor_id)
     agent = await _agent(session)
     with pytest.raises(service.AttachmentDenied) as denied:
@@ -428,6 +435,7 @@ async def test_store_tampering_detected_and_repaired_from_source(session, env, a
 
 
 async def test_ac_4_3_1_5_docx_and_xlsx_text_representations(session, client, env, actor_id):
+    client.headers.update(TRACKER)
     import docx
     import openpyxl
 
@@ -507,6 +515,7 @@ async def test_ac_4_3_1_6_backup_archives_attachment_store(session, env, actor_i
 
 
 async def test_file_view_listing_and_traversal(session, client, env, actor_id):
+    client.headers.update(TRACKER)
     _, task = await _task(session, actor_id)
     res = await client.post(
         f"/api/v1/tasks/{task.code}/attachments",
@@ -534,6 +543,7 @@ async def test_file_view_listing_and_traversal(session, client, env, actor_id):
 
 
 async def test_remove_then_reattach_continues_versions(session, client, env, actor_id):
+    client.headers.update(TRACKER)
     _, task = await _task(session, actor_id)
     url = f"/api/v1/tasks/{task.code}/attachments"
     payload = {
@@ -553,6 +563,7 @@ async def test_remove_then_reattach_continues_versions(session, client, env, act
 
 
 async def test_refresh_endpoint_and_patch_mask(session, client, env, actor_id):
+    client.headers.update(TRACKER)
     _, task = await _task(session, actor_id)
     url = f"/api/v1/tasks/{task.code}/attachments"
     assert (

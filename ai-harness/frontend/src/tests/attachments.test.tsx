@@ -9,6 +9,8 @@ import type { Attachment } from '../api/attachments'
 const state = vi.hoisted(() => ({
   items: [] as unknown[],
   checkError: null as string | null,
+  listError: null as string | null,
+  patchError: null as string | null,
   added: [] as unknown[],
 }))
 
@@ -17,7 +19,10 @@ vi.mock('../api/attachments', async (orig) => {
   return {
     ...real,
     attachmentsApi: {
-      list: async () => ({ items: state.items }),
+      list: async () => {
+        if (state.listError) throw new Error(state.listError)
+        return { items: state.items }
+      },
       check: async () => {
         if (state.checkError) throw new Error(state.checkError)
         return { ok: true, path: '/x', isFolder: true, files: 3, sizeBytes: 10, readability: 'full', readabilityCounts: { full: 3, partial: 0, none: 0 } }
@@ -26,7 +31,10 @@ vi.mock('../api/attachments', async (orig) => {
       files: async () => ({ files: [], derived: [] }),
       fileUrl: () => '/f',
       refresh: async () => ({}),
-      patch: async () => ({}),
+      patch: async () => {
+        if (state.patchError) throw new Error(state.patchError)
+        return {}
+      },
       remove: async () => undefined,
     },
   }
@@ -45,6 +53,8 @@ beforeEach(() => {
   cleanup()
   state.items = []
   state.checkError = null
+  state.listError = null
+  state.patchError = null
   state.added = []
 })
 
@@ -99,5 +109,40 @@ describe('AttachmentsBlock (СТ FNR-22 5.5)', () => {
     fireEvent.click(screen.getByText('Прикрепить'))
     await vi.waitFor(() => expect(state.added.length).toBe(1))
     expect(state.added[0]).toMatchObject({ mode: 'path', name: 'prototype', sourcePath: '/Users/me/p' })
+  })
+
+  it('list_error_shown: сбой загрузки списка — ошибка, а не «Вложений нет»', async () => {
+    state.listError = 'HTTP 500'
+    render(<AttachmentsBlock code="AH-400" />)
+    expect((await screen.findByRole('alert')).textContent).toContain('Список вложений не загрузился: HTTP 500')
+    expect(screen.queryByText(/Вложений нет/)).toBeNull()
+  })
+
+  it('form_validates_name_and_description: имя и описание проверяются до отправки', async () => {
+    render(<AttachmentsBlock code="AH-400" />)
+    fireEvent.click(await screen.findByText('＋ вложение'))
+    fireEvent.change(screen.getByLabelText(/Имя/), { target: { value: 'плохое имя' } })
+    fireEvent.change(screen.getByLabelText(/Описание/), { target: { value: 'Достаточно длинное описание' } })
+    fireEvent.change(screen.getByLabelText(/Путь на устройстве/), { target: { value: '/Users/me/p' } })
+    fireEvent.click(screen.getByText('Прикрепить'))
+    expect((await screen.findByRole('alert')).textContent).toContain('латиница, цифры и дефис')
+    fireEvent.change(screen.getByLabelText(/Имя/), { target: { value: 'ok-name' } })
+    fireEvent.change(screen.getByLabelText(/Описание/), { target: { value: 'коротко' } })
+    fireEvent.click(screen.getByText('Прикрепить'))
+    expect((await screen.findByRole('alert')).textContent).toContain('не короче 10 символов')
+    expect(state.added).toEqual([])
+  })
+
+  it('edit_closes_after_success_only: ошибка сохранения оставляет форму открытой', async () => {
+    state.items = [att({})]
+    state.patchError = 'имя занято в истории'
+    render(<AttachmentsBlock code="AH-400" />)
+    fireEvent.click(await screen.findByText('Изменить'))
+    fireEvent.click(screen.getByText('Сохранить'))
+    expect((await screen.findByRole('alert')).textContent).toContain('имя занято в истории')
+    expect(screen.getByLabelText('Описание вложения')).toBeTruthy()
+    state.patchError = null
+    fireEvent.click(screen.getByText('Сохранить'))
+    await vi.waitFor(() => expect(screen.queryByLabelText('Описание вложения')).toBeNull())
   })
 })
