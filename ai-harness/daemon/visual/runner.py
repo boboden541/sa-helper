@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import shutil
@@ -21,6 +22,8 @@ from pathlib import Path
 from usecase.attachment.refs import AttRef, att_names, substitute_att, used_versions
 
 from daemon.checks import CheckDef, CheckOutcome
+
+log = logging.getLogger("daemon.visual")
 
 SCRIPT = Path(__file__).with_name("visual_check.mjs")
 REPORTS_DIR = ".harness/reports"
@@ -93,10 +96,19 @@ async def visual_context(session, task, project_root: str | None) -> KindContext
     if not project_root:
         return None
     from usecase.attachment.refresh import prepare_for_check
+    from usecase.attachment.refs import current_attachment_refs
 
-    refs, problems = await prepare_for_check(session, task)
-    view = passport_view(project_root, task.code)
-    return KindContext(task.code, str(project_root), refs, view, tuple(problems))
+    code, task_id = task.code, task.id
+    try:
+        refs, problems = await prepare_for_check(session, task)
+    except Exception as err:  # noqa: BLE001 — сбой вложений не срывает запись пачки
+        log.warning("attachments prepare failed for %s", code, exc_info=True)
+        await session.rollback()
+        fresh = await session.get(type(task), task_id)
+        refs = await current_attachment_refs(session, fresh) if fresh is not None else {}
+        problems = [f"версии вложений не сняты перед сверкой: {err}"[:300]]
+    view = passport_view(project_root, code)
+    return KindContext(code, str(project_root), refs, view, tuple(problems))
 
 
 def _unknown(defn: CheckDef, reason: str, started: float | None = None) -> CheckOutcome:

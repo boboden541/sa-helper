@@ -390,3 +390,23 @@ async def test_daemon_reruns_visual_each_transition_and_records_artifacts(
     finally:
         async with maker() as s:
             await _restore_project_path(s, old)
+
+
+async def test_visual_context_survives_attachment_refresh_failure(_test_db, monkeypatch):
+    """Сбой снятия версий вложений не срывает пачку: контекст с проблемой-неизвестностью."""
+    import usecase.attachment.refresh as refresh
+    from repository.models import Task
+
+    from daemon.visual.runner import visual_context
+    from tests.daemon.test_heartbeat_retry import _maker, _ready_task
+
+    async def boom(session, task):
+        raise OSError("диск недоступен")
+
+    monkeypatch.setattr(refresh, "prepare_for_check", boom)
+    _agent, code = await _ready_task(_test_db, status="in_testing")
+    async with _maker(_test_db)() as s:
+        task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        ctx = await visual_context(s, task, "/tmp")
+    assert ctx is not None and ctx.att_refs == {}
+    assert "версии вложений не сняты" in ctx.problems[0]
