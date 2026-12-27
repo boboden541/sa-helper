@@ -1,7 +1,8 @@
 """Вливание детей истории и проверки приёмки (СТ FNR-22 4.2.4 п.4).
 
-- ребёнок, кроме задачи приёмки, не может влить правку `.harness/acceptance/`
-  (замороженные пути защиты вливания, infrastructure/git/frozen_paths.py);
+- ребёнок, кроме задачи приёмки, не может влить правку каталога приёмки своей
+  истории (замороженные пути защиты вливания, infrastructure/git/frozen_paths.py);
+  задача догона базы — кроме путей, совпадающих с базой;
 - вливание задачи приёмки, меняющее уже заведённые проверки, — это возврат
   задачи приёмки: запись в хронику истории.
 """
@@ -10,17 +11,24 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from daemon.acceptance import ACCEPTANCE_FILE, ACCEPTANCE_ROOT, acceptance_dir
-from daemon.scheduler.acceptance_checks import is_acceptance_task
+from daemon.acceptance import ACCEPTANCE_FILE, acceptance_dir
+from daemon.scheduler.acceptance_checks import has_tag, is_acceptance_task
 from daemon.scheduler.helpers import _chronicle
 
 
-async def acceptance_freeze(session, task, guard):
-    """Защита вливания ребёнка: каталог приёмки заморожен для всех, кроме
-    задачи приёмки (её правки проверок — по постановке)."""
-    if guard is None or await is_acceptance_task(session, task.id):
+async def acceptance_freeze(session, task, guard, base: str | None = None):
+    """Защита вливания ребёнка: каталог приёмки своей истории заморожен для
+    всех, кроме задачи приёмки (её правки проверок — по постановке). Задача
+    догона приносит базу: совпадающее с базой (base) правкой не считается."""
+    if guard is None or not task.story_id or await is_acceptance_task(session, task.id):
         return guard
-    return replace(guard, frozen_paths=(ACCEPTANCE_ROOT + "/",))
+    story = await session.get(type(task), task.story_id)
+    if story is None:
+        return guard
+    from daemon.scheduler.base_sync import SYNC_TAG
+
+    same_as = base if base and await has_tag(session, task.id, SYNC_TAG) else None
+    return replace(guard, frozen_paths=(acceptance_dir(story.code) + "/",), frozen_same_as=same_as)
 
 
 async def note_acceptance_merge(session, task, story, root: str, merge_commit: str) -> None:

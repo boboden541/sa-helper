@@ -47,25 +47,32 @@ class AcceptanceRunContext:
     story_description: str = ""
 
 
-async def is_acceptance_task(session, task_id) -> bool:
+async def has_tag(session, task_id, label: str) -> bool:
     found = await session.execute(
         sa.text(
             "SELECT 1 FROM task_tag tt JOIN tag t ON t.id = tt.tag_id "
             "WHERE tt.task_id = :i AND lower(t.label) = :l LIMIT 1"
         ),
-        {"i": str(task_id), "l": ACCEPTANCE_TAG},
+        {"i": str(task_id), "l": label.lower()},
     )
     return found.first() is not None
+
+
+async def is_acceptance_task(session, task_id) -> bool:
+    return await has_tag(session, task_id, ACCEPTANCE_TAG)
 
 
 async def run_path_guard(session, task) -> dict:
     """Конфиг охраны путей прогона: вложения закрыты всем, каталог приёмки
     истории открыт только её задаче приёмки (daemon/runner/path_guard.py)."""
+    from usecase.task.git_refs import branch_names
+
     from daemon.runner.path_guard import guard_config
 
     story = await session.get(type(task), task.story_id) if task.story_id else None
     acc = bool(story) and await is_acceptance_task(session, task.id)
-    return guard_config(task.code, story.code if story else None, acc)
+    story_branch = (await branch_names(session, task)).story_branch if story else None
+    return guard_config(task.code, story.code if story else None, acc, story_branch)
 
 
 async def run_context(session, task) -> AcceptanceRunContext | None:
