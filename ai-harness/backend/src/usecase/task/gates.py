@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlalchemy as sa
 from domain.transition.engine import ChecklistState, GateData
-from repository.models import Checklist, ChecklistItem, Task, TaskArtifact, TaskRelation, TaskType
+from repository.models import Checklist, ChecklistItem, Task, TaskArtifact, TaskType
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from usecase.journal.checklist_rules import OPEN_STATUSES
@@ -42,18 +42,11 @@ async def load_gate_data(session: AsyncSession, task: Task) -> GateData:
     for kind in kinds:
         checklists.setdefault(kind, ChecklistState(exists=True))
 
-    # жёсткие связи: каноническая запись (this blocked_by other) — other не закрыт
-    blockers = (
-        await session.execute(
-            sa.select(Task.code, Task.title)
-            .join(TaskRelation, TaskRelation.to_task == Task.id)
-            .where(
-                TaskRelation.from_task == task.id,
-                TaskRelation.kind == "blocked_by",
-                Task.status_key.notin_(("done", "canceled")),
-            )
-        )
-    ).all()
+    # жёсткие связи: каноническая запись (this blocked_by other); у детей одной
+    # истории связь снимает вливание предшественника (FNR-22 4.2.3)
+    from usecase.task.blockers import open_blockers
+
+    blockers = await open_blockers(session, task)
 
     # артефакты этапов: какие kind уже записаны (гейт cond_artifact, engine.py)
     artifact_kinds = (
@@ -129,7 +122,7 @@ async def load_gate_data(session: AsyncSession, task: Task) -> GateData:
 
     return GateData(
         checklists=checklists,
-        open_blockers=tuple((code, title) for code, title in blockers),
+        open_blockers=tuple((b.code, b.title, b.reason) for b in blockers),
         artifacts={k: True for k in artifact_kinds},
         psi_failed=psi_failed,
         plan_stale=plan_stale,

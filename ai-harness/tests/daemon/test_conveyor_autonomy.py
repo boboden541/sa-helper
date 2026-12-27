@@ -201,21 +201,33 @@ async def test_create_tasks_strict_rejects_thin_spec_and_links_order(_test_db):
             await tool(
                 {
                     "tasks": [
-                        {"title": "Основа", "description_md": FULL_SPEC, "tags": ["ui"]},
+                        {
+                            "title": "Основа",
+                            "description_md": FULL_SPEC,
+                            "tags": ["ui"],
+                            "file_scope": ["frontend/src/tokens.css"],
+                        },
                         {
                             "title": "Доска",
                             "description_md": FULL_SPEC,
                             "tags": ["ui", "needs_e2e"],
                             "depends_on": ["Основа"],
+                            "file_scope": ["frontend/src/board/**"],
                         },
                         {"title": "Скупая", "description_md": "см. concept.md", "tags": ["ui"]},
                         {"title": "Без контура", "description_md": FULL_SPEC, "tags": []},
+                        # FNR-22 4.2.4: первой создаётся «Проверки приёмки», где бы ни стояла
+                        {
+                            "title": "Проверки приёмки",
+                            "description_md": FULL_SPEC,
+                            "tags": ["acceptance", "ui"],
+                        },
                     ]
                 }
             )
         )["content"][0]["text"]
     )
-    assert [c["title"] for c in payload["created"]] == ["Основа", "Доска"]
+    assert [c["title"] for c in payload["created"]] == ["Проверки приёмки", "Основа", "Доска"]
     assert len(payload["failed"]) == 2
     assert any("тега контура" in f for f in payload["failed"])
     async with _maker(_test_db)() as s:

@@ -275,6 +275,9 @@ class BranchFlowMixin:
                     f"({str(merge_commit)[:10]}); в базовую ветку историю вливает человек через PR",
                 )
             )
+        elif tb.merged_at is None:
+            # ветка уже в истории (нечего вливать) — факт вливания для соседей (FNR-22 4.2.3)
+            tb.merged_at = sa.func.now()
         if git_info.get("rerere"):  # СТ FNR-22 4.6.7 п.2
             session.add(_chronicle(task.id, "auto", rerere_note(git_info["rerere"])))
         await session.commit()

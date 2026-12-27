@@ -109,6 +109,7 @@ export interface TaskCard {
   psiPath?: string | null
   repoPath?: string | null
   dossierPath?: string | null
+  fileScope?: string[] | null
   repoUrl?: string | null
   branch?: string | null
   branchParent?: string | null

@@ -181,10 +181,30 @@ async def story_acceptance_outcomes(
             )
         ]
     outcomes = [coverage_outcome(ctx, spec)] if ctx.is_acceptance else []
+    vctx = await _kind_context(maker, task, ctx.project_root)
     for d in bind_dir(defs, ctx.story_code, str(exec_dir)):
         limit = d.timeout_sec if d.timeout_sec != 600 else timeout  # 600 — «не задан»
-        outcomes.append(await run_check(d, Path(cwd), limit))
+        if d.kind == "design_review":
+            continue  # дизайн-ревью исполняет демон после пачки по свежим сверкам
+        if d.kind == "visual":
+            from daemon.visual.runner import run_visual_check
+
+            outcomes.append(await run_visual_check(d, Path(cwd), limit, vctx))
+            continue
+        refs = vctx.att_refs if vctx is not None else None
+        outcomes.append(await run_check(d, Path(cwd), limit, att_refs=refs))
     return outcomes
+
+
+async def _kind_context(maker, task, project_root):
+    """Вложения и паспорт для проверок приёмки (визуальная сверка, {att:<имя>})."""
+    from repository.models import Task
+
+    from daemon.visual.runner import visual_context
+
+    async with maker() as s:
+        fresh = await s.get(Task, task.id)
+        return await visual_context(s, fresh, project_root) if fresh is not None else None
 
 
 async def add_story_acceptance(

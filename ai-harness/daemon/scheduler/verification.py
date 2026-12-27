@@ -24,13 +24,8 @@ from daemon.checks import (
 )
 from daemon.questions import open_question
 from daemon.scheduler.helpers import (
-    CHILD_TAGS_TOTAL_LIMIT,
     STALL_EXEMPT_OUTCOMES,
     _chronicle,
-    active_child_titles,
-    fit_child_title,
-    norm_task_title,
-    normalize_child_tags,
 )
 
 
@@ -49,7 +44,6 @@ class VerificationMixin:
     async def _task_cwd(self, session, task) -> tuple[str | None, str | None]:
         """(каталог прогона в координатах контейнера, корень репозитория проекта)."""
         from infrastructure.paths import host_to_container, task_repo_root
-        from repository.models import Project
 
         project = await session.get(Project, task.project_id)
         if not project or not project.path:
@@ -382,6 +376,9 @@ class VerificationMixin:
                 await self._record_unknowns(s, fresh, run_id, report)
                 if not status_left:
                     await self._record_stall(s, fresh, fp, report, outcomes)
+                from daemon.scheduler.file_scope import note_zone_hits  # FNR-22 4.6.4
+
+                await note_zone_hits(s, fresh)
                 await s.commit()
         except Exception:  # noqa: BLE001 — оракулы не должны ронять отчёт
             import logging
@@ -476,137 +473,6 @@ class VerificationMixin:
             )
 
         return ask_person
-
-    def _create_tasks_factory(self, task, agent_id, cfg: dict | None = None):
-        """create_tasks(tasks) для раннера (AH-196): дети истории создаются ПО ХОДУ
-        РАБОТЫ — та же доменная логика, что у блока tasks_create отчёта (AH-195):
-        доменный create_task от агента прогона минует модерацию (дети сразу todo),
-        коды — очередные номера проекта, идемпотентность по нормализованному
-        title — общий хелпер с отчётом (helpers.active_child_titles). Колбэк
-        открывает свою сессию; задача прогона не история — ошибка инструмента.
-
-        25.12.2026 (план «конвейер без владельца», B-1.4/2.2/2.3): постановка
-        ребёнка проверяется на полноту (daemon.task_spec_check), теги контура
-        обязательны, порядок — полем depends_on (заголовки или коды): связь
-        blocked_by заводится сразу, и автостарт не берёт ребёнка до готовности
-        основы (AH-384: AUTO_START взял всех 8 детей за 35 секунд)."""
-        cfg_spec_mode = (cfg or {}).get("daemon.task_spec_check") or "strict"
-
-        async def create_tasks(tasks: list[dict]) -> dict:
-            from domain.model.validators import DomainError
-            from usecase.story.reference import is_story
-            from usecase.task.create_task import CreateTaskInput, create_task
-
-            async with self._maker() as s:
-                story = (
-                    await s.execute(sa.select(Task).where(Task.id == task.id))
-                ).scalar_one_or_none()
-                if story is None or not await is_story(s, story):
-                    raise ValueError(
-                        "Задача прогона не история — подзадачи создаются только у истории"
-                    )
-                project = await s.get(Project, story.project_id)
-                if project is None:
-                    raise ValueError("Проект истории не найден")
-                agent = await s.get(User, agent_id)
-                if agent is None:
-                    raise ValueError("Агент прогона не найден")
-                # простые значения до цикла: create_task коммитит сессию
-                story_id, story_code, story_priority = story.id, story.code, story.priority
-                mnemonic = project.mnemonic
-                active = await active_child_titles(s, story_id)
-                created: list[dict] = []
-                skipped: list[str] = []
-                failed: list[str] = []
-                pending_deps: list[tuple[str, list[str]]] = []
-                for item in tasks:
-                    if not isinstance(item, dict):
-                        failed.append(f"элемент не объект: {str(item)[:80]}")
-                        continue
-                    title = norm_task_title(str(item.get("title") or ""))
-                    title, desc = fit_child_title(title, str(item.get("description_md") or ""))
-                    if not title:
-                        failed.append("пустой title")
-                        continue
-                    if title in active:
-                        skipped.append(title)
-                        continue
-                    # B-1.4 (решение владельца 25.12): постановка ребёнка —
-                    # самостоятельная и полная; неполную возвращаем агенту с
-                    # перечнем недостающего (исправит в той же сессии)
-                    spec_mode = (cfg_spec_mode or "strict").strip().lower()
-                    if spec_mode in ("strict", "warn"):
-                        from domain.model.task_spec import check_task_spec
-
-                        tags_in = normalize_child_tags(item.get("tags"))
-                        spec = check_task_spec(desc, tags_in)
-                        if not set(tags_in) & {"ui", "backend", "db"}:
-                            spec.ok = False
-                            spec.problems.append(
-                                "нет тега контура (ui | backend | db) — по нему демон "
-                                "поднимает стенд задачи"
-                            )
-                        if not spec.ok and spec_mode == "strict":
-                            failed.append(f"«{title[:80]}» — {spec.message()}")
-                            continue
-                    priority = item.get("priority")
-                    if priority not in ("low", "medium", "high", "critical"):
-                        priority = story_priority  # нет/битый — дефолт: приоритет истории
-                    try:
-                        child = await create_task(
-                            s,
-                            agent,
-                            CreateTaskInput(
-                                project_mnemonic=mnemonic,
-                                type_key=item.get("type_key") or "common_task",
-                                title=title,
-                                priority=priority,
-                                author_tag="by_ai",
-                                # AH-378: теги ребёнка по ходу работы; та же
-                                # нормализация, что у блока tasks_create отчёта
-                                tags=normalize_child_tags(item.get("tags")),
-                                max_tags=CHILD_TAGS_TOTAL_LIMIT,
-                                description_md=desc,
-                                story_code=story_code,
-                            ),
-                        )
-                    except DomainError as err:  # noqa: PERF203 — один элемент не роняет остальные
-                        failed.append(f"«{title[:80]}» — {err.message}")
-                        continue
-                    created.append({"code": child.code, "title": title})
-                    active.add(title)  # повтор title внутри одного вызова — тоже дубль
-                    deps = item.get("depends_on") or []
-                    if isinstance(deps, str):
-                        deps = [deps]
-                    if deps:
-                        pending_deps.append((child.code, [str(d) for d in deps]))
-                # B-2.2: связи «заблокирована до» — после создания всех детей
-                # вызова (зависимость может указывать на соседа по заголовку)
-                from daemon.scheduler.child_deps import _link_child_dependencies
-
-                linked = await _link_child_dependencies(s, pending_deps, created, failed)
-                s.add(
-                    _chronicle(
-                        story_id,
-                        "agent",
-                        f"Подзадачи созданы агентом по ходу работы (create_tasks: "
-                        f"{len(created)} шт., пропущено дублей {len(skipped)}"
-                        + (f", связей «после» {linked}" if linked else "")
-                        + ")",
-                    )
-                )
-                if failed:
-                    s.add(
-                        _chronicle(
-                            story_id,
-                            "agent",
-                            "Не созданы подзадачи: " + "; ".join(failed)[:600],
-                        )
-                    )
-                await s.commit()
-                return {"created": created, "skipped": skipped, "failed": failed}
-
-        return create_tasks
 
     def _command_ask_factory(self, task, agent_id, run_id, cfg):
         """command_ask(command) для хука политики: согласие на рискованную команду."""
@@ -730,7 +596,6 @@ class VerificationMixin:
 
     async def _command_policy_for(self, session, task, cfg) -> dict:
         from infrastructure.stand import settings_trusted_hosts, stand_path, stand_trusted_hosts
-        from repository.models import Project
 
         from daemon.command_policy import policy_from_settings
 

@@ -91,14 +91,18 @@ def harness_tools_note(req: RunRequest) -> str:
     if req.create_tasks is not None:
         lines.append(
             "- mcp__harness__create_tasks — создать подзадачи истории по ходу работы "
-            "(список {title, description_md, priority, type_key, tags, depends_on}); "
+            "(список {title, description_md, priority, type_key, tags, depends_on, "
+            "file_scope}); всех детей — одним вызовом; "
             "демон вернёт коды. description_md — ПОЛНАЯ постановка по шаблону "
             "decomposer-methodology (разделы: как сейчас/как будет, что сделать, "
             "контракты, эталон интерфейса для ui, затрагиваемые компоненты, критерии "
             "приёмки, границы) — неполная вернётся в failed с перечнем недостающего. "
             "tags: обязателен контур ui|backend|db (+ needs_e2e для e2e в AC). "
             "depends_on: заголовки соседей этого вызова или коды задач — демон заведёт "
-            "связь «заблокирована до», и автостарт подождёт."
+            "связь «заблокирована до», и автостарт подождёт. file_scope: шаблоны путей, "
+            "которые задача меняет (обязателен). Первый ребёнок — «Проверки приёмки» с тегом "
+            "acceptance; каждый критерий истории — «AC истории N» у ребёнка или «уровень "
+            "истории» в плане."
         )
     lines.append(
         "- mcp__harness__verify_claims — ПРОВЕРЬ доказательства (claims) этим "

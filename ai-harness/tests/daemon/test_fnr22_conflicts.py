@@ -464,6 +464,9 @@ async def test_magnets_long_file_changed_by_two_tasks(maker, repo):
         assert await tick_magnets(s, cfg) >= 1
         project_id = (await _by_code(s, "AH-5")).project_id
         assert await magnet_files(s, project_id) == ["big.css"]
+        from daemon.scheduler.file_scope import hot_file_patterns
+
+        assert "big.css" in await hot_file_patterns(s, project_id)  # магнит — горячий файл
         assert await tick_magnets(s, cfg) == 0  # сегодня уже считали
         await s.execute(clear)
         await s.commit()
