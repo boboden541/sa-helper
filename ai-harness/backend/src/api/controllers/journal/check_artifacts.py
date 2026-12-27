@@ -81,5 +81,7 @@ async def check_artifact(
     if full is None:
         raise ApiError(404, "Файл отчёта не найден")
     return FileResponse(
-        full, media_type=_MEDIA[full.suffix.lower()], headers={"Cache-Control": "no-store"}
+        full,
+        media_type=_MEDIA[full.suffix.lower()],
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
     )
