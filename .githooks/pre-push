@@ -5,6 +5,10 @@
 # Работает и на Windows (Git Bash): путь к python берётся из .venv обеих раскладок.
 set -e
 cd "$(git rev-parse --show-toplevel)"
+# git отдаёт хуку свои переменные; из связанной рабочей копии GIT_DIR абсолютный,
+# и тесты, создающие временные репозитории, коммитили бы в настоящий (27.12.2026)
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
+  GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
 
 ROOT="$(pwd)"
 PY="$ROOT/ai-harness/.venv/bin/python"

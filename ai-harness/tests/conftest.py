@@ -14,6 +14,21 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend" / "src"))
 sys.path.insert(0, str(ROOT))
 
+# Тесты создают временные git-репозитории; унаследованный GIT_DIR (хук git,
+# связанная рабочая копия) направлял их команды в настоящий репозиторий:
+# 27.12.2026 pre-push сдвинул main и испортил конфиг. Окружение git — только своё.
+GIT_ENV_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+)
+for _var in GIT_ENV_VARS:
+    os.environ.pop(_var, None)
+
 # Креды переопределяются окружением (TEST_DATABASE_URL); дефолт — локальный
 # docker compose (постгрес на 5433, юзер/пароль из переменных compose).
 # Имя БД выводится из URL: раньше константа и URL расходились, и переопределение
