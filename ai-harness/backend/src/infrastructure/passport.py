@@ -177,7 +177,8 @@ def passport_problem(project_root: str | Path | None) -> str | None:
 
 def code_vars(code: str, cwd: str | None = None) -> dict[str, str]:
     """Плейсхолдеры кода задачи: {code} — как есть, {code_lc} — строчными без
-    разделителей (имена профилей и compose-проектов стендов)."""
+    разделителей (имена профилей и compose-проектов стендов); {cwd} — копия
+    проверяемого кода (пакет истории — копия предварительного слияния)."""
     out = {"code": code, "code_lc": re.sub(r"[^a-z0-9]", "", code.lower())}
     if cwd:
         out["cwd"] = cwd

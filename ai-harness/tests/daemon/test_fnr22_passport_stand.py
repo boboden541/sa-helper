@@ -174,3 +174,23 @@ async def test_e2e_without_passport_is_unknown_and_task_branch_passport_ignored(
     )
     e2e = {o.check: o for o in out}["e2e"]
     assert e2e.unknowns and "паспорт проверки проекта не принят" in e2e.unknowns[0]
+
+
+async def test_bring_up_gets_copy_under_test_as_cwd(tmp_path):
+    """Пакет истории: {cwd} команды start — копия проверяемого кода, сама команда
+    исполняется из основной копии (там инфраструктура стенда)."""
+    from infrastructure.passport import parse_passport
+
+    from daemon.scheduler.stand_passport import bring_up
+
+    root, copy = tmp_path / "root", tmp_path / "copy"
+    root.mkdir()
+    copy.mkdir()
+    p = parse_passport(
+        {"start": "echo {cwd} > got.txt", "stop": "true", "health": "", "urls": {"web": "w"}}
+    )
+    up = await bring_up(p, root, "AH-1", src=copy)
+    assert up.ok and up.values["cwd"] == str(copy)
+    assert (root / "got.txt").read_text().strip() == str(copy)
+    up = await bring_up(p, root, "AH-1")
+    assert (root / "got.txt").read_text().strip() == str(root)
