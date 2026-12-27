@@ -16,7 +16,12 @@ from domain.model.enums import GIT_TASK_TYPES
 from infrastructure.paths import host_to_container, task_repo_root
 from repository.models import Project, Task, TaskBranch
 
-from daemon.scheduler.base_sync import merge_base_into_sync_task, on_story_sync, rerere_note
+from daemon.scheduler.base_sync import (
+    merge_base_into_sync_task,
+    on_story_sync,
+    rerere_note,
+    sync_merge_guard,
+)
 from daemon.scheduler.helpers import _chronicle, log
 
 
@@ -250,6 +255,7 @@ class BranchFlowMixin:
         from daemon.scheduler.acceptance_merge import acceptance_freeze, note_acceptance_merge
 
         guard = await acceptance_freeze(session, task, guard, refs.base)  # FNR-22 4.2.4 п.4
+        guard = await sync_merge_guard(session, task, refs, guard)  # FNR-22 4.6.1 п.4
         # СТ FNR-22 4.2.5: пакет приёмки истории на предварительном слиянии —
         # пачка не готова → StoryPackPending (очередь), регрессия → возврат
         await self._merge_prechecks(refs, guard)  # дешёвые отказы — до дорогого пакета
@@ -314,7 +320,12 @@ class BranchFlowMixin:
         if not await branch_exists(root, refs.branch):
             return
         await check_protected_deletions(
-            root, refs.branch, refs.story_branch, guard.protected_paths, guard.allowed_deletions
+            root,
+            refs.branch,
+            refs.story_branch,
+            guard.protected_paths,
+            guard.allowed_deletions,
+            guard.base_deletions_ref,
         )
         await check_frozen_paths(root, refs.branch, refs.story_branch, guard)
 
