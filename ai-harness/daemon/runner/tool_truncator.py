@@ -154,6 +154,15 @@ def read_guard_hook(req: Any, max_lines: int):
             if data.get("tool_name") != "Read":
                 return {}
             inp = data.get("tool_input") or {}
+            outside = _outside_read_root(req, str(inp.get("file_path") or ""))
+            if outside:
+                return {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": outside,
+                    }
+                }
             if inp.get("offset") or inp.get("limit"):
                 return {}
             path = Path(str(inp.get("file_path") or ""))
@@ -179,6 +188,26 @@ def read_guard_hook(req: Any, max_lines: int):
             return {}
 
     return hook
+
+
+def _outside_read_root(req: Any, file_path: str) -> str:
+    """FNR-22 4.3.3: сессия с read_root (дизайн-ревьюер) читает только свой
+    каталог — код, дифф и отчёты исполнителя ей недоступны. Пусто — можно."""
+    root = getattr(req, "read_root", None)
+    if not root:
+        return ""
+    p = Path(file_path)
+    if not p.is_absolute():
+        p = Path(getattr(req, "cwd_path", None) or root) / p
+    try:
+        if p.resolve().is_relative_to(Path(root).resolve()):
+            return ""
+    except (OSError, ValueError):
+        pass
+    return (
+        f"AI-Harness: дизайн-ревью читает только каталог отчёта сверки ({root}); "
+        f"{file_path} вне его"
+    )
 
 
 def spill_name(tool_use_id: str) -> str:

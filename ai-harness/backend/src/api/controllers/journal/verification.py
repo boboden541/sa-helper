@@ -106,6 +106,7 @@ def _check_out(c: TaskCheck) -> dict:
         "claims": c.claims or [],
         "detail": c.detail,
         "durationMs": c.duration_ms,
+        "artifacts": c.artifacts,
         "createdAt": c.created_at.isoformat(),
     }
 

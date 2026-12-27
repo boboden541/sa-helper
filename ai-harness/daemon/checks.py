@@ -25,6 +25,11 @@
     приёмке; scope story — пакет приёмки истории, в прогонах задач не
     исполняется. Проверки областей e2e/visual/story не пере-используются
     никогда — исполняются перед каждым переходом заново (NO_REUSE_SCOPES).
+    FNR-22 4.3.2/4.3.3: kind — вид проверки: cmd (команда, по умолчанию),
+    visual (сверка с эталоном, исполнитель daemon/visual), design_review
+    (дизайн-ревью после сверки, daemon/scheduler/design_review.py). Для них
+    cmd не нужен, поля описания — в spec; область по умолчанию visual, фильтр
+    paths не применяется, пере-использования нет.
 """
 
 from __future__ import annotations
@@ -48,6 +53,9 @@ SCOPES = ("", "fast", "full", "e2e", "visual", "story")
 # вливания соседей) — зелёная пачка по ним не переносится
 NO_REUSE_SCOPES = frozenset({"e2e", "visual", "story"})
 _ACCEPTANCE_SCOPES = ("e2e", "visual")
+KINDS = ("cmd", "visual", "design_review")
+# строки дизайн-ревью в пачке: dr-<id визуальной сверки> (состав пачки для пере-использования)
+DESIGN_REVIEW_PREFIX = "dr-"
 
 
 class CheckConfigError(Exception):
@@ -71,6 +79,8 @@ class CheckDef:
     # задачи затронула хотя бы один подходящий путь
     scope: str = ""
     paths: tuple[str, ...] = ()
+    kind: str = "cmd"
+    spec: dict = field(default_factory=dict)  # описание visual/design_review
 
 
 @dataclass(frozen=True)
@@ -82,6 +92,7 @@ class CheckOutcome:
     unknowns: list[str] = field(default_factory=list)
     claims: list[dict] = field(default_factory=list)
     duration_ms: int | None = None
+    artifacts: dict | None = None  # отчёт и снимки визуальной сверки (task_check.artifacts)
 
 
 def load_checks(project_root: Path) -> list[CheckDef]:
@@ -104,6 +115,11 @@ def load_checks(project_root: Path) -> list[CheckDef]:
             continue
         cid = str(raw.get("id") or "").strip()
         cmd = str(raw.get("cmd") or raw.get("command") or "").strip()
+        kind = str(raw.get("kind") or "cmd").strip().lower()
+        if kind not in KINDS:
+            continue
+        if kind != "cmd":
+            cmd = cmd or f"<{kind}>"
         if not cid or not cmd or cid in seen:
             continue
         seen.add(cid)
@@ -116,6 +132,8 @@ def load_checks(project_root: Path) -> list[CheckDef]:
         scope = str(raw.get("scope") or "").strip().lower()
         if scope not in SCOPES:
             scope = ""
+        if kind != "cmd" and scope in ("", "fast", "full"):
+            scope = "visual"  # сверка зависит от чужих стилей — не пере-используется
         raw_paths = raw.get("paths")
         paths = (
             tuple(str(g).strip()[:200] for g in raw_paths if isinstance(g, str) and str(g).strip())[
@@ -140,9 +158,17 @@ def load_checks(project_root: Path) -> list[CheckDef]:
                 else {},
                 scope=scope,
                 paths=paths,
+                kind=kind,
+                spec=_kind_spec(raw) if kind != "cmd" else {},
             )
         )
     return out
+
+
+def _kind_spec(raw: dict) -> dict:
+    from daemon.visual.runner import SPEC_KEYS
+
+    return {k: raw[k] for k in SPEC_KEYS if k in raw}
 
 
 def select_checks(
@@ -178,7 +204,7 @@ def select_checks(
             applies = d.scope == profile or (
                 d.scope in _ACCEPTANCE_SCOPES and status_kind == "acceptance"
             )
-        if applies and d.paths and changed is not None:
+        if applies and d.paths and changed is not None and d.kind == "cmd":
             applies = any(fnmatch.fnmatch(f, g) for f in changed for g in d.paths)
         if applies:
             chosen.append((d, d.timeout_sec if d.timeout_sec != 600 else default_timeout))
@@ -312,14 +338,24 @@ async def run_checks(
     has_gate: bool = False,
     profile: str | None = None,
     base_branch: str | None = None,
+    kind_ctx=None,
 ) -> list[CheckOutcome]:
     """Все применимые проверки по очереди; каждая — свой таймаут. Дельта
-    ветки для paths-фильтра вычисляется один раз на пачку (FNR-21 FR-5.1)."""
+    ветки для paths-фильтра вычисляется один раз на пачку (FNR-21 FR-5.1).
+    kind_ctx — контекст задачи для визуальной сверки (daemon/visual);
+    дизайн-ревью исполняет демон после пачки, здесь оно пропускается."""
     out: list[CheckOutcome] = []
     changed = await changed_files(Path(cwd), base_branch) if any(d.paths for d in defs) else None
     for defn, timeout in select_checks(
         defs, status_key, status_kind, default_timeout, has_gate, profile=profile, changed=changed
     ):
+        if defn.kind == "design_review":
+            continue
+        if defn.kind == "visual":
+            from daemon.visual.runner import run_visual_check
+
+            out.append(await run_visual_check(defn, Path(cwd), timeout, kind_ctx))
+            continue
         out.append(await run_check(defn, cwd, timeout))
     return out
 

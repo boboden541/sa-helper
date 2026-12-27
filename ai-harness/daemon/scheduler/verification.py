@@ -74,6 +74,7 @@ class VerificationMixin:
         has_gate: bool = False,
         base_branch: str | None = None,
         only_ids: frozenset[str] | None = None,
+        kind_ctx=None,
     ) -> list[CheckOutcome]:
         """Проверки из .harness/checks.json корня проекта, запущенные в cwd прогона.
         Нет файла — пусто (гейт не мешает); файл нечитаем — неизвестность.
@@ -101,6 +102,7 @@ class VerificationMixin:
             has_gate,
             profile=profile,
             base_branch=base_branch,
+            kind_ctx=kind_ctx,
         )
 
     async def _record_checks(
@@ -120,6 +122,7 @@ class VerificationMixin:
                 unknowns=o.unknowns or None,
                 claims=o.claims or None,
                 duration_ms=o.duration_ms,
+                artifacts=o.artifacts,
             )
             for o in outcomes
         ]
@@ -282,6 +285,9 @@ class VerificationMixin:
                 from usecase.task.verify_stamp import CHECKS_STAMP_KIND, active_stamp
 
                 stamp = await active_stamp(s, task.id, CHECKS_STAMP_KIND)
+                from daemon.visual.runner import visual_context
+
+                vctx = await visual_context(s, task, project_root)
             outcomes: list[CheckOutcome] = []
             plan = None
             if stamp is not None and project_root and cwd:
@@ -307,12 +313,19 @@ class VerificationMixin:
                     has_gate,
                     base_branch=base_branch,
                     only_ids=plan.rerun if plan is not None else None,
+                    kind_ctx=vctx,
                 )
             if plan is not None and plan.rerun and plan.reuse:
                 from daemon.scheduler.check_reuse import carried_outcomes
 
                 async with maker() as s:
                     outcomes = await carried_outcomes(s, task.id, plan.reuse) + outcomes
+            if not reused:  # FNR-22 4.3.3: дизайн-ревью по свежим визуальным сверкам
+                from daemon.scheduler.design_review import run_design_reviews
+
+                outcomes = outcomes + await run_design_reviews(
+                    self, task, outcomes, project_root, cfg
+                )
             fp = await worktree_fingerprint(Path(cwd) if cwd else None)
             async with maker() as s:
                 fresh = (
@@ -673,6 +686,10 @@ class VerificationMixin:
         maker = self._maker
 
         async def self_check() -> dict:
+            from daemon.visual.runner import visual_context
+
+            async with maker() as s:
+                vctx = await visual_context(s, task, project_root)
             outcomes = await self._run_project_checks(
                 project_root,
                 cwd,
@@ -681,6 +698,7 @@ class VerificationMixin:
                 cfg,
                 has_gate,
                 base_branch=base_branch,
+                kind_ctx=vctx,
             )
             async with maker() as s:
                 rows = await self._record_checks(s, task.id, run_id, outcomes, origin="agent")

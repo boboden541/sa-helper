@@ -12,6 +12,7 @@ from fastapi import APIRouter
 from api.controllers.journal import (
     artifacts,
     assistant,
+    check_artifacts,
     checklists,
     chronicle,
     psi,
@@ -29,3 +30,4 @@ router.include_router(streams.router)
 router.include_router(checklists.router)
 router.include_router(artifacts.router)
 router.include_router(verification.router)
+router.include_router(check_artifacts.router)
