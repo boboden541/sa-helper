@@ -73,6 +73,9 @@ class MergeGuardConfig:
     allowed_deletions: tuple[str, ...] = ()
     # FNR-22 4.2.4: пути, которые вливаемая задача менять не может (каталог приёмки)
     frozen_paths: tuple[str, ...] = ()
+    # FNR-22 4.6.1: задача догона — удаление защищённого файла, которого нет и
+    # в базе (ссылка), пришло из базы и нарушением не считается
+    base_deletions_ref: str | None = None
 
     @classmethod
     def from_settings(
@@ -391,7 +394,7 @@ async def check_sibling_work_loss(
     нарушение → SiblingWorkLoss; предсказание не удалось → GitError."""
     cfg = cfg or MergeGuardConfig()
     await check_protected_deletions(
-        root, branch, target, cfg.protected_paths, cfg.allowed_deletions
+        root, branch, target, cfg.protected_paths, cfg.allowed_deletions, cfg.base_deletions_ref
     )
     violations = await find_sibling_work_loss(root, branch, target, cfg, keep_paths)
     if violations:

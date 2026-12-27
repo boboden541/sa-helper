@@ -258,17 +258,9 @@ class RunMixin:
                     if denied_block:
                         base_ctx = base_ctx + "\n\n" + denied_block
                 if sync_conflict:
-                    base_ctx += (
-                        "\n\n## Синхронизация ветки с родительской — конфликт (важно)\n"
-                        f"Перед прогоном демон не смог слить «{parent_branch}» в ветку "
-                        f"задачи — конфликт в файлах: "
-                        f"{', '.join(sync_conflict) or '(список недоступен)'}.\n"
-                        "Разреши конфликт сам и продолжай работу этапа на объединённом "
-                        "коде (незакоммиченные правки этих файлов — сначала коммит): "
-                        f"`git merge {parent_branch}`, устрани маркеры `<<<<<<<` "
-                        "(ЧУЖИЕ секции не выбрасывай — объединяй обе стороны), `git add`, "
-                        "`git commit` с осмысленным сообщением."
-                    )
+                    from daemon.scheduler.base_sync import sync_conflict_section
+
+                    base_ctx += sync_conflict_section(parent_branch, sync_conflict)
 
                 # handoff следующего прогона (СТ FNR_17 §4.3.4): последний
                 # закрытый прогон — обрыв ЭТОГО ЖЕ агента на том же статусе

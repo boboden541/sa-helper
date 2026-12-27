@@ -25,6 +25,8 @@ from daemon.scheduler.base_sync import SYNC_TAG
 from daemon.scheduler.scheduler import Daemon
 
 SKILL = ".claude/skills/hc/SKILL.md"
+KEEP = ".claude/skills/keep/SKILL.md"
+OLD = ".claude/skills/old/SKILL.md"
 _TRUNCATE = (
     "TRUNCATE task, task_run, chronicle, notification, task_branch, checklist, "
     "checklist_item, task_artifact, task_stamp, task_relation, task_tag "
@@ -59,6 +61,8 @@ def repo(tmp_path: Path) -> Path:
     _write(root / "app.css", "a {}\nb { color: red; }\nc {}\n")
     _write(root / "other.txt", "one\ntwo\nthree\n")
     _write(root / SKILL, "# правила\nстрока\n")
+    _write(root / KEEP, "# соседний навык\n")
+    _write(root / OLD, "# устаревший навык\n")
     _commit_all(root, "init")
     return root
 
@@ -246,13 +250,25 @@ async def test_base_sync_conflict_creates_one_sync_task(maker, repo):
         assert "other.txt" in tasks[0].file_scope
 
 
-async def test_sync_task_resolves_and_next_sync_is_clean(maker, repo):
-    """AC-4.6.1.3: задача догона получает конфликт базы в своей ветке; после
-    её вливания следующий догон базы в историю проходит без конфликта;
-    защищённый файл возвращён."""
+async def test_sync_task_ah384_layout_daemon_merges_base(maker, repo):
+    """AC-4.6.1.3 на раскладке AH-384: в копии задачи догона .claude — ссылка на
+    живую папку инструментов (skip-worktree). База правит навык, история его
+    удалила, плюс кодовый конфликт. Демон сам вливает базу: навык — из базы,
+    app.css — коммитом с маркерами; агент сводит и коммитит при ссылке; живая
+    папка не тронута; задуманное удаление из базы не останавливает вливание;
+    следующий догон базы в историю — чистый."""
+    from daemon.runner.tools_link import _link_agent_dir
+    from daemon.scheduler.base_sync import (
+        ConflictMarkersLeft,
+        MarkerFile,
+        sync_conflict_section,
+    )
+
     daemon = Daemon(maker, runner=None)
     wt = await _story_setup(maker, daemon, repo)
     _diverge(repo)
+    (repo / OLD).unlink()  # задуманное удаление в базе («Удаляет:» в задаче main)
+    _commit_all(repo, "main: устаревший навык удалён")
     async with maker() as s:
         await daemon._sync_before_run(s, await _by_code(s, "AH-2"), wt, "work")
         await s.commit()
@@ -262,22 +278,90 @@ async def test_sync_task_resolves_and_next_sync_is_clean(maker, repo):
         await s.commit()
         swt_task = await daemon._ensure_worktree(s, sync)
         await s.commit()
+        _link_agent_dir(str(repo / ".claude"), swt_task)  # как прогон агента
+        live_mtime = (repo / SKILL).stat().st_mtime_ns
+        story_branch = _git(repo / ".harness" / "worktrees" / "AH-1", "branch", "--show-current")
         parent, files = await daemon._sync_before_run(s, sync, swt_task, "work")
         await s.commit()
-    assert parent == "main" and "app.css" in files
-    # агент: git merge main, сводит обе стороны, навык — из базы
-    subprocess.run(["git", "merge", "main"], cwd=swt_task, capture_output=True)
+        notes = await _notes(s, sync.code)
+    assert parent == story_branch and files == ["app.css"]
+    assert all(isinstance(f, MarkerFile) for f in files)
+    assert "`git merge` не нужен" in sync_conflict_section(parent, files)
+    assert any("влита демоном" in n and SKILL in n for n in notes)
+    assert (swt_task / ".claude").is_symlink()
+    assert _git(swt_task, "show", f"HEAD:{SKILL}").endswith("новое правило")
+    css = (swt_task / "app.css").read_text(encoding="utf-8")
+    assert "<<<<<<<" in css and "|||||||" in css and ">>>>>>>" in css
+    assert _git(swt_task, "status", "--porcelain") == ""
+    assert _git(repo, "status", "--porcelain", "--", ".claude") == ""  # живая папка цела
+    assert (repo / SKILL).stat().st_mtime_ns == live_mtime  # и не переписана через ссылку
+    _git(swt_task, "merge-base", "--is-ancestor", "main", "HEAD")
+
+    async with maker() as s:  # маркеры не сведены — вливание в историю стоп
+        with pytest.raises(ConflictMarkersLeft) as caught:
+            await daemon._merge_before_done(s, await _by_code(s, sync.code))
+        assert caught.value.files == ["app.css"]
+        assert caught.value.note.startswith("Вливание остановлено:")
+
+    # агент сводит стороны при живой ссылке .claude — обычный коммит
     _write(swt_task / "app.css", "a {}\nb { color: blue; border-color: green; }\nc {}\n")
-    _git(swt_task, "checkout", "main", "--", SKILL)
-    _commit_all(swt_task, "догон: обе стороны сведены")
+    _git(swt_task, "add", "app.css")
+    _git(swt_task, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "догон: сведено")
+    assert _git(swt_task, "show", "--name-only", "--format=", "HEAD") == "app.css"
+    assert _git(swt_task, "status", "--porcelain") == ""
     async with maker() as s:
+        assert await daemon._sync_before_run(s, await _by_code(s, sync.code), swt_task, "work") == (
+            story_branch,
+            [],
+        )
+        await s.commit()
         await daemon._merge_before_done(s, await _by_code(s, sync.code))
     swt = repo / ".harness" / "worktrees" / "AH-1"
     assert (swt / SKILL).read_text(encoding="utf-8").endswith("новое правило\n")
-    st = await sync_task_branch(
-        str(repo), "AH-1", "main", branch=_git(swt, "branch", "--show-current")
-    )
+    assert (swt / KEEP).exists() and not (swt / OLD).exists()
+    st = await sync_task_branch(str(repo), "AH-1", "main", branch=story_branch)
     assert st == {"synced": False, "reason": "up_to_date"}
+
+
+async def test_canceled_sync_task_releases_children(maker, repo):
+    """Отменённая задача догона не держит нестартовавших детей вечно (обычный
+    отменённый предшественник истории — держит)."""
+    from usecase.task.blockers import open_blockers
+
+    daemon = Daemon(maker, runner=None)
+    wt = await _story_setup(maker, daemon, repo)
+    _diverge(repo)
+    async with maker() as s:
+        await daemon._sync_before_run(s, await _by_code(s, "AH-2"), wt, "work")
+        await s.commit()
+    async with maker() as s:
+        sync = (await _sync_tasks(s, await _by_code(s, "AH-1")))[0]
+        assert [b.code for b in await open_blockers(s, await _by_code(s, "AH-3"))] == [sync.code]
+        sync.status_key = "canceled"
+        await s.commit()
+        assert await open_blockers(s, await _by_code(s, "AH-3")) == []
+
+
+async def test_sync_task_creation_failure_keeps_run_preparation(maker, repo, monkeypatch):
+    """Сбой заведения задачи догона не роняет подготовку прогона (объекты
+    сессии не истекают — без MissingGreenlet)."""
+    import daemon.scheduler.base_sync as base_sync
+
+    async def boom(*_a, **_k):
+        raise RuntimeError("сбой заведения")
+
+    monkeypatch.setattr(base_sync, "ensure_sync_task", boom)
+    daemon = Daemon(maker, runner=None)
+    wt = await _story_setup(maker, daemon, repo)
+    _diverge(repo)
+    async with maker() as s:
+        child = await _by_code(s, "AH-2")
+        parent, conflict = await daemon._sync_before_run(s, child, wt, "work")
+        assert child.code == "AH-2"  # объект живой после сбоя
+        await s.commit()
+        notes = await _notes(s, "AH-2")
+    assert conflict == [] and parent.startswith("story/")
+    assert any("задачу догона завести не удалось" in n for n in notes)
 
 
 async def test_dirty_story_worktree_raises_cleanup_notice(maker, repo):

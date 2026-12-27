@@ -58,12 +58,27 @@ def is_protected(path: str, patterns: tuple[str, ...]) -> bool:
     return any(_matches(path, p) for p in patterns)
 
 
+async def _present(root, ref: str, paths: list[str]) -> set[str]:
+    present: set[str] = set()
+    for i in range(0, len(paths), 200):
+        chunk = paths[i : i + 200]
+        listed = await _git(["ls-tree", "-r", "--name-only", "-z", ref, "--", *chunk], cwd=root)
+        present |= {p for p in listed.split("\x00") if p}
+    return present
+
+
 async def deleted_protected(
-    root, target: str, branch: str, patterns: tuple[str, ...], allowed: tuple[str, ...] = ()
+    root,
+    target: str,
+    branch: str,
+    patterns: tuple[str, ...],
+    allowed: tuple[str, ...] = (),
+    absent_ok_in: str | None = None,
 ) -> list[str]:
     """Защищённые файлы, которые ветка удалила со своей точки ответвления и
     которые есть в цели: их удалит слияние ветки в цель (или PR истории в базу).
-    Файл, удалённый и в цели, нарушением не считается."""
+    Файл, удалённый и в цели, нарушением не считается; absent_ok_in — ссылка
+    (база для задачи догона), удаление файла, которого нет и там, — не нарушение."""
     if not patterns:
         return []
     raw = await _git(
@@ -75,12 +90,9 @@ async def deleted_protected(
         for p in raw.split("\x00")
         if p and is_protected(p, patterns) and not any(_matches(p, a) for a in allowed)
     ]
-    present: list[str] = []
-    for i in range(0, len(candidates), 200):
-        chunk = candidates[i : i + 200]
-        listed = await _git(["ls-tree", "-r", "--name-only", "-z", target, "--", *chunk], cwd=root)
-        present += [p for p in listed.split("\x00") if p]
-    keep = set(present)
+    keep = await _present(root, target, candidates)
+    if absent_ok_in and keep:
+        keep &= await _present(root, absent_ok_in, sorted(keep))
     return [p for p in candidates if p in keep]
 
 
@@ -121,11 +133,16 @@ def deletion_texts(violations: list[ProtectedFileDeletion], limit: int = 30) -> 
 
 
 async def check_protected_deletions(
-    root, branch: str, target: str, patterns: tuple[str, ...], allowed: tuple[str, ...]
+    root,
+    branch: str,
+    target: str,
+    patterns: tuple[str, ...],
+    allowed: tuple[str, ...],
+    absent_ok_in: str | None = None,
 ) -> None:
     """Шаг вливания: удаление защищённого файла → ProtectedPathDeletion."""
     try:
-        paths = await deleted_protected(root, target, branch, patterns, allowed)
+        paths = await deleted_protected(root, target, branch, patterns, allowed, absent_ok_in)
     except GitError as err:
         raise GitError(
             "Вливание отложено: не удалось проверить удаление защищённых файлов", err.stderr

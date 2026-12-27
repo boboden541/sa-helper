@@ -12,14 +12,16 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import sqlalchemy as sa
 from infrastructure.git.protected_paths import DEFAULT_PROTECTED, is_protected
-from infrastructure.git.worktree import GitError, _git
+from infrastructure.git.worktree import GitError, MergeConflict, _git
 from repository.models import Tag, Task, TaskRelation, TaskTag, User
+from usecase.task.blockers import SYNC_TAG
 
 from daemon.scheduler.helpers import _chronicle, log
 
-SYNC_TAG = "base-sync"
 RULE = "BASE_SYNC"
 # «На рассмотрении», «Бэклог», «К работе» — дети, которые ещё не начали работу
 NOT_STARTED = ("pending", "backlog", "todo")
@@ -27,6 +29,64 @@ CLOSED = ("done", "canceled")
 _UI_SUFFIXES = (".tsx", ".ts", ".jsx", ".js", ".css", ".scss", ".less", ".vue", ".html")
 _FILES_MARK = "\n## Конфликтные файлы\n"
 _LOG_LIMIT = 8
+
+
+class MarkerFile(str):
+    """Файл, закоммиченный демоном с маркерами конфликта при вливании базы в
+    ветку задачи догона: агент сводит стороны в файле и делает обычный коммит."""
+
+
+class ConflictMarkersLeft(MergeConflict):
+    """Ветка задачи догона несёт несведённые маркеры конфликта — вливание в
+    историю остановлено; note — текст для задачи (merge_stop_note)."""
+
+    def __init__(self, files: list[str]) -> None:
+        listing = "\n".join(f"- {f}" for f in files[:30])
+        self.note = (
+            f"Вливание остановлено: в ветке задачи догона остались маркеры конфликта "
+            f"({len(files)}).\nФайлы:\n{listing}\nРазработчику: сведи обе стороны в этих "
+            "файлах, удали строки `<<<<<<<`, `|||||||`, `=======`, `>>>>>>>`, закоммить."
+        )
+        super().__init__(self.note.split("\n", 1)[0], files)
+
+
+def sync_conflict_section(parent_branch: str, files: list[str]) -> str:
+    """Блок контекста о конфликте догона перед прогоном (run.py)."""
+    shown = ", ".join(files) or "(список недоступен)"
+    if files and all(isinstance(f, MarkerFile) for f in files):
+        return (
+            "\n\n## Догон базы — конфликтные места закоммичены с маркерами (важно)\n"
+            "Демон сам влил базу в ветку задачи догона (защищённые файлы `.claude/**` "
+            "взяты из базы). Несведённые места оставлены маркерами diff3 "
+            "(`<<<<<<<` сторона истории, `|||||||` общий предок, `=======`, `>>>>>>>` "
+            f"сторона базы) в файлах: {shown}.\n"
+            "Сведи ОБЕ стороны по смыслу прямо в файлах, удали маркеры, `git add` и обычный "
+            "`git commit`. `git merge` не нужен — слияние уже закоммичено."
+        )
+    return (
+        "\n\n## Синхронизация ветки с родительской — конфликт (важно)\n"
+        f"Перед прогоном демон не смог слить «{parent_branch}» в ветку задачи — конфликт "
+        f"в файлах: {shown}.\n"
+        "Разреши конфликт сам и продолжай работу этапа на объединённом коде "
+        "(незакоммиченные правки этих файлов — сначала коммит): "
+        f"`git merge {parent_branch}`, устрани маркеры `<<<<<<<` "
+        "(ЧУЖИЕ секции не выбрасывай — объединяй обе стороны), `git add`, "
+        "`git commit` с осмысленным сообщением."
+    )
+
+
+def sync_conflict_resume(base_branch: str, files: list[str]) -> str:
+    """То же для дельта-промта продолжения сессии (resume.py)."""
+    shown = ", ".join(files[:10])
+    if files and all(isinstance(f, MarkerFile) for f in files):
+        return (
+            f"## Догон базы: маркеры конфликта закоммичены\nФайлы: {shown}. Сведи обе "
+            "стороны в файлах, удали маркеры и закоммить (`git merge` не нужен)."
+        )
+    return (
+        f"## Конфликт догона `{base_branch}`\nФайлы: {shown}. "
+        f"Выполни `git merge {base_branch}`, объедини ОБЕ стороны, удали `<<<<<<<` и закоммить."
+    )
 
 
 def rerere_note(files: list[str]) -> str:
@@ -154,8 +214,10 @@ def sync_description(base: str, story_branch: str, section: str) -> str:
         f"Демон не смог влить «{base}» в ветку истории `{story_branch}`: конфликт "
         "слияния (СТ FNR-22 4.6.1). Постановку собрал демон.\n\n"
         "## Что сделать\n"
-        f"1. В ветке этой задачи (ответвлена от ветки истории) выполни `git merge {base}` "
-        "(демон начинает слияние сам и передаёт конфликтные файлы в контекст).\n"
+        f"1. Демон сам вливает «{base}» в ветку этой задачи (ответвлена от ветки истории) "
+        "перед прогоном: защищённые файлы `.claude/**` берутся из базы, остальные "
+        "конфликтные места закоммичены с маркерами diff3 (`<<<<<<<` история, `|||||||` "
+        "общий предок, `>>>>>>>` база). `git merge` руками не нужен.\n"
         "2. Своди по смыслу ОБЕ стороны: сохрани намерение базы и намерение истории "
         "(см. коммиты по каждому файлу ниже). Не принимай одну сторону целиком "
         "(`--ours`/`--theirs` для файла — нарушение).\n"
@@ -327,6 +389,21 @@ async def ensure_sync_task(
     return created.code, True
 
 
+async def _ensure_in_side_session(session, story_id, task_id, root, base, story_branch, files):
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    if session.bind is None:  # без движка — в той же сессии (тесты-заглушки)
+        story = await session.get(Task, story_id)
+        running = await session.get(Task, task_id)
+        return await ensure_sync_task(session, story, running, root, base, story_branch, files)
+    async with AsyncSession(session.bind, expire_on_commit=False) as side:
+        story = await side.get(Task, story_id)
+        running = await side.get(Task, task_id)
+        result = await ensure_sync_task(side, story, running, root, base, story_branch, files)
+        await side.commit()
+        return result
+
+
 async def on_story_sync(session, task, refs, st: dict) -> None:
     """Итог догона базы в ветку истории перед прогоном ребёнка истории."""
     from usecase.journal.notifications import raise_event
@@ -344,20 +421,22 @@ async def on_story_sync(session, task, refs, st: dict) -> None:
         return
     reason = st.get("reason")
     if reason == "conflict":
-        story = await session.get(Task, task.story_id)
+        # id — до коммита: сбой заведения не должен трогать объекты подготовки
+        task_id, story_id = task.id, task.story_id
+        story = await session.get(Task, story_id)
+        story_code = story.code
         root = refs.root
         files = await _merge_tree_conflicts(root, refs.base, refs.story_branch)
         files = files or list(st.get("files") or [])
-        # заведение задачи коммитит сессию (create_task): накопленное подготовкой
-        # прогона фиксируется до него, сбой заведения откатывает только его
+        # заведение — в отдельной сессии (create_task коммитит): сбой откатывает
+        # только его, объекты подготовки прогона не истекают
         await session.commit()
         try:
-            code, created = await ensure_sync_task(
-                session, story, task, root, refs.base, refs.story_branch, files
+            code, created = await _ensure_in_side_session(
+                session, story_id, task_id, root, refs.base, refs.story_branch, files
             )
         except Exception:  # noqa: BLE001 — сбой заведения не роняет подготовку прогона
-            log.warning("задача догона %s не заведена", story.code, exc_info=True)
-            await session.rollback()
+            log.warning("задача догона %s не заведена", story_code, exc_info=True)
             code, created = None, False
         note = (
             f"Догон «{refs.base}» не выполнен: конфликт, заведена задача {code}"
@@ -367,9 +446,9 @@ async def on_story_sync(session, task, refs, st: dict) -> None:
             else f"Догон «{refs.base}» не выполнен: конфликт — задачу догона завести не удалось"
         )
         note += f" ({', '.join(files[:5]) or 'файлы недоступны'})"
-        session.add(_chronicle(task.id, RULE, note))
+        session.add(_chronicle(task_id, RULE, note))
         if created:
-            session.add(_chronicle(task.story_id, RULE, note))
+            session.add(_chronicle(story_id, RULE, note))
     elif reason == "dirty":
         files = ", ".join((st.get("files") or [])[:5]) or "файлы недоступны"
         session.add(
@@ -393,35 +472,74 @@ async def on_story_sync(session, task, refs, st: dict) -> None:
 
 
 async def merge_base_into_sync_task(session, task, refs, proj) -> tuple[str, list[str]] | None:
-    """Задача догона: база вливается в её ветку перед прогоном; конфликт
-    отдаётся агенту блоком конфликт-файлов с командой `git merge <база>`.
-    None — не задача догона или делать нечего."""
-    from infrastructure.git.worktree import sync_task_branch
+    """Задача догона: перед прогоном демон сам вливает базу в её ветку
+    (infrastructure/git/base_merge.py — со снятой ссылкой .claude, защищённые
+    пути из базы, остальные конфликты — коммитом с маркерами). Пока маркеры не
+    сведены — (ветка истории, файлы-MarkerFile) для блока контекста; None —
+    не задача догона или сводить нечего."""
+    from infrastructure.git.base_merge import marker_files, merge_base_keeping_protected
+    from infrastructure.git.protected_paths import SETTING_KEY, parse_patterns
+    from infrastructure.git.worktree import worktree_code, worktree_path_for
 
     if not await is_sync_task(session, task):
         return None
-    res = await sync_task_branch(proj, task.code, refs.base, task.repo_path, branch=refs.branch)
-    if res.get("synced"):
+    raw = (
+        await session.execute(
+            sa.text("SELECT value FROM app_setting WHERE key = :k"), {"k": SETTING_KEY}
+        )
+    ).scalar_one_or_none()
+    root = Path(refs.root)
+    res = await merge_base_keeping_protected(
+        root, task.code, refs.branch, refs.base, parse_patterns(raw)
+    )
+    state = res.get("state")
+    if state in ("merged", "markers"):
+        extra = ""
+        if res.get("protected"):
+            extra += f"; защищённые файлы взяты из базы: {', '.join(res['protected'][:5])}"
+        if res.get("files"):
+            extra += f"; маркеры конфликта для разрешения: {', '.join(res['files'][:5])}"
+        if res.get("rerere"):
+            extra += f"; {rerere_note(res['rerere'])}"
         session.add(
             _chronicle(
                 task.id,
                 RULE,
-                f"База «{refs.base}» влита в ветку задачи догона ({str(res.get('commit'))[:10]})"
-                + (f"; {rerere_note(res['rerere'])}" if res.get("rerere") else ""),
+                f"База «{refs.base}» влита демоном в ветку задачи догона "
+                f"({str(res.get('commit'))[:10]}){extra}",
             )
         )
-        return None
-    if res.get("reason") in ("conflict", "dirty"):
-        files = [f for f in res.get("files") or [] if not f.startswith(".claude/")] or list(
-            res.get("files") or []
-        )
+    elif state in ("dirty", "error"):
         session.add(
             _chronicle(
                 task.id,
                 RULE,
-                f"Догон «{refs.base}» в ветку задачи догона: конфликт — разрешение передано "
-                f"агенту ({', '.join(files[:5]) or 'файлы недоступны'})",
+                f"Вливание «{refs.base}» в ветку задачи догона не выполнено ({state}): "
+                + (
+                    "незакоммиченные правки копии пересекаются с базой — закоммить работу, "
+                    "демон повторит перед следующим прогоном"
+                    if state == "dirty"
+                    else f"не удалось разрешить {', '.join(res.get('files') or [])[:200]}"
+                ),
             )
         )
-        return refs.base, files
+    left = await marker_files(worktree_path_for(str(root), worktree_code(task.code)), refs.parent)
+    if left:
+        return refs.parent, [MarkerFile(f) for f in left]
     return None
+
+
+async def sync_merge_guard(session, task, refs, guard):
+    """Вливание задачи догона в историю (СТ FNR-22 4.6.1 п.4, 4.6.6): несведённые
+    маркеры — стоп; удаление защищённого файла, которого нет и в базе, — не
+    нарушение (задуманное удаление пришло из базы)."""
+    import dataclasses
+
+    from infrastructure.git.base_merge import marker_files
+
+    if not await is_sync_task(session, task):
+        return guard
+    left = await marker_files(Path(refs.root), refs.story_branch, ref=refs.branch)
+    if left:
+        raise ConflictMarkersLeft(left)
+    return dataclasses.replace(guard, base_deletions_ref=refs.base)
