@@ -159,6 +159,10 @@ async def build_context_md(session: AsyncSession, task: Task, light: bool = Fals
 
     if stopped := await stopped_merge_block(session, task):
         parts.append(stopped)
+    from usecase.attachment.context import attachments_block  # FNR-22 4.3.1 п.7
+
+    if att_block := await attachments_block(session, task):
+        parts.append(att_block)
 
     # здоровье psi-плана: сравнение версий эталона и заверки плана —
     # вычисляемый факт, агент обязан увидеть дрейф (решение владельца 03.11.2026)

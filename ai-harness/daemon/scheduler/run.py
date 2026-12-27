@@ -193,6 +193,9 @@ class RunMixin:
                         },
                     )
                 ).first()
+                from usecase.attachment.refresh import refresh_for_run  # FNR-22 4.3.1 п.5
+
+                await refresh_for_run(self._maker, task.id)
                 base_ctx = await self._context_md(session, task, light=bool(mig_prev))
                 if mig_prev:
                     diff_stat = await git_diff_stat_summary(

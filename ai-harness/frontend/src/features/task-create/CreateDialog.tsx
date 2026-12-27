@@ -5,6 +5,9 @@ import { useEffect, useState } from 'react'
 import { api } from '../../api/client'
 import { RichText } from '../../shared/editor/RichText'
 import { useApp } from '../../app/store'
+import { attachmentsApi, type AttachmentDraft } from '../../api/attachments'
+import { AttachmentForm } from '../task-card/parts/AttachmentForm'
+import { toast } from '../../shared/toast'
 
 interface CreateState {
   projectId: string
@@ -42,6 +45,10 @@ export function CreateDialog({ onClose, prefill }: {
       : {}),
   }))
   const [error, setError] = useState<string | null>(null)
+  // вложения (СТ FNR-22 5.5): путь проверяется сразу в форме, прикрепляются
+  // после создания задачи — у вложения есть код задачи только тогда
+  const [attachments, setAttachments] = useState<AttachmentDraft[]>([])
+  const [addingAtt, setAddingAtt] = useState(false)
   const [psiWarn, setPsiWarn] = useState<{ custom: string } | null>(null)
   const [projects, setProjects] = useState<{ mnemonic: string; name: string; isArchived: boolean }[]>([])
   const [projQ, setProjQ] = useState<string | null>(null)
@@ -68,7 +75,7 @@ export function CreateDialog({ onClose, prefill }: {
 
   const submit = async (psiPath?: string) => {
     try {
-      await api.createTask({
+      const created = await api.createTask({
         projectId: state.projectId, type: state.type, title: state.title,
         priority: state.priority, authorTag: state.authorTag,
         tags: state.tags.split(/[\s,]+/).filter(Boolean),
@@ -76,6 +83,14 @@ export function CreateDialog({ onClose, prefill }: {
         psiPath: psiPath ?? (state.psiPath.trim() || undefined),
         repoPath: state.repoPath.trim() || undefined,
       })
+      for (const d of attachments) {
+        try {
+          await attachmentsApi.addDraft(created.code, d)
+        } catch (e) {
+          toast(`${created.code}: вложение ${d.name} не прикреплено — ${(e as Error).message}`, 'bad')
+        }
+      }
+      setAttachments([])
       setState((s) => ({ ...s, title: '', priority: '', tags: '', descriptionMd: '', psiPath: '', repoPath: '' }))
       onClose()
     } catch (err) {
@@ -190,6 +205,26 @@ export function CreateDialog({ onClose, prefill }: {
             {state.descMode === 'visual'
               ? <RichText markdown={state.descriptionMd} onChange={(md) => set({ descriptionMd: md })} />
               : <textarea rows={6} value={state.descriptionMd} onChange={(e) => set({ descriptionMd: e.target.value })} />}
+          </div>
+          <div className="f-field" style={{ gridColumn: '1 / -1' }}>
+            <label>Вложения (файлы и пути на устройстве; в git не попадают)</label>
+            {attachments.map((d, i) => (
+              <div key={`${d.name}-${i}`} className="rel">
+                <span className="code">{d.name}</span>
+                <span className="rt">{d.description} · {d.mode === 'upload' ? d.file?.name : d.sourcePath}{d.isReference ? ' · эталон' : ''}</span>
+                <button className="btn small" onClick={() => setAttachments((list) => list.filter((_, j) => j !== i))}>Убрать</button>
+              </div>
+            ))}
+            {addingAtt ? (
+              <AttachmentForm submitLabel="Добавить" onCancel={() => setAddingAtt(false)}
+                onSubmit={async (d) => {
+                  if (attachments.some((x) => x.name === d.name)) throw new Error('имя уже есть среди вложений задачи')
+                  setAttachments((list) => [...list, d])
+                  setAddingAtt(false)
+                }} />
+            ) : (
+              <button className="btn small" style={{ justifySelf: 'start' }} onClick={() => setAddingAtt(true)}>＋ вложение</button>
+            )}
           </div>
         </div>
         <div className="edit-actions" style={{ justifyContent: 'flex-end' }}>

@@ -84,6 +84,8 @@ class CheckOutcome:
     unknowns: list[str] = field(default_factory=list)
     claims: list[dict] = field(default_factory=list)
     duration_ms: int | None = None
+    # FNR-22 4.3.1 п.8: версии вложений, по которым прошла проверка ({"attachments": {...}})
+    artifacts: dict | None = None
 
 
 def load_checks(project_root: Path) -> list[CheckDef]:
@@ -187,7 +189,9 @@ def select_checks(
     return chosen
 
 
-async def run_check(defn: CheckDef, cwd: Path, timeout_sec: int | None = None) -> CheckOutcome:
+async def run_check(
+    defn: CheckDef, cwd: Path, timeout_sec: int | None = None, att_refs: dict | None = None
+) -> CheckOutcome:
     """Запускает одну проверку в cwd (или defn.cwd под ним) с таймаутом.
     Код 0 — пройдено; иначе — не пройдено с хвостом вывода; таймаут/запуск
     невозможен — неизвестность (не засчитывается ни как успех, ни как провал).
@@ -208,6 +212,18 @@ async def run_check(defn: CheckDef, cwd: Path, timeout_sec: int | None = None) -
             unknowns=[f"каталог проверки не существует: {workdir}"],
         )
     cmd = defn.cmd.replace("{cwd}", str(cwd))
+    from usecase.attachment.refs import substitute_att, used_versions
+
+    used = used_versions([defn.cmd], att_refs or {})
+    cmd, missing_att = substitute_att(cmd, att_refs or {})
+    artifacts = {"attachments": used} if used else None
+    if missing_att:
+        return CheckOutcome(
+            check=defn.id,
+            title=defn.title,
+            passed=False,
+            unknowns=[f"вложение не найдено: {', '.join(sorted(set(missing_att)))}"],
+        )
     shell = ["/bin/sh", "-c", cmd] if sys.platform != "win32" else ["cmd", "/c", cmd]
     started = time.monotonic()
     try:
@@ -236,6 +252,7 @@ async def run_check(defn: CheckDef, cwd: Path, timeout_sec: int | None = None) -
             passed=False,
             unknowns=[f"превышено время проверки ({limit} с) — процесс остановлен"],
             duration_ms=int((time.monotonic() - started) * 1000),
+            artifacts=artifacts,
         )
     text = out.decode("utf-8", errors="replace").strip()
     tail = text[-OUTPUT_TAIL:] if len(text) > OUTPUT_TAIL else text
@@ -248,6 +265,7 @@ async def run_check(defn: CheckDef, cwd: Path, timeout_sec: int | None = None) -
         # не сырые сотни строк лога
         detail=(f"exit {proc.returncode}\n{compact_failure(text)}" if not passed else tail[-400:]),
         duration_ms=int((time.monotonic() - started) * 1000),
+        artifacts=artifacts,
     )
 
 
@@ -314,15 +332,17 @@ async def run_checks(
     has_gate: bool = False,
     profile: str | None = None,
     base_branch: str | None = None,
+    att_refs: dict | None = None,
 ) -> list[CheckOutcome]:
     """Все применимые проверки по очереди; каждая — свой таймаут. Дельта
-    ветки для paths-фильтра вычисляется один раз на пачку (FNR-21 FR-5.1)."""
+    ветки для paths-фильтра вычисляется один раз на пачку (FNR-21 FR-5.1).
+    att_refs — вложения задачи для подстановки {att:<имя>} (FNR-22 4.3.1)."""
     out: list[CheckOutcome] = []
     changed = await changed_files(Path(cwd), base_branch) if any(d.paths for d in defs) else None
     for defn, timeout in select_checks(
         defs, status_key, status_kind, default_timeout, has_gate, profile=profile, changed=changed
     ):
-        out.append(await run_check(defn, cwd, timeout))
+        out.append(await run_check(defn, cwd, timeout, att_refs=att_refs))
     return out
 
 

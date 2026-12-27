@@ -52,5 +52,19 @@ def used_versions(texts: list[str | None], refs: dict[str, AttRef]) -> dict[str,
 async def current_attachment_refs(session: AsyncSession, task) -> dict[str, AttRef]:
     """Действующие вложения задачи и унаследованные от истории, по имени.
 
-    Наполняет Т11 (снятие версий, хранилище); до неё вложений нет."""
-    return {}
+    Путь — каталог текущей версии в хранилище (для файла — каталог, файл внутри
+    под своим именем); вложения без версии не отдаются."""
+    from usecase.attachment.service import version_dir_cont, visible_attachments
+
+    refs: dict[str, AttRef] = {}
+    for v in await visible_attachments(session, task):
+        if v.version is None:
+            continue
+        refs[v.att.name] = AttRef(
+            name=v.att.name,
+            path=str(version_dir_cont(v.version)),
+            version=v.version.version,
+            is_reference=v.att.is_reference,
+            inherited_from=v.inherited_from,
+        )
+    return refs
