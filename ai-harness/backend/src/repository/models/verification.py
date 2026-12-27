@@ -42,6 +42,10 @@ class TaskCheck(Base):
     unknowns: Mapped[list | None] = mapped_column(JSONB)  # что не удалось проверить
     claims: Mapped[list | None] = mapped_column(JSONB)  # обязательные утверждения проверки
     duration_ms: Mapped[int | None] = mapped_column(Integer)
+    # FNR-22 4.3.2: отчёт и снимки визуальной сверки, версии вложений
+    artifacts: Mapped[dict | None] = mapped_column(JSONB)
+    # FNR-22 4.2.5: пометка пачки истории («предварительное слияние AH-1», «ветка истории»)
+    batch_label: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
