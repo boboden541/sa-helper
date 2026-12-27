@@ -5,9 +5,10 @@
 // недоступного пути — модель строки переиспользуется из projectRowModel (5.2.1).
 
 import { useEffect, useState } from 'react'
-import { api, type ProjectInfo } from '../../../api/client'
+import { api, type ProjectInfo, type ProjectPassport } from '../../../api/client'
 import { toast } from '../../../shared/toast'
 import { fmtWhen, mergeProjectStates, pathTooltip, pathUnavailable } from '../../projects/projectRowModel'
+import { PassportLine } from './PassportLine'
 import { ProjectDeleteDialog } from './ProjectDeleteDialog'
 
 export function Projects() {
@@ -15,7 +16,12 @@ export function Projects() {
   const [edit, setEdit] = useState<{ id?: string; name: string; mnemonic: string; path: string; baseBranch: string; description: string; commandPolicyMode: string } | null>(null)
   const [del, setDel] = useState<{ id: string; mnemonic: string; name: string } | null>(null)
   const [note, setNote] = useState<string | null>(null)
-  const reload = () => { void api.projects().then(setList).catch((err: Error) => setNote(err.message)) }
+  const [passports, setPassports] = useState<Record<string, ProjectPassport>>({})
+  const reload = () => {
+    void api.projects().then(setList).catch((err: Error) => setNote(err.message))
+    // паспорт проверки (FNR-22 UI 5.3): отдельный запрос — сбой не мешает списку
+    void api.projectPassports().then(setPassports).catch(() => setPassports({}))
+  }
   useEffect(reload, [])
   // модель строки боковой панели (AH-295): pathUnavailable/pathTooltip — переиспользование
   const rows = mergeProjectStates(list, [])
@@ -94,6 +100,7 @@ export function Projects() {
                 {/* состояние паузы: время, автор, причина (AC-5.4.1.8) */}
                 {p.paused && ` · на паузе с ${fmtWhen(p.pausedAt)}, ${p.pausedBy ?? '—'}: ${p.pauseReason ?? 'причина не указана'}`}
               </div>
+              <PassportLine passport={passports[p.id]} />
             </div>
             <div className="pr-actions">
               <button className="btn small" onClick={() => setEdit({ id: p.id, name: p.name, mnemonic: p.mnemonic, path: p.path ?? '', baseBranch: p.baseBranch ?? 'main', description: p.description ?? '', commandPolicyMode: p.commandPolicyMode ?? '' })}>Править</button>

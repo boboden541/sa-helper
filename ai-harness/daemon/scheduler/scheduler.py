@@ -35,6 +35,7 @@ from daemon.scheduler.stack_ops import StackOpsMixin
 from daemon.scheduler.stall_watch import StallWatchMixin
 from daemon.scheduler.stamp_queue import StampQueueMixin
 from daemon.scheduler.stops import StopsMixin
+from daemon.scheduler.story_pack import StoryPackMixin
 from daemon.scheduler.support import SupportMixin
 from daemon.scheduler.ticks import TicksMixin
 from daemon.scheduler.usage_tools import UsageMixin
@@ -67,6 +68,7 @@ class Daemon(
     HandoffMixin,
     StopsMixin,
     StallWatchMixin,
+    StoryPackMixin,
 ):
     def __init__(self, sessionmaker, runner) -> None:
         self._maker = sessionmaker
@@ -263,6 +265,13 @@ class Daemon(
             except Exception as err:  # noqa: BLE001 — шаг не роняет тик
                 await session.rollback()
                 logging.getLogger("daemon").warning("дозор застоя не удался (%s)", err)
+            # пакет приёмки истории (FNR-22 4.2.5): перезапуск брошенной пачки
+            # ветки истории, отказ гейта перед ПСИ — запись и уведомление
+            try:
+                summary["story_pack"] = await self._tick_story_pack(session)
+            except Exception as err:  # noqa: BLE001 — шаг не роняет тик
+                await session.rollback()
+                logging.getLogger("daemon").warning("пакет истории: тик не удался (%s)", err)
             # стенды закрытых задач — уборка (25.12.2026)
             try:
                 summary["stands_reaped"] = await self._reap_closed_task_stands(session)

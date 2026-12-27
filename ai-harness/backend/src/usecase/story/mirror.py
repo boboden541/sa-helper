@@ -34,6 +34,7 @@ async def recompute_story_mirroring(
     from repository.models import Checklist, PsiDocument
 
     from usecase.story.reference import psi_plan_ref_version
+    from usecase.story.story_pack import PACK_ABSENT, story_pack_state
     from usecase.task.transition import task_flow_version_id
 
     fv_id = await task_flow_version_id(session, story)
@@ -71,6 +72,7 @@ async def recompute_story_mirroring(
         manager_review_version=chk.manager_review_version if chk else None,
         manager_latest=manager_latest,
         story_kind=type_key,
+        story_pack=await story_pack_state(session, story.id),
     )
 
     graph = await load_graph(session, fv_id)
@@ -122,6 +124,20 @@ async def recompute_story_mirroring(
         if commit:
             await session.commit()  # защёлки/перезарядка тоже результат тика
         return None  # ребро отсутствует в версии задачи — пересчёт ничего не меняет
+    if decision.rule_code == "M2" and ctx.story_pack == PACK_ABSENT:
+        # FNR-22 4.2.5 п. 7: история без пакета приёмки идёт к ПСИ как раньше
+        from repository.models import Chronicle
+
+        session.add(
+            Chronicle(
+                task_id=story.id,
+                event_type="agent",
+                author_kind="auto",
+                rule_code="STORY_PACK",
+                message="Пакет приёмки истории отсутствует — гейт перед ПСИ проверил "
+                "только закрытие дочерних задач",
+            )
+        )
     # защёлка применяется тем же коммитом, что и переход (инвариант 0021)
     task.auto_latches = {
         **latches,

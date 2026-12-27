@@ -92,6 +92,31 @@ async def projects_list(
     ]
 
 
+@router.get("/projects/passports")
+async def projects_passports(
+    session: AsyncSession = Depends(get_session), actor: User = Depends(get_actor)
+):
+    """Состояние паспорта проверки каждого проекта (СТ FNR-22 4.2.1, UI 5.3):
+    filled | missing | error — читается из основной копии; список проектов
+    остаётся без обращений к ФС (СТ FNR_17 §4.5.2.5), паспорта — отдельно."""
+    import asyncio
+
+    import sqlalchemy as sa
+    from infrastructure.passport import passport_state
+    from infrastructure.paths import host_to_container
+
+    rows = (await session.execute(sa.select(Project.id, Project.path))).all()
+    out = {}
+    for pid, path in rows:
+        state = (
+            await asyncio.to_thread(passport_state, host_to_container(path))
+            if path
+            else {"state": "missing", "reason": "у проекта нет пути"}
+        )
+        out[str(pid)] = state
+    return out
+
+
 @router.post("/projects")
 async def projects_create(
     payload: ProjectIn,

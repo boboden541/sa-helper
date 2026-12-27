@@ -91,29 +91,6 @@ async def wait_ports_open(
 
 _STAND_TAGS = ("ui", "backend", "needs_e2e", "e2e")
 _STAND_KINDS = ("work", "review", "acceptance")
-_STAND_KEYS = ("AH_BACKEND_PORT", "AH_POSTGRES_PORT", "AH_PREVIEW_PORT", "POSTGRES_DB")
-
-
-def stand_env_block(code: str, env: dict) -> str:
-    """Секция контекста «Стенд задачи» (решение владельца 25.12.2026)."""
-    be, pg, pv = env.get("AH_BACKEND_PORT"), env.get("AH_POSTGRES_PORT"), env.get("AH_PREVIEW_PORT")
-    return "\n".join(
-        [
-            "\n## Стенд задачи (поднят демоном, твой на всё время задачи)",
-            f"- backend стенда: http://host.docker.internal:{be} (API трекера, копия живой БД)",
-            f"- БД стенда: host.docker.internal:{pg}/{env.get('POSTGRES_DB')} (harness/harness)",
-            f"- превью фронтенда своей ветки: `npm run build && E2E_API_TARGET="
-            f"http://host.docker.internal:{be} E2E_PREVIEW_PORT={pv} npx vite preview "
-            f"--config vite.preview.e2e.mjs &`, затем PLAYWRIGHT_BASE_URL=http://localhost:{pv}",
-            "- на стенде можно ВСЁ: создавать и удалять задачи, публиковать схему, "
-            "править колонки, гонять e2e с мутациями. Пересобрать — "
-            f"`bash scripts/sandbox.sh stand down {code} && "
-            f"bash scripts/sandbox.sh stand up {code}`",
-            "- живой трекер :8000/:8088 — ТОЛЬКО чтение: записи из агентской зоны "
-            "отклоняются (403). Тесты и прокси направляй на стенд",
-            "- уборку стенда делает демон после закрытия задачи",
-        ]
-    )
 
 
 class QaLifecycleMixin:
@@ -146,69 +123,81 @@ class QaLifecycleMixin:
         ).scalar_one()
         if not tagged:
             return None
+        return await self._passport_stand(session, task, cwd, task.code)
+
+    async def _passport_stand(self, session: AsyncSession, task, root: str | None, code: str):
+        """Стенд по паспорту проверки проекта (FNR-22 4.2.1 п. 3): команды и
+        адреса — из паспорта основной копии; нет паспорта — стенда нет (проверки
+        e2e/visual/story получат неизвестность «нет паспорта проверки проекта»).
+        Возвращает секцию контекста или None; транзакция закрыта до подъёма."""
+        from infrastructure.passport import PassportError, load_passport
+
+        from daemon.scheduler.stand_passport import STAND_REF_PREFIX, bring_up, run_cmd, stand_block
+
+        try:
+            passport = load_passport(root)
+        except PassportError as err:
+            await self._chronicle_lifecycle_note(session, task, f"Стенд не поднят: {err}")
+            return None
+        if passport is None:
+            return None
         await session.commit()
-        rc, out = await self._run_sandbox_script(["stand", "up", task.code], cwd)
-        if rc != 0:
+        up = await bring_up(passport, root or ".", code)
+        if not up.ok:
             await self._chronicle_lifecycle_note(
-                session, task, f"Стенд задачи не поднялся — агент работает без него: {out[-240:]}"
+                session, task, f"Стенд задачи не поднялся — агент работает без него: {up.reason}"
             )
             return None
-        code = task.code.lower().replace("-", "")
-        path = Path(cwd or ".") / "ai-harness" / f".env.stand.{code}"
-        try:
-            env = {}
-            for line in path.read_text(encoding="utf-8").splitlines():
-                key, _, val = line.partition("=")
-                if key.strip() in _STAND_KEYS:
-                    env[key.strip()] = val.strip()
-        except OSError:
-            return None
-        project = f"harness-{code}-stand"
-        await session.execute(
-            sa.text(
-                "INSERT INTO qa_resource (id, run_id, task_id, kind, ref, note) "
-                "VALUES (gen_random_uuid(), NULL, :t, 'stack', :ref, :n) "
-                "ON CONFLICT (kind, ref) DO UPDATE SET task_id = :t, note = :n, "
-                "reaped_at = NULL, reaped_by = NULL"
-            ),
-            {"t": str(task.id), "ref": project, "n": "стенд задачи: живёт до закрытия задачи"},
-        )
+        inserted = (
+            await session.execute(
+                sa.text(
+                    "INSERT INTO qa_resource (id, run_id, task_id, kind, ref, note) "
+                    "VALUES (gen_random_uuid(), NULL, :t, 'stack', :ref, :n) "
+                    "ON CONFLICT (kind, ref) DO UPDATE SET task_id = :t, note = :n, "
+                    "reaped_at = NULL, reaped_by = NULL RETURNING (xmax = 0)"
+                ),
+                {
+                    "t": str(task.id),
+                    "ref": f"{STAND_REF_PREFIX}{code}",
+                    "n": "стенд по паспорту: живёт до закрытия задачи",
+                },
+            )
+        ).scalar_one()
         await session.commit()
-        return stand_env_block(task.code, env)
+        if inserted and passport.seed:
+            from infrastructure.passport import render
+
+            rc, out = await run_cmd(render(passport.seed, up.values), root or ".", 900)
+            if rc != 0:
+                await self._chronicle_lifecycle_note(
+                    session, task, f"Тестовые данные стенда не загружены: {out.strip()[-240:]}"
+                )
+        return stand_block(passport, up.values, code)
 
     async def _reap_closed_task_stands(self, session: AsyncSession) -> int:
         """Стенды закрытых задач (done/canceled/zaversheno) сносятся демоном."""
         # стенд — compose-проект «harness-<код>-stand»; уборка по реестру, не по
         # шаблону имён: незарегистрированное демон не трогает
+        # FNR-22 4.2.1: стенды по паспорту — «stand:<код>», снимаются командой
+        # stop паспорта основной копии проекта задачи
         rows = (
             await session.execute(
                 sa.text(
-                    "SELECT qr.id, qr.ref, t.code FROM qa_resource qr JOIN task t "
-                    "ON t.id = qr.task_id WHERE qr.reaped_at IS NULL AND qr.kind = 'stack' "
-                    "AND qr.ref LIKE 'harness-%-stand' "
+                    "SELECT qr.id, qr.ref, t.code, p.path, t.repo_path FROM qa_resource qr "
+                    "JOIN task t ON t.id = qr.task_id JOIN project p ON p.id = t.project_id "
+                    "WHERE qr.reaped_at IS NULL AND qr.kind = 'stack' "
+                    "AND (qr.ref LIKE 'harness-%-stand' OR qr.ref LIKE 'stand:%') "
                     "AND t.status_key IN ('done', 'canceled', 'zaversheno', 'completed')"
                 )
             )
         ).all()
         reaped = 0
-        for rid, ref, _code in rows:
-            proc = await asyncio.create_subprocess_exec(
-                "docker",
-                "compose",
-                "-p",
-                ref,
-                "down",
-                "-v",
-                "--remove-orphans",
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=120)
-            except asyncio.TimeoutError:
-                proc.kill()
-                continue
-            if proc.returncode == 0:
+        for rid, ref, _code, ppath, repo_path in rows:
+            if ref.startswith("stand:"):
+                rc = await self._passport_stop(ppath, repo_path, ref[len("stand:") :])
+            else:
+                rc = await self._compose_down(ref)
+            if rc == 0:
                 await session.execute(
                     sa.text(
                         "UPDATE qa_resource SET reaped_at = now(), reaped_by = 'run_close', "
@@ -220,6 +209,43 @@ class QaLifecycleMixin:
         if reaped:
             await session.commit()
         return reaped
+
+    async def _compose_down(self, ref: str) -> int:
+        proc = await asyncio.create_subprocess_exec(
+            "docker",
+            "compose",
+            "-p",
+            ref,
+            "down",
+            "-v",
+            "--remove-orphans",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=120)
+        except asyncio.TimeoutError:
+            proc.kill()
+            return 1
+        return proc.returncode or 0
+
+    async def _passport_stop(self, project_path: str | None, repo_path: str | None, code: str):
+        from infrastructure.passport import PassportError, load_passport
+        from infrastructure.paths import host_to_container, task_repo_root
+
+        from daemon.scheduler.stand_passport import stop_stand
+
+        if not project_path:
+            return 1
+        root = host_to_container(task_repo_root(project_path, repo_path))
+        try:
+            passport = load_passport(root)
+        except PassportError:
+            return 1
+        if passport is None:
+            return 1
+        rc, _out = await stop_stand(passport, root, code)
+        return rc
 
     # --- FR-5.3: пробная среда до прогона тестировщика ----------------------
 

@@ -12,6 +12,14 @@ STOP_MARKER = "Вливание остановлено:"
 
 
 async def stopped_merge_block(session: AsyncSession, task: Task) -> str | None:
+    message = await stopped_merge_message(session, task)
+    if message is None:
+        return None
+    return "\n## Остановленное вливание (последняя попытка) — устрани до перехода\n" + message
+
+
+async def stopped_merge_message(session: AsyncSession, task: Task) -> str | None:
+    """Текст последней остановки вливания (UI 5.4), пока задача не влилась."""
     row = (
         await session.execute(
             sa.select(Chronicle.message, Chronicle.created_at)
@@ -31,7 +39,4 @@ async def stopped_merge_block(session: AsyncSession, task: Task) -> str | None:
     ).scalar_one_or_none()
     if merged_at is not None and merged_at >= row.created_at:
         return None
-    return (
-        "\n## Остановленное вливание (последняя попытка) — устрани до перехода\n"
-        + row.message[:3500]
-    )
+    return row.message[:3500]

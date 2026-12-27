@@ -88,6 +88,8 @@ export interface TaskCard {
   checks?: TaskCheck[]
   claims?: TaskClaim[]
   allowedCommands?: string[]
+  // FNR-22 UI 5.4: остановленное вливание (удаляет работу соседа / ломает проверки истории)
+  stoppedMerge?: string | null
 }
 
 export interface GateInfo { allowed: string[]; denied: { to: string; reason: string }[] }
@@ -151,6 +153,18 @@ export interface ProjectInfo {
   pathStatus?: string | null     // ok | missing | readonly | unknown
   pathDetail?: string | null
   commandPolicyMode?: string     // '' | auto | interactive | enforce | off
+}
+
+// Паспорт проверки проекта (FNR-22 4.2.1, UI 5.3): GET /api/v1/projects/passports
+export interface ProjectPassport {
+  state: 'filled' | 'missing' | 'error'
+  reason?: string
+  start?: string
+  auth?: string
+  seed?: string | null
+  urls?: Record<string, string>
+  viewports?: number[]
+  themes?: string[]
 }
 
 // Живое состояние проекта: раздел projects потока /api/v1/activity/stream (AH-295)
@@ -424,6 +438,7 @@ export const api = {
       alerts: { code: string; message: string }[];
     }>(`/api/v1/pipeline-health?hours=${hours}`),
   projects: () => request<ProjectInfo[]>('/api/v1/projects'),
+  projectPassports: () => request<Record<string, ProjectPassport>>('/api/v1/projects/passports'),
   // предпросмотр удаления — только чтение (СТ FNR_17 §4.7.2); ошибки —
   // двухслойный request(): err.message + err.status
   deletePreview: (id: string) =>

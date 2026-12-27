@@ -36,6 +36,18 @@ export function TransBlock({ code, card, L, reload }: {
         <textarea className="trans-comment" placeholder="Комментарий к переходу — что сделано и почему переводите (по желанию)…"
           value={comment} onChange={(e) => setComment(e.target.value)} />
       )}
+      {card.stoppedMerge && (
+        <div className="trans-reasons" data-testid="stopped-merge">
+          <div><span><XIcon /></span>
+            <span>
+              <b>{card.stoppedMerge.split('\n')[0]}</b>
+              {card.stoppedMerge.includes('\n') && (
+                <pre className="stopped-merge-list">{card.stoppedMerge.split('\n').slice(1).join('\n')}</pre>
+              )}
+            </span>
+          </div>
+        </div>
+      )}
       {card.gate && card.gate.denied.length > 0 && (
         <div className="trans-reasons">
           {card.gate.denied.map((d) => (

@@ -136,6 +136,14 @@ class StampQueueMixin:
                 session, task, conflict.files, getattr(conflict, "violations", None)
             )
         except GitError as err:
+            from daemon.scheduler.story_pack import StoryPackPending
+
+            if isinstance(err, StoryPackPending):
+                # FNR-22 4.2.5: пакет истории исполняется — ждать штатно; задача
+                # уходит в конец очереди, чтобы не держать вливания других историй
+                task.merge_pending_since = dt.datetime.now(dt.timezone.utc)
+                await session.commit()
+                return 0
             # одно уведомление на эпизод ожидания: закрытое человеком не
             # поднимается заново, пока задача не выйдет из очереди (было:
             # повтор на каждом тике после закрытия — 5 штук по AH-388)
@@ -193,7 +201,12 @@ class StampQueueMixin:
         # ребро возврата — runner=agent: переход от назначенного агента этапа
         # (как и «→ done» очереди), auto его не исполняет
         agent = await self._assigned_agent(session, task)
-        if violations:
+        from daemon.scheduler.story_pack import PackRegression
+
+        if isinstance(violations, PackRegression):
+            comment = self._note_pack_regression(session, task, agent, violations)
+            rule = "MERGE_GUARD"
+        elif violations:
             comment = await self._note_sibling_loss(session, task, agent, violations)
             rule = "MERGE_GUARD"
         else:
@@ -223,7 +236,13 @@ class StampQueueMixin:
                 _chronicle(
                     task.id,
                     "engine",
-                    ("Удаление сданной работы соседей" if violations else "Конфликт вливания")
+                    (
+                        "Регрессия проверок истории"
+                        if isinstance(violations, PackRegression)
+                        else "Удаление сданной работы соседей"
+                        if violations
+                        else "Конфликт вливания"
+                    )
                     + f": {listing}; возврат разработчику не применён — "
                     f"{getattr(denied, 'reason', denied)}",
                 )
@@ -247,6 +266,29 @@ class StampQueueMixin:
             "Разработчику: верни удалённое (работа соседей сдана и влита в ветку истории). "
             "Если мешают старые тесты — переписывай тесты под постановку, а не код под тесты. "
             "Чужую сданную работу не откатывать."
+        )
+        session.add(_chronicle(task.id, "MERGE_GUARD", body))
+        if task.story_id:
+            session.add(_chronicle(task.story_id, "MERGE_GUARD", f"{task.code}: {head}"))
+        if agent is not None:
+            session.add(TaskComment(task_id=task.id, author_id=agent.id, body=body[:4000]))
+        return f"{head}. Перечень — в комментарии и хронике задачи."
+
+    def _note_pack_regression(self, session: AsyncSession, task, agent, regression) -> str:
+        """Вливание ломает зелёные проверки истории (СТ FNR-22 4.2.5 п. 2, UI 5.4):
+        маркер «Вливание остановлено:» — перечень в контексте следующего прогона."""
+        from repository.models import TaskComment
+
+        ref = f"check:{str(regression.batch_id)[:8]}"
+        head = (
+            f"Вливание остановлено: ломает проверки истории — {len(regression.failed)} "
+            f"(пачка предварительного слияния {ref})"
+        )
+        body = (
+            f"{head}.\nУпали проверки, зелёные на ветке истории:\n"
+            + "\n".join(f"- {title}" for title in regression.failed[:20])
+            + "\nРазработчику: исправь регрессию в своей ветке (проверки приёмки истории "
+            "не менять — их ведёт задача «Проверки приёмки»), затем переход."
         )
         session.add(_chronicle(task.id, "MERGE_GUARD", body))
         if task.story_id:

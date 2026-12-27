@@ -19,9 +19,9 @@ from daemon.checks import (
     CheckOutcome,
     config_error_outcome,
     load_checks,
-    run_checks,
     worktree_fingerprint,
 )
+from daemon.passport_checks import run_checks_with_passport
 from daemon.questions import open_question
 from daemon.scheduler.helpers import (
     CHILD_TAGS_TOTAL_LIMIT,
@@ -92,8 +92,9 @@ class VerificationMixin:
             return []
         timeout = int(cfg.get("daemon.check_timeout_seconds") or 600)
         profile = "fast" if status_kind == "work" else "full"
-        return await run_checks(
+        return await run_checks_with_passport(  # FNR-22 4.2.1 п. 5: без паспорта — неизвестность
             defs,
+            project_root,
             Path(cwd),
             status_key,
             status_kind,

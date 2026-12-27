@@ -136,6 +136,18 @@ async def load_gate_data(session: AsyncSession, task: Task) -> GateData:
     )
 
 
+def _own_batch():
+    """Пачки предварительного слияния (FNR-22 4.2.5) — проверка вливания
+    ребёнка, а не состояния самой истории: гейты истории их не читают."""
+    from repository.models import TaskCheck
+
+    from usecase.story.story_pack import PREMERGE_PREFIX
+
+    return sa.or_(
+        TaskCheck.batch_label.is_(None), ~TaskCheck.batch_label.startswith(PREMERGE_PREFIX)
+    )
+
+
 async def load_oracle_gate_data(
     session: AsyncSession, task: Task
 ) -> tuple[tuple, int, int, tuple[str, ...]]:
@@ -149,7 +161,7 @@ async def load_oracle_gate_data(
     latest_batch = (
         await session.execute(
             sa.select(TaskCheck.batch_id)
-            .where(TaskCheck.task_id == task.id)
+            .where(TaskCheck.task_id == task.id, _own_batch())
             .order_by(TaskCheck.created_at.desc())
             .limit(1)
         )
@@ -233,7 +245,7 @@ async def latest_batch_verdict(
     latest = (
         await session.execute(
             sa.select(TaskCheck.batch_id)
-            .where(TaskCheck.task_id == task_id)
+            .where(TaskCheck.task_id == task_id, _own_batch())
             .order_by(TaskCheck.created_at.desc())
             .limit(1)
         )
@@ -261,7 +273,7 @@ async def latest_explicit_failures(session: AsyncSession, task_id) -> list[str]:
     latest = (
         await session.execute(
             sa.select(TaskCheck.batch_id)
-            .where(TaskCheck.task_id == task_id)
+            .where(TaskCheck.task_id == task_id, _own_batch())
             .order_by(TaskCheck.created_at.desc())
             .limit(1)
         )
