@@ -52,6 +52,11 @@ _DEFAULT_EXCLUDE = (
     ".harness/*",
 )
 _TASK_IN_SUBJECT = re.compile(r"task/([A-Za-z][A-Za-z0-9_]*-\d+)")
+# строка постановки «Заменяет работу: AH-385, AH-387» — задуманная переделка
+# влитой работы соседей (редизайн поверх неудачной попытки); пишет человек или
+# планировщик, агенты постановку не меняют
+_SUPERSEDES = re.compile(r"^[ \t>*_-]*Заменяет (?:сданную )?работу[*_]*:[*_ \t]*(.+)$", re.M)
+_CODE = re.compile(r"\b([A-Za-z][A-Za-z0-9_]*-\d+)\b")
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@")
 _BLAME_HEAD = re.compile(r"^([0-9a-f]{40}) \d+ \d+")
 _MERGE_SCAN_LIMIT = 2000
@@ -353,6 +358,15 @@ async def find_sibling_work_loss(
     return sorted(
         (v for v in losses.values() if v.sibling in guilty), key=lambda v: (v.sibling, v.path)
     )
+
+
+def superseded_siblings(*texts: str | None) -> frozenset[str]:
+    """Коды соседей из строк постановки «Заменяет работу: <код>[, <код>]»."""
+    found: set[str] = set()
+    for text in texts:
+        for match in _SUPERSEDES.finditer(text or ""):
+            found |= {c.upper() for c in _CODE.findall(match.group(1))}
+    return frozenset(found)
 
 
 def loss_summary(violations: list[SiblingFileLoss]) -> str:

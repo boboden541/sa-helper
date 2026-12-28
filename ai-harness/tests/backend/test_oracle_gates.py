@@ -67,6 +67,48 @@ def test_failed_check_blocks_agent_forward_only():
     assert check_edge(g, "in_review", "in_progress", AGENT, gates).allowed
 
 
+def test_failed_check_blocks_final_done_despite_alphabetical_positions():
+    """Номера статусов живых версий flow идут по алфавиту (done=2, in_testing=5):
+    «вперёд» определяется классом стадии, и красная проверка держит переход
+    агента «На тестировании → Готово» (AH-494: временная сверка 0/88 не удержала)."""
+    kinds = {
+        "blocked": None,
+        "canceled": "closed",
+        "done": "closed",
+        "in_progress": "work",
+        "in_review": "review",
+        "in_testing": "acceptance",
+        "todo": "decomposition",
+    }
+    statuses = {
+        k: StatusDef(
+            key=k,
+            label=k,
+            checklist_gate=None,
+            is_entry=(k == "todo"),
+            is_terminal=(k == "canceled"),
+            is_blocking=(k == "blocked"),
+            alias=None,
+            kind=kind,
+        )
+        for k, kind in kinds.items()  # порядок словаря = алфавитный, как в живой базе
+    }
+    edges = (
+        Edge("in_testing", "done", "agent", "", None, False, False, False),
+        Edge("in_testing", "in_progress", "agent", "", None, False, False, False),
+        Edge("in_testing", "canceled", "agent", "", None, False, False, False),
+    )
+    g = FlowGraph(flow_version_id="v", statuses=statuses, edges=edges)
+    object.__setattr__(g, "_by_from", {"in_testing": edges})
+    gates = GateData(failed_checks=(("visual", "Сверка с прототипом"),))
+    tester = Subject(kind="agent", assigned_statuses=frozenset({"in_testing"}))
+    d = check_edge(g, "in_testing", "done", tester, gates)
+    assert not d.allowed and d.code == CHECK_FAILED
+    # возврат в работу и отмена — не «вперёд», проверками не держатся
+    assert check_edge(g, "in_testing", "in_progress", tester, gates).allowed
+    assert check_edge(g, "in_testing", "canceled", tester, gates).code != CHECK_FAILED
+
+
 def test_mismatched_claims_block_agent_forward():
     g = _graph()
     gates = GateData(mismatched_claims=2)
