@@ -227,7 +227,12 @@ class BranchFlowMixin:
         ).scalar_one()
 
     async def _merge_into_story(self, session, project, task, refs) -> None:
-        from infrastructure.git.merge_guard import MergeGuardConfig, SiblingWorkLoss, loss_listing
+        from infrastructure.git.merge_guard import (
+            MergeGuardConfig,
+            SiblingWorkLoss,
+            loss_listing,
+            superseded_siblings,
+        )
         from infrastructure.git.protected_paths import allowed_deletions
         from infrastructure.git.worktree import _git, ensure_task_worktree
 
@@ -244,11 +249,12 @@ class BranchFlowMixin:
                 sa.select(Task.code).where(Task.story_id == task.story_id, Task.id != task.id)
             )
         ).scalars()
+        replaced = superseded_siblings(task.description_md)  # «Заменяет работу:»
         cfg = await load_daemon_settings(session)
         guard = MergeGuardConfig.from_settings(
             cfg.get("daemon.merge_guard_max_lines"),
             cfg.get("daemon.merge_guard_exclude"),
-            list(siblings),
+            [c for c in siblings if c.upper() not in replaced],
             protected=cfg.get("merge.protected_paths"),
             allowed=allowed_deletions(task.description_md),  # СТ FNR-22 4.6.6 п.5
         )
@@ -289,6 +295,15 @@ class BranchFlowMixin:
             tb.merge_commit = merge_commit
             tb.merged_at = sa.func.now()
             await note_acceptance_merge(session, task, story, refs.root, merge_commit)
+            if replaced:
+                session.add(
+                    _chronicle(
+                        story.id,
+                        "MERGE_GUARD",
+                        f"{task.code}: замена влитой работы {', '.join(sorted(replaced))} задумана "
+                        "постановкой (строка «Заменяет работу:») — защита вливания её не считала",
+                    )
+                )
             if pack is not None:  # 4.2.5 п. 4: тот же пакет — на вершине ветки истории
                 head = await _git(["rev-parse", f"refs/heads/{refs.story_branch}"], cwd=refs.root)
                 self._mark_story_branch_pending(session, story, head)

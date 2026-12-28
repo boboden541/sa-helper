@@ -175,14 +175,13 @@ def test_settings_parsing():
     assert not MergeGuardConfig.from_settings("off", None).enabled
 
 
-async def test_violation_returns_task_with_listing_in_context(_test_db, tmp_path):
-    """Сквозной путь: VERIFIED-отчёт → вливание остановлено → задача в «В работе»,
-    перечень в хронике задачи и истории, комментарии и контексте следующего
-    прогона (AC-4.1.2.4); ветка истории не получила merge-коммит задачи."""
+async def _merge_case(_test_db, tmp_path, description: str = ""):
+    """VERIFIED-отчёт задачи, удалившей файл влитого соседа.
+
+    Возвращает (maker, code, story_branch, sib_code, root, tip)."""
     from infrastructure.git.worktree import ensure_task_worktree
-    from repository.models import Chronicle, Project, Task, TaskComment, User
+    from repository.models import Project, Task, User
     from usecase.journal.checklists import put_checklist
-    from usecase.task.context_bundle import build_context_md
 
     from daemon.runner import agent_runner as ar
     from daemon.scheduler.scheduler import Daemon
@@ -222,6 +221,10 @@ async def test_violation_returns_task_with_listing_in_context(_test_db, tmp_path
         story = (await s.execute(sa.select(Task).where(Task.code == story_code))).scalar_one()
         sibling = (await s.execute(sa.select(Task).where(Task.code == sib_code))).scalar_one()
         task.story_id = story.id
+        if description:
+            task.description_md = (
+                (task.description_md or "") + "\n\n" + description.format(sib=sib_code)
+            )
         sibling.story_id = story.id
         human = (await s.execute(sa.select(User).where(User.name == "Алексей"))).scalar_one()
         await put_checklist(s, human, task, "developer", "# План\nx реализовано")
@@ -248,6 +251,17 @@ async def test_violation_returns_task_with_listing_in_context(_test_db, tmp_path
             proposed_transition={"to": "done", "reason": "приёмка пройдена"},
         )
         assert await daemon._apply_report_txn(s, task, agent, report, {}, str(run.id)) is True
+    return maker, code, story_branch, sib_code, root, tip
+
+
+async def test_violation_returns_task_with_listing_in_context(_test_db, tmp_path):
+    """Сквозной путь: VERIFIED-отчёт → вливание остановлено → задача в «В работе»,
+    перечень в хронике задачи и истории, комментарии и контексте следующего
+    прогона (AC-4.1.2.4); ветка истории не получила merge-коммит задачи."""
+    from repository.models import Chronicle, Task, TaskComment
+    from usecase.task.context_bundle import build_context_md
+
+    maker, code, story_branch, sib_code, root, tip = await _merge_case(_test_db, tmp_path)
     async with maker() as s:
         task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
         assert task.status_key == "in_progress", "удаление сданной работы — разработчику"
@@ -286,3 +300,38 @@ async def test_violation_returns_task_with_listing_in_context(_test_db, tmp_path
         ctx = await build_context_md(s, task)
         assert "## Остановленное вливание" in ctx and "settings/flowModel.ts" in ctx
     assert _git(root, "rev-parse", story_branch).strip() == tip, "в историю ничего не влито"
+
+
+async def test_declared_supersede_lets_task_replace_sibling_work(_test_db, tmp_path):
+    """Переделка влитой работы соседа (редизайн поверх неудачной попытки) —
+    строкой постановки «Заменяет работу: <код>»: вливание проходит, в хронике
+    истории — запись, что замена задумана постановкой."""
+    from repository.models import Chronicle, Task
+
+    maker, code, story_branch, sib_code, root, tip = await _merge_case(
+        _test_db, tmp_path, description="Заменяет работу: {sib}"
+    )
+    async with maker() as s:
+        task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        assert task.status_key == "done"
+        notes = (
+            (
+                await s.execute(
+                    sa.select(Chronicle.message).where(
+                        Chronicle.task_id == task.story_id, Chronicle.rule_code == "MERGE_GUARD"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert any(sib_code in n and "Заменяет работу" in n for n in notes)
+    assert _git(root, "rev-parse", story_branch).strip() != tip, "задача влита в историю"
+
+
+def test_superseded_siblings_parsing():
+    text = (
+        "Постановка\n- **Заменяет работу:** AH-385, ah-387; AH-390\nЗаменяет сданную работу: AH-1"
+    )
+    assert mg.superseded_siblings(text, None) == frozenset({"AH-385", "AH-387", "AH-390", "AH-1"})
+    assert mg.superseded_siblings("заменяет работу AH-2 без двоеточия") == frozenset()
