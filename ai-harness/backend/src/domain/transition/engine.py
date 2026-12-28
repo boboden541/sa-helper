@@ -274,11 +274,27 @@ STAGE_ORDER = {
 ESCAPE_STATUSES = frozenset({"blocked", "canceled"})
 
 
+# класс стадии (ФНР-16) задаёт порядок: номера статусов в версиях flow идут по
+# алфавиту (done раньше in_testing), и «вперёд» по ним пропускало гейт проверок
+# на финальном переходе «На тестировании → Готово»
+_KIND_RANK = {"decomposition": 0, "work": 1, "review": 2, "acceptance": 3, "closed": 4}
+
+
+def _stage_rank(graph: FlowGraph, key: str) -> int | None:
+    status = graph.status(key)
+    kind = status.kind if status is not None else None
+    return _KIND_RANK.get(kind) if kind else None
+
+
 def _is_forward(graph: FlowGraph, current: str, target: str) -> bool:
-    """Вперёд по порядку стадий версии flow (escape-статусы и возвраты — не вперёд)."""
+    """Вперёд по классу стадии (escape-статусы и возвраты — не вперёд); внутри
+    одного класса и без класса у одного из статусов — по порядку статусов версии."""
     dst = graph.status(target)
-    if dst is None or dst.is_blocking:
+    if dst is None or dst.is_blocking or target in ESCAPE_STATUSES:
         return False
+    src_rank, dst_rank = _stage_rank(graph, current), _stage_rank(graph, target)
+    if src_rank is not None and dst_rank is not None and src_rank != dst_rank:
+        return dst_rank > src_rank
     return graph.stage_position(target) > graph.stage_position(current)
 
 
