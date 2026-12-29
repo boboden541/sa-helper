@@ -70,6 +70,7 @@ class VerificationMixin:
         only_ids: frozenset[str] | None = None,
         task=None,
         kind_ctx=None,
+        budget=None,
     ) -> list[CheckOutcome]:
         """Проверки из .harness/checks.json корня проекта, запущенные в cwd прогона.
         Нет файла — пусто (гейт не мешает); файл нечитаем — неизвестность.
@@ -101,6 +102,7 @@ class VerificationMixin:
             base_branch=base_branch,
             att_refs=att_refs,
             kind_ctx=kind_ctx,
+            budget=budget,
         )
 
     async def _attachment_refs(self, task) -> dict:
@@ -564,12 +566,16 @@ class VerificationMixin:
         base_branch: str | None = None,
     ):
         """harness_check() для раннера: те же проверки, что у демона, с записью
-        результата (origin=agent) — агент исправляет до отчёта."""
+        результата (origin=agent) — агент исправляет до отчёта. Вызов держит
+        бюджет daemon.self_check_budget_seconds: долгое исполняет демон после
+        прогона, вне сессии (иначе сессия ждала часами и обрывалась)."""
         maker = self._maker
 
         async def self_check() -> dict:
+            from daemon.checks import CheckBudget
             from daemon.visual.runner import visual_context
 
+            budget = CheckBudget(int(cfg.get("daemon.self_check_budget_seconds") or 420))
             async with maker() as s:
                 vctx = await visual_context(s, task, project_root)
             outcomes = await self._run_project_checks(
@@ -582,16 +588,17 @@ class VerificationMixin:
                 base_branch=base_branch,
                 task=task,
                 kind_ctx=vctx,
+                budget=budget,
             )
             from daemon.scheduler.acceptance_checks import story_acceptance_outcomes
 
             outcomes += await story_acceptance_outcomes(
-                maker, task, cwd, status_key, status_kind, has_gate, cfg, force=True
+                maker, task, cwd, status_key, status_kind, has_gate, cfg, force=True, budget=budget
             )
             async with maker() as s:
                 rows = await self._record_checks(s, task.id, run_id, outcomes, origin="agent")
                 await s.commit()
-            return _checks_payload(outcomes, rows[0].batch_id if rows else None)
+            return _checks_payload(outcomes, rows[0].batch_id if rows else None, budget)
 
         return self_check
 
@@ -629,9 +636,18 @@ class VerificationMixin:
         )
 
 
-def _checks_payload(outcomes: list[CheckOutcome], batch_id=None) -> dict:
+DEFERRED_NOTE = (
+    "Отложенные проверки не уложились в бюджет сессии — их исполнит демон пачкой "
+    "после твоего отчёта; красная пачка демона вернёт задачу с перечнем. "
+    "harness_check ради них повторно не вызывай — сдавай отчёт submit_report."
+)
+
+
+def _checks_payload(outcomes: list[CheckOutcome], batch_id=None, budget=None) -> dict:
     """Ответ harness_check агенту: машинный JSON + короткая сводка; batch —
-    ссылка на пачку для доказательств (FNR-22 4.1.5: check:<пачка>[/<id>])."""
+    ссылка на пачку для доказательств (FNR-22 4.1.5: check:<пачка>[/<id>]);
+    deferred — проверки, отложенные демону бюджетом сессии."""
+    deferred = list(budget.deferred) if budget is not None else []
     failed = [o for o in outcomes if not (o.passed and not o.unknowns)]
     lines = []
     for o in outcomes:
@@ -643,11 +659,20 @@ def _checks_payload(outcomes: list[CheckOutcome], batch_id=None) -> dict:
             lines.append(
                 "   " + o.detail.strip().splitlines()[-1][:200] if o.detail.strip() else ""
             )
+    for d in deferred:
+        lines.append(f"⏭ {d['title']} — отложена демону ({d['reason']})")
     summary = (
         f"Проверки: пройдено {len(outcomes) - len(failed)}/{len(outcomes)}"
         if outcomes
-        else "Проверки не настроены (.harness/checks.json)"
+        else (
+            "Проверки в сессии не запускались"
+            if deferred
+            else "Проверки не настроены (.harness/checks.json)"
+        )
     )
+    if deferred:
+        summary += f"; отложено демону: {len(deferred)}"
+
     return {
         "checks": [
             {
@@ -663,4 +688,6 @@ def _checks_payload(outcomes: list[CheckOutcome], batch_id=None) -> dict:
         "summary": summary,
         "report": "\n".join(line for line in lines if line.strip()),
         "batch": f"check:{str(batch_id)[:8]}" if batch_id else None,
+        "deferred": deferred,
+        "note": DEFERRED_NOTE if deferred else None,
     }

@@ -40,11 +40,16 @@ import asyncio
 import fnmatch
 import hashlib
 import json
+import os
+import signal
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 DEFAULT_KINDS = ("work", "acceptance")
+# меньше этого остатка бюджета проверку не начинаем: не успеет ничего показать
+MIN_SLOT_SEC = 30
 CHECKS_FILE = ".harness/checks.json"
 MAX_CHECKS = 20
 MAX_CMD_LEN = 2000
@@ -97,6 +102,45 @@ class CheckOutcome:
     # FNR-22 4.3.1 п.8 и 4.3.2: версии вложений ({"attachments": {...}}), отчёт и
     # снимки визуальной сверки (task_check.artifacts)
     artifacts: dict | None = None
+
+
+@dataclass
+class CheckBudget:
+    """Бюджет пачки внутри сессии агента (harness_check): вызов не длится дольше
+    seconds. Не начатые и оборванные бюджетом проверки откладываются — их
+    исполняет демон пачкой после прогона, вне сессии."""
+
+    seconds: int
+    started: float = field(default_factory=time.monotonic)
+    deferred: list[dict] = field(default_factory=list)
+
+    def left(self) -> float:
+        return self.seconds - (time.monotonic() - self.started)
+
+    def slot(self, limit: int) -> int | None:
+        left = self.left()
+        return None if left < MIN_SLOT_SEC else max(1, int(min(limit, left)))
+
+    def defer(self, defn: CheckDef, why: str) -> None:
+        self.deferred.append({"id": defn.id, "title": defn.title, "reason": why})
+
+
+def spawn_group() -> dict:
+    """Своя группа процессов: таймаут и отмена гасят и потомков проверки
+    (npx → node → chromium), а не одну оболочку."""
+    return {"start_new_session": True} if os.name == "posix" else {}
+
+
+def kill_group(proc) -> None:
+    if proc.returncode is not None:
+        return
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 def load_checks(project_root: Path) -> list[CheckDef]:
@@ -224,8 +268,6 @@ async def run_check(
     Плейсхолдер {cwd} в команде подставляется каталогом работы задачи
     (СТ FNR-19 4.1.1.2 п.6): команда типа docker exec -w {cwd} … исполняется
     в контейнере окружения над кодом ветки задачи."""
-    import time
-
     limit = int(timeout_sec or defn.timeout_sec or 600)
     workdir = Path(cwd)
     if defn.cwd:
@@ -259,6 +301,7 @@ async def run_check(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             env={**_base_env(), **defn.env},
+            **spawn_group(),
         )
     except OSError as err:
         return CheckOutcome(
@@ -269,8 +312,11 @@ async def run_check(
         )
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=limit)
+    except asyncio.CancelledError:
+        kill_group(proc)  # прогон оборван — браузеры проверки не живут сиротами
+        raise
     except asyncio.TimeoutError:
-        proc.kill()
+        kill_group(proc)
         await proc.wait()
         return CheckOutcome(
             check=defn.id,
@@ -360,12 +406,14 @@ async def run_checks(
     base_branch: str | None = None,
     att_refs: dict | None = None,
     kind_ctx=None,
+    budget: CheckBudget | None = None,
 ) -> list[CheckOutcome]:
     """Все применимые проверки по очереди; каждая — свой таймаут. Дельта
     ветки для paths-фильтра вычисляется один раз на пачку (FNR-21 FR-5.1).
     att_refs — вложения задачи для подстановки {att:<имя>} (FNR-22 4.3.1);
     kind_ctx — контекст задачи для визуальной сверки (daemon/visual);
-    дизайн-ревью исполняет демон после пачки, здесь оно пропускается."""
+    дизайн-ревью исполняет демон после пачки, здесь оно пропускается;
+    budget — пачка в сессии агента: не уложившееся откладывается демону."""
     out: list[CheckOutcome] = []
     changed = await changed_files(Path(cwd), base_branch) if any(d.paths for d in defs) else None
     for defn, timeout in select_checks(
@@ -373,13 +421,43 @@ async def run_checks(
     ):
         if defn.kind == "design_review":
             continue
-        if defn.kind == "visual":
-            from daemon.visual.runner import run_visual_check
-
-            out.append(await run_visual_check(defn, Path(cwd), timeout, kind_ctx))
-            continue
-        out.append(await run_check(defn, cwd, timeout, att_refs=att_refs))
+        got = await run_in_budget(defn, timeout, budget, Path(cwd), att_refs, kind_ctx)
+        if got is not None:
+            out.append(got)
     return out
+
+
+async def run_one(
+    defn: CheckDef, cwd: Path, timeout: int, att_refs: dict | None = None, kind_ctx=None
+) -> CheckOutcome:
+    if defn.kind == "visual":
+        from daemon.visual.runner import run_visual_check
+
+        return await run_visual_check(defn, Path(cwd), timeout, kind_ctx)
+    return await run_check(defn, cwd, timeout, att_refs=att_refs)
+
+
+async def run_in_budget(
+    defn: CheckDef,
+    timeout: int,
+    budget: CheckBudget | None,
+    cwd: Path,
+    att_refs: dict | None = None,
+    kind_ctx=None,
+) -> CheckOutcome | None:
+    """Проверка с учётом бюджета пачки; None — отложена демону."""
+    if budget is None:
+        return await run_one(defn, cwd, timeout, att_refs, kind_ctx)
+    slot = budget.slot(timeout)
+    if slot is None:
+        budget.defer(defn, "не начата: бюджет сессии исчерпан")
+        return None
+    began = time.monotonic()
+    got = await run_one(defn, cwd, slot, att_refs, kind_ctx)
+    if slot < timeout and got.unknowns and time.monotonic() - began >= slot - 0.5:
+        budget.defer(defn, f"оборвана бюджетом сессии ({slot} с)")
+        return None
+    return got
 
 
 def config_error_outcome(err: CheckConfigError) -> CheckOutcome:

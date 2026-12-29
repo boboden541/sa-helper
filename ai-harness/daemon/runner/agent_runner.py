@@ -338,6 +338,14 @@ class ClaudeCodeRunner:
         started = False
         turns = 0
         last_turn_id = None
+        # ожидание следующего сообщения переживает тайм-ауты ожидания (shield):
+        # пока исполняется инструмент демона, тишина CLI — не молчание модели
+        pending: asyncio.Future | None = None
+
+        def cut(kind: str) -> RunnerTimeout:
+            # снимок до уборки: отмена ожидания гасит инструмент и чистит счётчик
+            return RunnerTimeout(kind, sorted(req.turn_state.get("busy") or {}))
+
         try:
             async with asyncio.timeout_at(deadline):
                 while True:
@@ -347,16 +355,21 @@ class ClaudeCodeRunner:
                         remaining = max(0.0, deadline - loop.time())
                         if turn_idle > 0:
                             remaining = min(remaining, turn_idle)
+                    if pending is None:
+                        pending = asyncio.ensure_future(_next_message(gen))
                     try:
-                        message = await asyncio.wait_for(gen.__anext__(), timeout=remaining)
+                        message = await asyncio.wait_for(asyncio.shield(pending), remaining)
                     except StopAsyncIteration:
                         break
                     except asyncio.TimeoutError:
                         if loop.time() >= deadline:
-                            raise RunnerTimeout("work") from None
+                            raise cut("work") from None
                         if started and turn_idle > 0:
-                            raise RunnerTimeout("turn_idle") from None
-                        raise RunnerTimeout("start") from None
+                            if req.turn_state.get("busy"):
+                                continue
+                            raise cut("turn_idle") from None
+                        raise cut("start") from None
+                    pending = None
                     started = True
                     # ход = ответ модели, как в max_turns SDK: его блоки приходят отдельными
                     # сообщениями с общим message_id (AH-383 23.12: 60 «ходов» = 20 ответов)
@@ -376,8 +389,14 @@ class ClaudeCodeRunner:
         except TimeoutError:
             # сработал независимый wall-clock (asyncio.timeout_at): бюджет работы
             # исчерпан независимо от того, как часто поток подаёт сообщения
-            raise RunnerTimeout("work") from None
+            raise cut("work") from None
         finally:
+            if pending is not None and not pending.done():
+                pending.cancel()
+                try:
+                    await pending
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001 — итог не нужен
+                    pass
             try:
                 await gen.aclose()
             except Exception:
@@ -467,9 +486,11 @@ class ClaudeCodeRunner:
                 return req.submitted_report
             phase = {"start": "старт", "turn_idle": "ожидание ответа модели"}.get(kind, "работа")
             code = {"start": "timeout_start", "turn_idle": "timeout_idle"}.get(kind, "timeout_work")
+            busy = err.args[1] if len(err.args) > 1 else []
+            during = f" во время инструмента {', '.join(busy)}" if busy else ""
             return RunReport(
                 status="failed",
-                summary_md=f"Таймаут прогона ({phase}) — процесс агента остановлен демоном",
+                summary_md=f"Таймаут прогона ({phase}){during} — процесс агента остановлен демоном",
                 outcome_code=code,
             )
         except RunnerSoftLimit as err:
@@ -640,6 +661,10 @@ class ClaudeCodeRunner:
                 collected.append(text)
                 await req.emit("thinking", text=text)
         return assistant_turn
+
+
+async def _next_message(gen):
+    return await gen.__anext__()
 
 
 def _is_assistant_message(message) -> bool:

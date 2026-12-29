@@ -53,6 +53,8 @@ SETTINGS_AUDIT_KEYS = (
     "daemon.protected_dbs",
     "daemon.stop_grace_seconds",
     "daemon.check_fail_limit",
+    "daemon.self_check_budget_seconds",
+    "daemon.idle_timeout_limit",
 )
 
 

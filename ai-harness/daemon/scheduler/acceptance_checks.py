@@ -28,7 +28,7 @@ from daemon.acceptance import (
     parse_story_acceptance,
     read_story_acceptance,
 )
-from daemon.checks import CheckConfigError, CheckOutcome, run_check, select_checks
+from daemon.checks import CheckConfigError, CheckOutcome, run_in_budget, select_checks
 
 CONFIG_CHECK = "acc-config"
 
@@ -122,8 +122,10 @@ async def story_acceptance_outcomes(
     has_gate: bool,
     cfg,
     force: bool = False,
+    budget=None,
 ) -> list[CheckOutcome]:
-    """force — harness_check: проверки критериев ребёнка без отбора по этапу."""
+    """force — harness_check: проверки критериев ребёнка без отбора по этапу;
+    budget — бюджет пачки в сессии агента (не уложившееся отложено демону)."""
     if not cwd:
         return []
     from repository.models import Task
@@ -189,17 +191,14 @@ async def story_acceptance_outcomes(
         ]
     outcomes = [coverage_outcome(ctx, spec)] if ctx.is_acceptance else []
     vctx = await _kind_context(maker, task, ctx.project_root)
+    refs = vctx.att_refs if vctx is not None else None
     for d in bind_dir(defs, ctx.story_code, str(exec_dir)):
         limit = d.timeout_sec if d.timeout_sec != 600 else timeout  # 600 — «не задан»
         if d.kind == "design_review":
             continue  # дизайн-ревью исполняет демон после пачки по свежим сверкам
-        if d.kind == "visual":
-            from daemon.visual.runner import run_visual_check
-
-            outcomes.append(await run_visual_check(d, Path(cwd), limit, vctx))
-            continue
-        refs = vctx.att_refs if vctx is not None else None
-        outcomes.append(await run_check(d, Path(cwd), limit, att_refs=refs))
+        got = await run_in_budget(d, limit, budget, Path(cwd), refs, vctx)
+        if got is not None:
+            outcomes.append(got)
     return outcomes
 
 

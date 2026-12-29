@@ -468,6 +468,10 @@ class LaunchMixin:
                 )
                 await session.commit()
                 continue
+            from daemon.scheduler.idle_limit import block_idle_loop
+
+            if await block_idle_loop(session, task, cfg):
+                continue
             if warn_n and total_runs >= warn_n and total_runs < max_n:
                 from usecase.journal.notifications import raise_event
 

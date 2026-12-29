@@ -84,9 +84,9 @@ def harness_tools_note(req: RunRequest) -> str:
         )
     if req.self_check is not None:
         lines.append(
-            "- mcp__harness__harness_check — программные проверки проекта (сборка, "
-            "тесты, линт) теми же командами, что запустит демон. Вызови ПЕРЕД отчётом; "
-            "непройденные проверки блокируют переход — исправь и повтори."
+            "- mcp__harness__harness_check — программные проверки проекта в пределах бюджета "
+            "сессии. Вызови перед отчётом; красные — исправь и повтори; отложенные (deferred) "
+            "демон прогонит сам после отчёта — ради них не повторяй, сдавай submit_report."
         )
     if req.create_tasks is not None:
         lines.append(
