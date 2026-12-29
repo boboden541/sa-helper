@@ -16,6 +16,7 @@ from repository.models import (
     User,
 )
 
+from daemon.runner import agent_runner as ar
 from daemon.scheduler.scheduler import Daemon
 from tests.daemon.test_conveyor_autonomy import FULL_SPEC
 from tests.daemon.test_fnr22_story_children import _fresh, _mk
@@ -110,6 +111,49 @@ async def test_agent_self_block_is_not_lifted_by_closed_links(_test_db):
         await Daemon(maker, runner=None)._tick_unblock(s)
         await s.refresh(me)
         assert me.status_key == "blocked" and me.blocked_rule == "AGENT_REPORT"
+
+
+async def _agent_blocks(maker, code: str, *, question: bool) -> Task:
+    async with maker() as s:
+        me = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+        if question:
+            s.add(TaskQuestion(task_id=me.id, kind="question", question="Как?", status="open"))
+            await s.flush()
+        agent = await s.get(User, await _agent_id(s))
+        report = ar.RunReport(status="blocked", summary_md="Жду AH-2", blocked_reason="Жду AH-2")
+        await Daemon(maker, runner=None)._apply_report(s, me, agent, report, {})
+    async with maker() as s:
+        return (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+
+
+async def _story_with_open_link(maker) -> None:
+    async with maker() as s:
+        story = await _mk(s, "AH-1", "story", "in_progress")
+        fix = await _mk(s, "AH-2", "common_task", "in_progress", story=story)
+        me = await _mk(s, "AH-3", "common_task", "in_progress", story=story)
+        s.add(TaskRelation(from_task=me.id, to_task=fix.id, kind="blocked_by"))
+        await s.commit()
+
+
+async def test_agent_waiting_for_open_link_resumes_when_link_closes(_test_db):
+    maker = await _fresh(_test_db)
+    await _story_with_open_link(maker)
+    me = await _agent_blocks(maker, "AH-3", question=False)
+    assert me.status_key == "blocked" and me.blocked_rule == "LINKS"
+    async with maker() as s:
+        await s.execute(sa.update(Task).where(Task.code == "AH-2").values(status_key="done"))
+        await s.commit()
+        await Daemon(maker, runner=None)._tick_unblock(s)
+    async with maker() as s:
+        me = (await s.execute(sa.select(Task).where(Task.code == "AH-3"))).scalar_one()
+        assert me.status_key != "blocked", "закрытие связи вернуло ждавшего агента в работу"
+
+
+async def test_agent_with_open_question_waits_for_human_even_with_open_link(_test_db):
+    maker = await _fresh(_test_db)
+    await _story_with_open_link(maker)
+    me = await _agent_blocks(maker, "AH-3", question=True)
+    assert me.blocked_rule == "AGENT_REPORT"
 
 
 async def test_question_notification_survives_transitions_until_answered(_test_db):
