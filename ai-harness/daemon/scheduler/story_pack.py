@@ -35,6 +35,7 @@ from usecase.story.story_pack import (
 
 from daemon.checks import CheckConfigError, CheckDef, CheckOutcome, load_checks, run_check
 from daemon.scheduler.helpers import _chronicle
+from daemon.scheduler.pack_run import guarded_checks, run_pack_checks, scope_row
 
 log = logging.getLogger("daemon")
 _AC_REF = re.compile(r"AC\s+истории\s+(\d+)", re.I)
@@ -322,27 +323,30 @@ class StoryPackMixin:
                 defs, error, criteria = await self._story_pack_defs(
                     root, story.code, story_branch, await self._story_children(session, story.id)
                 )
+                baseline = await latest_batch(
+                    session, story.id, label=STORY_BRANCH_LABEL, skip_pending=True
+                )
+                guarded, idle = guarded_checks(defs, baseline)
                 wt = pack_worktree_path(root, story.code, "pre")
                 ok, reason = await premerge_worktree(
                     root, wt, heads["story_head"], heads["task_head"]
                 )
                 try:
                     outcomes = (
-                        await self._exec_pack(session, story, root, wt, defs, error)
+                        await self._exec_pack(session, story, root, wt, guarded, error)
                         if ok
                         else [_unknown("premerge", "Предварительное слияние", reason)]
                     )
                 finally:
                     await drop_worktree(root, wt)
+                if idle and ok:
+                    outcomes.append(scope_row(guarded, idle))
                 label = premerge_label(heads["task"])
                 batch_id = self._record_pack(
                     session, story, outcomes, label, {"premerge": heads}, defs, criteria
                 )
                 await session.flush()
                 batch = await latest_batch(session, story.id, label=label)
-                baseline = await latest_batch(
-                    session, story.id, label=STORY_BRANCH_LABEL, skip_pending=True
-                )
                 broken = regressions(baseline, batch) if batch else []
                 waiting = [
                     t for t in failed_titles(batch, 20) if t.split(" (неизвестно")[0] not in broken
@@ -356,6 +360,11 @@ class StoryPackMixin:
                     note += f"; регрессия: {', '.join(broken[:5])} — вливание будет остановлено"
                 if waiting:
                     note += f"; ожидается от детей: {', '.join(waiting[:8])}"
+                if idle and ok:
+                    note += (
+                        f"; не запускались до вливания (ещё красные на ветке истории): "
+                        f"{', '.join(d.title for d in idle[:8])} — их проверит пакет ветки истории"
+                    )
                 session.add(_chronicle(story.id, "STORY_PACK", note[:1500]))
                 await session.commit()
 
@@ -374,11 +383,12 @@ class StoryPackMixin:
                 defs, error, criteria = await self._story_pack_defs(
                     root, story.code, story_branch, await self._story_children(session, story.id)
                 )
+                retry = await self._retry_scope(session, story)
                 wt = pack_worktree_path(root, story.code, "branch")
                 ok, reason = await detached_worktree(root, wt, head)
                 try:
                     outcomes = (
-                        await self._exec_pack(session, story, root, wt, defs, error)
+                        await self._exec_pack(session, story, root, wt, defs, error, retry)
                         if ok
                         else [_unknown("story-branch", "Снимок ветки истории", reason)]
                     )
@@ -401,10 +411,18 @@ class StoryPackMixin:
                 await session.commit()
 
     async def _exec_pack(
-        self, session, story, root: str, cwd: Path, defs: list[CheckDef], error: str | None
+        self,
+        session,
+        story,
+        root: str,
+        cwd: Path,
+        defs: list[CheckDef],
+        error: str | None,
+        retry: set[str] | None = None,
     ) -> list[CheckOutcome]:
-        """Стенд истории по паспорту и проверки по очереди; явный провал
-        повторяется один раз (нестабильные браузерные проверки, раздел 7 СТ)."""
+        """Стенд истории по паспорту и проверки (run_pack_checks); явный провал
+        повторяется один раз (нестабильные браузерные проверки, раздел 7 СТ) —
+        у проверок из retry, None — у всех."""
         from infrastructure.passport import load_passport, passport_problem
 
         from daemon.scheduler.stand_passport import STAND_REF_PREFIX, bring_up, stand_check_env
@@ -449,24 +467,31 @@ class StoryPackMixin:
             )
         ).scalar_one_or_none()
         default_timeout = int(raw or 600)
+        parallel = await self._pack_parallel(session)
         vctx = await self._pack_kind_context(session, story, root, up.values)
         # проверки и дизайн-ревью идут дольше 5 минут: открытую транзакцию сервер
         # рвёт (idle_in_transaction_session_timeout, database.py) — пачка терялась
         await session.commit()
-        for d in defs:
-            if d.kind == "design_review":
-                continue  # дизайн-ревью — после пачки, по свежим визуальным сверкам
+
+        async def run_one(d: CheckDef) -> CheckOutcome:
             cmd = d.cmd
             for key in ("web", "api", "code"):
                 cmd = cmd.replace("{" + key + "}", up.values.get(key, ""))
             prepared = dataclasses.replace(d, cmd=cmd, env={**d.env, **env})
+            repeat = retry is None or d.id[:32] in retry
+            if d.kind == "visual" and not repeat:
+                prepared = dataclasses.replace(prepared, spec={**d.spec, "retry_failed": False})
             timeout = d.timeout_sec if d.timeout_sec != 600 else default_timeout
             result = await self._pack_check(prepared, cwd, timeout, vctx)
-            if not result.passed and not result.unknowns:
+            if repeat and not result.passed and not result.unknowns:
                 again = await self._pack_check(prepared, cwd, timeout, vctx)
                 if again.passed and not again.unknowns:
                     result = again
-            out.append(result)
+            return result
+
+        # дизайн-ревью — после пачки, по свежим визуальным сверкам
+        todo = [d for d in defs if d.kind != "design_review"]
+        out += await run_pack_checks(todo, run_one, parallel)
         from daemon.config import load_daemon_settings
         from daemon.scheduler.design_review import run_design_reviews
 
@@ -535,6 +560,39 @@ class StoryPackMixin:
         except GitError:
             return None
         return root, branch, head
+
+    async def _pack_parallel(self, session) -> int:
+        raw = (
+            await session.execute(
+                sa.text("SELECT value FROM app_setting WHERE key = 'story_pack.parallel'")
+            )
+        ).scalar_one_or_none()
+        try:
+            return max(1, int(raw)) if raw not in (None, "") else 2
+        except ValueError:
+            return 2
+
+    async def _retry_scope(self, session, story) -> set[str] | None:
+        """Повтор красной проверки — только там, где красное что-то решает: была
+        зелёной на ветке истории (регрессия) или открытых детей не осталось
+        (финальный пакет перед ПСИ). None — повтор у всех."""
+        from domain.mirroring.predicates import CHILD_CLOSED
+
+        baseline = await latest_batch(
+            session, story.id, label=STORY_BRANCH_LABEL, skip_pending=True
+        )
+        if baseline is None:
+            return None
+        open_children = (
+            await session.execute(
+                sa.select(sa.func.count()).where(
+                    Task.story_id == story.id, Task.status_key.notin_(tuple(CHILD_CLOSED))
+                )
+            )
+        ).scalar_one()
+        if not open_children:
+            return None
+        return {check for check, row in baseline.by_check().items() if row.green}
 
     async def _retry_minutes(self, session) -> float:
         raw = (

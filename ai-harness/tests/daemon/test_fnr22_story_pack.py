@@ -242,8 +242,12 @@ async def test_expected_red_does_not_stop_merge_and_story_branch_pack_runs(_test
             assert batch.meta["head"] == _git(root, "rev-parse", story_branch)
             assert {r.check for r in batch.rows} == {"feat", "base", "later"}
             assert (batch.rows[0].artifacts or {}).get("criterion") in (None, "AC истории 1")
+            pre = await latest_batch(s, story.id, prefix="предварительное слияние")
+            assert {r.check for r in pre.rows} == {"feat", "base", "pack-scope"}, (
+                "перед вливанием — только зелёное на ветке истории"
+            )
         notes = await _chronicles(maker, story_code, "STORY_PACK")
-        assert any("ожидается от детей: Пока не сделано" in n for n in notes)
+        assert any("не запускались до вливания" in n and "Пока не сделано" in n for n in notes)
         assert _git(root, "log", "-1", "--format=%s", story_branch).startswith("Merge")
     finally:
         await _restore(maker, code, old)
