@@ -4,7 +4,10 @@
   агент задачи «Проверки приёмки» этой истории; остальные — отказ (проверку
   составляет и меняет не тот, кого она судит);
 - `.harness/attachments/` — хранилище вложений: версии снимает демон, агенты
-  его не меняют никогда.
+  его не меняют никогда;
+- чужие рабочие копии `.harness/worktrees/<код>` (ветка истории, другие задачи) —
+  git-команды, меняющие состояние, отклоняются: в ветку истории вливает только
+  демон, после пакета приёмки истории.
 
 Хук PreToolUse на Edit/Write/MultiEdit/NotebookEdit и Bash. Чтение и запуск
 проверок свободны: отклоняются только записи — правка файла, перенаправление
@@ -35,6 +38,21 @@ _ANY_ARG = frozenset({"rm", "rmdir", "unlink", "truncate", "touch", "mkdir", "ch
 _ANY_ARG |= frozenset({"shred", "mv", "tee", "patch"})
 _DEST_ARG = frozenset({"cp", "rsync", "install", "ln"})
 _GIT_WRITE = frozenset({"checkout", "restore", "rm", "mv", "clean", "stash", "reset"})
+# чтение (log, diff, status, branch, show) в чужой копии свободно
+_GIT_FOREIGN_WRITE = _GIT_WRITE | {
+    "merge",
+    "commit",
+    "rebase",
+    "cherry-pick",
+    "revert",
+    "switch",
+    "pull",
+    "am",
+    "apply",
+    "update-ref",
+}
+_WORKTREE = re.compile(r"/\.harness/worktrees/([^/]+)")
+_GIT_WORD = re.compile(r"\bgit\b")
 _INTERP = frozenset({"python", "python3", "node", "ruby", "perl", "bash", "sh", "zsh"})
 _SCRIPT_WRITE = re.compile(
     r"write|['\"][wax]\+?b?['\"]|unlink|remove\(|rmtree|rename|replace\(|"
@@ -217,6 +235,50 @@ def _simple_reason(simple: str, cwd: Any, cfg: dict) -> str:
     return ""
 
 
+def _worktree_name(path: Any) -> str | None:
+    m = _WORKTREE.search(_norm(str(path or ""), None) + "/") if path else None
+    return m.group(1) if m else None
+
+
+def _git_where(args: list[str], cur: Any) -> tuple[str, str]:
+    """(подкоманда git, каталог исполнения) с учётом -C и --work-tree."""
+    where = str(cur or "")
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-C", "--work-tree") and i + 1 < len(args):
+            where = _norm(args[i + 1], where)
+            i += 2
+        elif a.startswith("--work-tree="):
+            where = _norm(a.split("=", 1)[1], where)
+            i += 1
+        elif a in ("-c", "--git-dir", "--namespace") and i + 1 < len(args):
+            i += 2
+        elif a.startswith("-"):
+            i += 1
+        else:
+            return a, where
+    return "", where
+
+
+def _foreign_copy_reason(simple: str, cur: Any, own: set[str]) -> str:
+    toks = _tokens(simple)
+    while toks and (toks[0] in _WRAPPERS or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[0])):
+        toks = toks[1:]
+    if not toks or posixpath.basename(toks[0]) != "git":
+        return ""
+    sub, where = _git_where(toks[1:], cur)
+    name = _worktree_name(where)
+    if sub not in _GIT_FOREIGN_WRITE or not name or name in own:
+        return ""
+    return (
+        f"AI-Harness: .harness/worktrees/{name} — чужая рабочая копия (ветка истории или "
+        f"другая задача); git {sub} в ней запрещён. В ветку истории вливает только демон — "
+        "после VERIFIED и пакета приёмки истории; свою работу веди и коммить в своей копии, "
+        "читать чужую (log, diff, status) можно."
+    )
+
+
 def _inline_code(args: list[str]) -> str | None:
     """Текст встроенного скрипта: python -c, node -e/-p, perl/ruby -e, sh -c."""
     for i, a in enumerate(args):
@@ -275,8 +337,9 @@ def _script_reason(text: str, cwd: Any, cfg: dict) -> str:
 
 def command_denial_reason(cmd: str, cwd: Any, cfg: dict) -> str:
     """Причина отказа Bash-команды; пустая строка — команда не пишет в защищённое."""
-    if not cmd or not _MENTION.search(cmd):
+    if not cmd or not (_MENTION.search(cmd) or _GIT_WORD.search(cmd)):
         return ""
+    own = {n for n in (cfg.get("task"), _worktree_name(cwd)) if n}
     cur = cwd
     for simple in _split_simple(cmd):
         toks = _tokens(simple)
@@ -285,7 +348,7 @@ def command_denial_reason(cmd: str, cwd: Any, cfg: dict) -> str:
             if target and not target.startswith(("~", "-")) and "$" not in target:
                 cur = _norm(target, cur)  # cd внутри команды меняет точку отсчёта путей
             continue
-        reason = _simple_reason(simple, cur, cfg)
+        reason = _foreign_copy_reason(simple, cur, own) or _simple_reason(simple, cur, cfg)
         if reason:
             return reason
     # встроенный скрипт через heredoc: тело — отдельными строками после команды
