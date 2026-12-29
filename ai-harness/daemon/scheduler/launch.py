@@ -416,15 +416,9 @@ class LaunchMixin:
             # укладывается в бюджет окна модели, нужна декомпозиция (человек)
             mig_n = int(cfg.get("daemon.max_migrations_per_stage") or 0)
             if mig_n:
-                mig_count = (
-                    await session.execute(
-                        sa.text(
-                            "SELECT count(*) FROM task_run WHERE task_id = :t "
-                            "AND status_key = :sk AND reason_code = 'context_migration'"
-                        ),
-                        {"t": str(task.id), "sk": task.status_key},
-                    )
-                ).scalar_one()
+                from daemon.scheduler.migration_limit import stage_migrations
+
+                mig_count = await stage_migrations(session, task)
                 if mig_count >= mig_n:
                     from usecase.journal.notifications import raise_event
                     from usecase.task.transition import apply_blocked
