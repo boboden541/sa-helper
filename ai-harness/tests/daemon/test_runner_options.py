@@ -120,3 +120,16 @@ def test_build_prompt_without_skills():
     prompt = _build_prompt(_req())
     assert "Подключённые скиллы" not in prompt
     assert "summary_md" in prompt
+
+
+def test_options_raise_stream_buffer_for_screenshots():
+    """Снимок визуальной сверки, прочитанный агентом, — сообщение потока больше
+    1 МБ по умолчанию SDK; прогоны AH-488 падали «exceeded maximum buffer size»."""
+    from claude_agent_sdk import ClaudeAgentOptions
+
+    from daemon.runner.agent_runner import SDK_MAX_BUFFER
+
+    fields = set(ClaudeAgentOptions.__dataclass_fields__)
+    kw = _options_kwargs(_req(), fields)
+    assert kw["max_buffer_size"] == SDK_MAX_BUFFER >= 16 * 1024 * 1024
+    ClaudeAgentOptions(**kw)  # установленный SDK принимает опцию
