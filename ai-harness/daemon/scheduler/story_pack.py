@@ -450,6 +450,9 @@ class StoryPackMixin:
         ).scalar_one_or_none()
         default_timeout = int(raw or 600)
         vctx = await self._pack_kind_context(session, story, root, up.values)
+        # проверки и дизайн-ревью идут дольше 5 минут: открытую транзакцию сервер
+        # рвёт (idle_in_transaction_session_timeout, database.py) — пачка терялась
+        await session.commit()
         for d in defs:
             if d.kind == "design_review":
                 continue  # дизайн-ревью — после пачки, по свежим визуальным сверкам
@@ -468,6 +471,7 @@ class StoryPackMixin:
         from daemon.scheduler.design_review import run_design_reviews
 
         cfg = await load_daemon_settings(session)
+        await session.commit()
         return out + await run_design_reviews(self, story, out, root, cfg)  # 4.3.3 п.1
 
     async def _pack_kind_context(self, session, story, root: str, values: dict):

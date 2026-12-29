@@ -481,6 +481,10 @@ class TicksMixin:
             st = standing.get(task.project_id)
             if st is not None and (st.state.paused or st.state.archived):
                 continue
+            from daemon.scheduler.migration_limit import HUMAN_BLOCK_RULES
+
+            if task.blocked_rule in HUMAN_BLOCK_RULES:
+                continue  # блок лимита или дозора снимает человек, а не закрытие связей
             # природа блокера — наличие связей blocked_by ЛЮБЫХ (решение
             # 29.10.2026: «есть связи blocked_by и все блокеры закрыты»);
             # фильтр открытых — только в still_open ниже. До 12.12.2026 здесь
