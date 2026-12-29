@@ -153,8 +153,10 @@ async def _next_retry_at(
     Особые исходы (без выжигания попыток):
     - перехват человеком (interrupted) — максимальная пауза: у человека тихое окно,
       чтобы забрать задачу себе, а демон не перезапускал агента у него из рук;
-    - успех без перехода (тот же статус) — максимальная пауза: агент отчитался,
-      но ничего не изменил; повтор сразу же означал бы вечный цикл;
+    - успех без перехода (тот же статус) — промежуточный отчёт: прогон продвинул
+      работу (код или состояние — критерий дозора застоя, stall_count = 0) —
+      первая ступень, как у плановой смены сессии; ничего не изменил — максимальная
+      пауза (повтор сразу же — вечный цикл; второй такой прогон блокирует дозор);
     - прогон, закрытый передачей работы (handoff/paused/context_migration —
       СТ §4.4.1, AH-290, FNR-21 FR-6.2), паузы не создаёт вовсе: свежая
       сессия стартует на первом тике."""
@@ -179,10 +181,15 @@ async def _next_retry_at(
     ).first()
     if row is None:
         return None
-    return _retry_at_from_run(row, status_key, cfg)
+    stall = (
+        await session.execute(sa.select(Task.stall_count).where(Task.id == task_id))
+    ).scalar_one_or_none()
+    return _retry_at_from_run(row, status_key, cfg, progressed=not stall)
 
 
-def _retry_at_from_run(run, status_key: str, cfg: dict[str, str]) -> dt.datetime | None:
+def _retry_at_from_run(
+    run, status_key: str, cfg: dict[str, str], progressed: bool = False
+) -> dt.datetime | None:
     """Чистая часть расчёта паузы: run = (finished_at, attempt_no, outcome,
     status_key[, reason_code]) — общий для одиночного и пакетного чтения
     (анализ 30.10.2026). Пятый элемент (reason_code) опционален: старые
@@ -201,6 +208,10 @@ def _retry_at_from_run(run, status_key: str, cfg: dict[str, str]) -> dt.datetime
     if outcome == "interrupted" and reason in HANDOFF_CONTEXT_CODES:
         return None
     if outcome == "interrupted" and reason == "soft_turns":
+        return finished_at + dt.timedelta(minutes=pauses[0])
+    if outcome == "success" and run_sk == status_key and progressed:
+        # промежуточный отчёт с продвижением — 15 минут на каждой смене сессии
+        # стоили историям часов простоя (29.12: 42 паузы, 13 ч за неделю)
         return finished_at + dt.timedelta(minutes=pauses[0])
     # «success на той же стадии»: сравнение ключей остаётся (хелпер синхронный,
     # kind-запрос требует async) — перенесено в baseline grep-барьера (ФНР-16)

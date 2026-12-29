@@ -303,7 +303,11 @@ class LaunchMixin:
                 if (str(task.id), str(uid)) in active_pairs:
                     continue  # у агента уже есть живой прогон по этой задаче
                 last = last_runs.get((str(task.id), str(uid)))
-                retry_at = _retry_at_from_run(last, task.status_key, cfg) if last else None
+                retry_at = (
+                    _retry_at_from_run(last, task.status_key, cfg, progressed=not task.stall_count)
+                    if last
+                    else None
+                )
                 # план psi устарел (эталон v{ref} > план v{stamp}) на истории
                 # в in_testing: пауза снята — пересмотр плана без простоев
                 if (

@@ -109,13 +109,21 @@ async def test_interrupt_and_same_status_success_pause(_test_db):
         pauses = retry_pauses_minutes(cfg)
         now = dt.datetime.now(dt.timezone.utc)
 
-        # успех на том же статусе → максимальная пауза (не вечный цикл)
+        # успех на том же статусе без изменений → максимальная пауза (не вечный цикл)
         await reserve_task(s, task.id, agent_id, "in_progress")
         from daemon.runner.reservation import release_reservation
 
         await release_reservation(s, task.id, "success")
+        task.stall_count = 1
+        await s.commit()
         nxt = await _next_retry_at(s, task.id, "in_progress", cfg)
         assert nxt is not None and nxt > now + dt.timedelta(minutes=pauses[-1] - 1)
+
+        # тот же успех, но прогон продвинул работу → первая ступень
+        task.stall_count = 0
+        await s.commit()
+        nxt_p = await _next_retry_at(s, task.id, "in_progress", cfg)
+        assert nxt_p is not None and nxt_p < now + dt.timedelta(minutes=pauses[0] + 1)
 
         # перехват человеком → тоже максимальная пауза (тихое окно)
         await reserve_task(s, task.id, agent_id, "in_progress")
