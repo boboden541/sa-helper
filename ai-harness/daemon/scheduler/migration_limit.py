@@ -5,15 +5,25 @@ from __future__ import annotations
 
 import sqlalchemy as sa
 
-# AUTO_UNBLOCK снимает только блок по связям: ни лимиты и дозоры (AH-488 крутилась
-# MIGRATION_LIMIT ↔ AUTO_UNBLOCK, 6362 записи), ни самоблок агента «нужен человек»
-# (AGENT_REPORT снимался за 2 с вместе с уведомлением о вопросе, 29.12.2026) не
-# снимаются закрытием связей. Блоки без правила — наследие ручных блокировок.
-LINK_BLOCK_RULES = frozenset({"LINKS"})
+# Лимиты, дозоры и «нужен человек» закрытием связей не снимаются — иначе блок и
+# автоснятие крутятся по кругу. Блоки без правила — ручные блокировки прошлых версий.
+LINKS_BLOCK = "LINKS"
+AGENT_BLOCK = "AGENT_REPORT"
 
 
 def auto_unblock_allowed(blocked_rule: str | None) -> bool:
-    return blocked_rule is None or blocked_rule in LINK_BLOCK_RULES
+    return blocked_rule is None or blocked_rule == LINKS_BLOCK
+
+
+async def agent_block_rule(session, task) -> str:
+    """Агент встал в блок, пока ждёт открытые связи и не ждёт человека, — блок снимет
+    закрытие связей; иначе блок за человеком."""
+    from usecase.journal.notifications import has_open_question
+    from usecase.task.blockers import open_blocker_count
+
+    if await has_open_question(session, task.id):
+        return AGENT_BLOCK
+    return LINKS_BLOCK if await open_blocker_count(session, task) else AGENT_BLOCK
 
 
 async def stage_migrations(session, task) -> int:

@@ -9,6 +9,8 @@
 sa_documentation
 __pycache__/
 future-features.md
+ai-harness/ideas-backlog.md
+ai-harness/.env.preview.*
 .venv/
 node_modules/
 mongo_backup/

@@ -98,7 +98,7 @@ async def list_open(session: AsyncSession, limit: int = 100) -> list[dict]:
     ]
 
 
-async def _has_open_question(session: AsyncSession, task_id) -> bool:
+async def has_open_question(session: AsyncSession, task_id) -> bool:
     from repository.models import TaskQuestion
 
     alive = sa.or_(TaskQuestion.expires_at.is_(None), TaskQuestion.expires_at > sa.func.now())
@@ -127,7 +127,7 @@ async def on_transition(session: AsyncSession, task: Task, to: str) -> None:
     # состояние ушло — открытые по этой задаче уведомления снимаются; вопрос
     # агента живёт, пока не отвечен: переход его не отменяет (вопрос AH-488 снят
     # автопереходами через 8 минут — человек его не увидел, 29.12.2026)
-    keep = ["agent_question"] if await _has_open_question(session, task.id) else []
+    keep = ["agent_question"] if await has_open_question(session, task.id) else []
     await resolve(session, task.code, exclude=keep)
     if to == "blocked":
         await raise_event(

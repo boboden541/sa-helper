@@ -427,6 +427,8 @@ class ReportMixin:
         elif report.status == "blocked":
             from usecase.task.transition import apply_blocked
 
+            from daemon.scheduler.migration_limit import agent_block_rule
+
             # AH-379 (инцидент AH-377): причина блокировки — из поля blocked_reason
             # отчёта НАПРЯМУЯ (полная связная фраза «что мешает и что нужно»).
             # Выжимка из хвоста summary — fallback легаси-отчётов без поля (JSON
@@ -439,7 +441,7 @@ class ReportMixin:
                 agent,
                 reason,
                 subject_kind="agent",
-                rule_code="AGENT_REPORT",
+                rule_code=await agent_block_rule(session, task),
                 commit=False,
             )
             await release_reservation(session, task.id, run_id, "blocked", commit=False)
