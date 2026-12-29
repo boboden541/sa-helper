@@ -27,6 +27,7 @@ async def run_checks_with_passport(
     base_branch: str | None = None,
     att_refs: dict | None = None,
     kind_ctx=None,
+    budget=None,
 ) -> list[CheckOutcome]:
     needs_stand = [d for d in defs if d.scope in PASSPORT_SCOPES]
     problem = passport_problem(project_root) if needs_stand else None
@@ -43,6 +44,7 @@ async def run_checks_with_passport(
             base_branch=base_branch,
             att_refs=att_refs,
             kind_ctx=kind_ctx,
+            budget=budget,
         )
         if runnable
         else []

@@ -22,6 +22,32 @@ if TYPE_CHECKING:
     from daemon.runner.agent_runner import RunRequest
 
 
+def _busy_tracking(tool, req: RunRequest):
+    """Декоратор инструментов, считающий вызовы в полёте (turn_state["busy"]):
+    пока исполняется инструмент демона, раннер не принимает тишину CLI за
+    молчание модели и не обрывает сессию таймаутом простоя."""
+
+    def register(name, *args, **kwargs):
+        decorate = tool(name, *args, **kwargs)
+
+        def wrap(handler):
+            async def tracked(*a, **kw):
+                busy = req.turn_state.setdefault("busy", {})
+                busy[name] = busy.get(name, 0) + 1
+                try:
+                    return await handler(*a, **kw)
+                finally:
+                    busy[name] -= 1
+                    if not busy[name]:
+                        del busy[name]
+
+            return decorate(tracked)
+
+        return wrap
+
+    return register
+
+
 def harness_server(sdk, req: RunRequest):
     """In-process MCP-сервер «harness»; None — SDK без поддержки или без инструментов."""
     tool = getattr(sdk, "tool", None)
@@ -38,6 +64,7 @@ def harness_server(sdk, req: RunRequest):
     )
     if tool is None or create is None or no_tools:
         return None
+    tool = _busy_tracking(tool, req)
     tools: list = []
     names: list[str] = []
     if getattr(req, "checklist_sync", None) is not None:
@@ -161,7 +188,8 @@ def harness_server(sdk, req: RunRequest):
         tools.append(
             tool(
                 "harness_check",
-                "Запустить программные проверки проекта (сборка/тесты/линт) перед отчётом",
+                "Программные проверки проекта перед отчётом в пределах бюджета сессии; "
+                "не уложившиеся отложены демону (deferred) — их не перезапускай",
                 {},
             )(self_check_impl(req))
         )

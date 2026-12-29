@@ -33,6 +33,15 @@ RESUME_RETRY_REASONS = frozenset(
 )
 
 
+# CLI на оборванный вызов отвечает «interrupted… retry» — без этой оговорки агент
+# повторял тот же долгий вызов в каждой новой сессии
+INTERRUPTED_CALL_NOTE = (
+    "Обрыв — решение демона, а не сбой инструмента: вызов, на котором оборвалась "
+    "сессия, проверь по его следам, прежде чем повторять. Если оборвался harness_check "
+    "— не повторяй его: проверки сверх бюджета сессии демон исполнит сам после отчёта."
+)
+
+
 @dataclass(frozen=True)
 class ResumePlan:
     session_id: str
@@ -193,6 +202,16 @@ async def build_resume_delta_prompt(
             "закрывай пункты через `mcp__harness__checklist_sync` и заверши "
             "вызовом `mcp__harness__submit_report`."
         )
+        if (plan.prev_reason or "").startswith("timeout"):
+            detail = (
+                await session.execute(
+                    sa.text("SELECT detail FROM task_run WHERE id = :r"),
+                    {"r": plan.prev_run_id},
+                )
+            ).scalar_one_or_none()
+            if detail:
+                parts.append(f"Причина обрыва: {detail.strip()[:300]}")
+            parts.append(INTERRUPTED_CALL_NOTE)
 
     if sync_conflict:
         from daemon.scheduler.base_sync import sync_conflict_resume

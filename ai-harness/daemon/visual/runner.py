@@ -21,7 +21,7 @@ from pathlib import Path
 
 from usecase.attachment.refs import AttRef, att_names, substitute_att, used_versions
 
-from daemon.checks import CheckDef, CheckOutcome
+from daemon.checks import MIN_SLOT_SEC, CheckDef, CheckOutcome, kill_group, spawn_group
 
 log = logging.getLogger("daemon.visual")
 
@@ -169,11 +169,15 @@ async def _sh(cmd: str, cwd: Path, timeout: int) -> tuple[int | None, str]:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
         env={**os.environ, "CI": "1", "FORCE_COLOR": "0"},
+        **spawn_group(),
     )
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.CancelledError:
+        kill_group(proc)
+        raise
     except asyncio.TimeoutError:
-        proc.kill()
+        kill_group(proc)
         await proc.wait()
         return None, f"превышено время ({timeout} с)"
     return proc.returncode, out.decode("utf-8", errors="replace")
@@ -191,11 +195,15 @@ async def _node(job_path: Path, timeout: int) -> tuple[int | None, str]:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
         env={**os.environ, "FORCE_COLOR": "0"},
+        **spawn_group(),
     )
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.CancelledError:
+        kill_group(proc)  # node и его chromium не переживают оборванный прогон
+        raise
     except asyncio.TimeoutError:
-        proc.kill()
+        kill_group(proc)
         await proc.wait()
         return None, f"превышено время визуальной сверки ({timeout} с)"
     return proc.returncode, out.decode("utf-8", errors="replace").strip()
@@ -322,12 +330,19 @@ async def run_visual_check(
     if why:
         return _unknown(defn, why, started)
     limit = int(timeout_sec or defn.timeout_sec or 600)
+    end = started + limit  # лимит на всю сверку: сборку, прогон и повтор вместе
+
+    def left() -> int:
+        return max(1, int(end - time.monotonic()))
+
     run = _run_dir(ctx, defn.id)
     dist_tmp: str | None = None
     try:
         if spec.get("service_build"):
             dist_tmp = tempfile.mkdtemp(prefix=f"vc-dist-{ctx.task_code}-")
-            code, out = await _sh(str(spec["service_build"]).replace("{out}", dist_tmp), cwd, limit)
+            code, out = await _sh(
+                str(spec["service_build"]).replace("{out}", dist_tmp), cwd, left()
+            )
             if code != 0:
                 return _unknown(defn, f"сборка сервиса не удалась: {out[-300:]}", started)
             service = {"service_dist": dist_tmp}
@@ -348,11 +363,11 @@ async def run_visual_check(
         )
         job_path = run / "job.json"
         job_path.write_text(json.dumps(job, ensure_ascii=False, indent=1), encoding="utf-8")
-        code, out = await _node(job_path, limit)
+        code, out = await _node(job_path, left())
         if code not in (0, 1):
             return _unknown(defn, (out.splitlines() or ["сверка не завершилась"])[0], started)
         report = json.loads((run / "report.json").read_text(encoding="utf-8"))
-        if code == 1 and spec.get("retry_failed", True):
+        if code == 1 and spec.get("retry_failed", True) and end - time.monotonic() >= MIN_SLOT_SEC:
             ids = sorted({r["id"] for r in report.get("results") or [] if not r.get("pass")})
             retry_dir = run / "retry"
             retry_dir.mkdir(exist_ok=True)
@@ -360,7 +375,7 @@ async def run_visual_check(
             again["scenarios"] = [s for s in job["scenarios"] if s.get("id") in ids]
             rjob = retry_dir / "job.json"
             rjob.write_text(json.dumps(again, ensure_ascii=False, indent=1), encoding="utf-8")
-            rcode, _rout = await _node(rjob, limit)
+            rcode, _rout = await _node(rjob, left())
             if rcode in (0, 1) and (retry_dir / "report.json").is_file():
                 retry = json.loads((retry_dir / "report.json").read_text(encoding="utf-8"))
                 for r in retry.get("results") or []:
