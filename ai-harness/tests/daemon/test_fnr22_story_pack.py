@@ -493,3 +493,33 @@ async def test_tick_reruns_unknown_only_or_moved_story_pack(_test_db, tmp_path):
     finally:
         passport.write_text(good, encoding="utf-8")
         await _restore(maker, code, old)
+
+
+async def test_pack_checks_run_without_open_transaction(_test_db, tmp_path, monkeypatch):
+    """Проверки пакета идут дольше 5 минут: открытую транзакцию сервер рвёт
+    (idle_in_transaction_session_timeout), и пачка терялась — «connection is
+    closed» на чтении настроек после проверок (AH-384, 29.12.2026)."""
+    from daemon.scheduler import story_pack as sp
+
+    daemon, maker, root, _code, story_code, story_branch, _agent, old = await _setup(
+        _test_db, tmp_path
+    )
+    seen: dict = {}
+    states: list[bool] = []
+    real_ctx, real_check = sp.StoryPackMixin._pack_kind_context, sp.StoryPackMixin._pack_check
+
+    async def ctx(self, session, story, root_, values):
+        seen["session"] = session
+        return await real_ctx(self, session, story, root_, values)
+
+    async def check(self, defn, cwd, timeout, vctx):
+        states.append(seen["session"].in_transaction())
+        return await real_check(self, defn, cwd, timeout, vctx)
+
+    monkeypatch.setattr(sp.StoryPackMixin, "_pack_kind_context", ctx)
+    monkeypatch.setattr(sp.StoryPackMixin, "_pack_check", check)
+    try:
+        await _baseline(daemon, maker, root, story_code, story_branch)
+        assert states and not any(states), "проверки пакета — без открытой транзакции"
+    finally:
+        await _restore(maker, _code, old)
