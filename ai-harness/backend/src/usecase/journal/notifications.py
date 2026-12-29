@@ -50,12 +50,19 @@ async def raise_event(
     await session.execute(stmt)
 
 
-async def resolve(session: AsyncSession, code: str, event_keys: list[str] | None = None) -> int:
+async def resolve(
+    session: AsyncSession,
+    code: str,
+    event_keys: list[str] | None = None,
+    exclude: list[str] | None = None,
+) -> int:
     query = sa.update(Notification).where(
         Notification.code == code, Notification.resolved_at.is_(None)
     )
     if event_keys:
         query = query.where(Notification.event_key.in_(event_keys))
+    if exclude:
+        query = query.where(Notification.event_key.notin_(exclude))
     result = await session.execute(query.values(resolved_at=sa.func.now()))
     return result.rowcount or 0
 
@@ -91,6 +98,20 @@ async def list_open(session: AsyncSession, limit: int = 100) -> list[dict]:
     ]
 
 
+async def _has_open_question(session: AsyncSession, task_id) -> bool:
+    from repository.models import TaskQuestion
+
+    alive = sa.or_(TaskQuestion.expires_at.is_(None), TaskQuestion.expires_at > sa.func.now())
+    count = (
+        await session.execute(
+            sa.select(sa.func.count())
+            .select_from(TaskQuestion)
+            .where(TaskQuestion.task_id == task_id, TaskQuestion.status == "open", alive)
+        )
+    ).scalar_one()
+    return bool(count)
+
+
 async def resolve_one(session: AsyncSession, notification_id: uuid.UUID) -> bool:
     """Человек обработал уведомление (клик в колоколе) — снимает вручную."""
     result = await session.execute(
@@ -103,8 +124,11 @@ async def resolve_one(session: AsyncSession, notification_id: uuid.UUID) -> bool
 
 async def on_transition(session: AsyncSession, task: Task, to: str) -> None:
     """Резолвер состояний при переходе; поднятие «ждёт человека» на рабочих статусах."""
-    # состояние ушло — открытые по этой задаче уведомления снимаются
-    await resolve(session, task.code)
+    # состояние ушло — открытые по этой задаче уведомления снимаются; вопрос
+    # агента живёт, пока не отвечен: переход его не отменяет (вопрос AH-488 снят
+    # автопереходами через 8 минут — человек его не увидел, 29.12.2026)
+    keep = ["agent_question"] if await _has_open_question(session, task.id) else []
+    await resolve(session, task.code, exclude=keep)
     if to == "blocked":
         await raise_event(
             session,

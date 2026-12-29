@@ -92,7 +92,8 @@ def harness_tools_note(req: RunRequest) -> str:
         lines.append(
             "- mcp__harness__create_tasks — создать подзадачи истории по ходу работы "
             "(список {title, description_md, priority, type_key, tags, depends_on, "
-            "file_scope}); всех детей — одним вызовом; "
+            "file_scope}); всех детей — одним вызовом; у ребёнка истории — только "
+            "заявка на исправление проверок приёмки (один элемент, тег acceptance); "
             "демон вернёт коды. description_md — ПОЛНАЯ постановка по шаблону "
             "decomposer-methodology (разделы: как сейчас/как будет, что сделать, "
             "контракты, эталон интерфейса для ui, затрагиваемые компоненты, критерии "
