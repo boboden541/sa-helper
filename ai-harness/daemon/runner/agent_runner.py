@@ -186,6 +186,9 @@ def _options_cls(sdk) -> type:
     return cls
 
 
+SDK_MAX_BUFFER = 32 * 1024 * 1024
+
+
 def _options_kwargs(req: RunRequest, fields: set[str]) -> dict:
     """Опции вызова SDK — только те, что поддерживаются данной версией пакета.
 
@@ -196,6 +199,9 @@ def _options_kwargs(req: RunRequest, fields: set[str]) -> dict:
         "allowed_tools": list(req.allowed_tools),
         "permission_mode": "acceptEdits",
         "max_turns": int(getattr(req, "max_turns", 100) or 100),
+        # чтение снимка визуальной сверки (PNG) — одно сообщение потока больше
+        # 1 МБ по умолчанию SDK: прогон падал «exceeded maximum buffer size» (AH-488)
+        "max_buffer_size": SDK_MAX_BUFFER,
     }
     if req.model:
         kwargs["model"] = req.model

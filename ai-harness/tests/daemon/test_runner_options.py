@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from daemon.runner.agent_runner import RunRequest, _link_agent_dir, _options_kwargs
 
 
@@ -120,3 +122,17 @@ def test_build_prompt_without_skills():
     prompt = _build_prompt(_req())
     assert "Подключённые скиллы" not in prompt
     assert "summary_md" in prompt
+
+
+def test_options_raise_stream_buffer_for_screenshots():
+    """Снимок визуальной сверки, прочитанный агентом, — сообщение потока больше
+    1 МБ по умолчанию SDK; прогоны AH-488 падали «exceeded maximum buffer size»."""
+    from daemon.runner.agent_runner import SDK_MAX_BUFFER
+
+    kw = _options_kwargs(_req(), {"cwd", "allowed_tools", "max_buffer_size"})
+    assert kw["max_buffer_size"] == SDK_MAX_BUFFER >= 16 * 1024 * 1024
+    # SDK агентов — группа daemon, в CI её нет: проверка опции — где SDK установлен
+    sdk = pytest.importorskip("claude_agent_sdk")
+    full = _options_kwargs(_req(), set(sdk.ClaudeAgentOptions.__dataclass_fields__))
+    sdk.ClaudeAgentOptions(**full)  # установленный SDK принимает опцию
+    assert full["max_buffer_size"] == SDK_MAX_BUFFER
