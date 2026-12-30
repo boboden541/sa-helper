@@ -114,6 +114,31 @@ async def test_idle_timer_fires_after_tool_when_model_silent(tmp_path):
     assert "ожидание ответа модели" in report.summary_md
 
 
+async def test_message_arriving_at_idle_timeout_is_not_lost(tmp_path, monkeypatch):
+    """Таймер тишины сработал в тот же миг, когда пришло сообщение (инструмент уже
+    вернулся): сообщение забирается, сессия не рвётся (флак CI 30.12)."""
+    real_wait_for = asyncio.wait_for
+    calls = {"n": 0}
+
+    async def racy_wait_for(aw, timeout):
+        calls["n"] += 1
+        if calls["n"] == 2:  # ожидание после init: ответ готов, но таймер «успел первым»
+            await aw
+            raise asyncio.TimeoutError
+        return await real_wait_for(aw, timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", racy_wait_for)
+
+    async def script():
+        yield SimpleNamespace(content=None, result="готово")
+
+    events: list = []
+    report = await ClaudeCodeRunner(sdk_module=_sdk(script)).run(_request(tmp_path, events))
+    assert ("system", "timeout: turn_idle") not in events
+    assert report.outcome_code != "timeout_idle"
+    assert calls["n"] >= 3, "после «таймаута» готовое сообщение забрано следующим ожиданием"
+
+
 async def test_work_timeout_names_running_tool(tmp_path):
     """Общий лимит работы действует и во время инструмента — и называет его."""
     events: list = []
