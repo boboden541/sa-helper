@@ -23,14 +23,15 @@ from repository.models import Checklist, ChecklistItem, Task, User
 from daemon.config import load_daemon_settings, watermark_thresholds
 from daemon.questions import open_question
 from daemon.runner.agent_runner import RunRequest
+from daemon.runner.ask_tool import ask_person_impl
 from daemon.runner.harness_tools import (
-    ask_person_impl,
     attach_harness,
     submit_report_impl,
     verify_claims_impl,
 )
 from daemon.runner.report_contract import RunReport
 from daemon.scheduler.live_tools import validate_report_factory
+from tests.daemon.appeal_samples import QUESTION
 from tests.daemon.test_heartbeat_retry import _maker, _ready_task
 
 # --- схема submit_report: честные обязательные поля --------------------------
@@ -172,20 +173,24 @@ async def test_ask_person_nonblocking_returns_immediately():
     out = json.loads(
         (
             await impl(
-                {"question": "Какой порт?", "choices": ["8080", "8088"], "recommended": "8080"}
+                {
+                    "question": QUESTION,
+                    "choices": ["Порт 8080", "Порт 8088"],
+                    "recommended": "Порт 8080",
+                }
             )
         )["content"][0]["text"]
     )
     assert out["answered"] is False
     assert "рекомендованному сценарию" in out["note"]
-    assert "8080" in out["note"]  # recommended подставлен в директиву
+    assert "Порт 8080" in out["note"]  # recommended подставлен в директиву
 
     # легаси-ответ (колбэк дождался человека) проходит как есть
     async def ask_person_answered(question, choices=None):
         return {"answered": True, "answer": "ок"}
 
     req2 = _req(on_event=_noop_event, ask_person=ask_person_answered)
-    out2 = json.loads((await ask_person_impl(req2)({"question": "Ещё?"}))["content"][0]["text"])
+    out2 = json.loads((await ask_person_impl(req2)({"question": QUESTION}))["content"][0]["text"])
     assert out2["answered"] is True and out2["answer"] == "ок"
 
 

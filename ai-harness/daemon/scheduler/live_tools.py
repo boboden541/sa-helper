@@ -74,20 +74,26 @@ def validate_report_factory(maker, task_id, agent_id, status_key: str):
             missing: list[str] = []
             if not reason_ok:
                 missing.append(
-                    "blocked_reason — короткая человеческая причина «что мешает и что "
-                    "нужно от человека» (≤500 знаков, одна связная фраза); выжимка из "
-                    "хвоста summary осталась только fallback-ом легаси-отчётов"
+                    "blocked_reason — одна-две фразы без жаргона (≤300 знаков): что "
+                    "случилось и что нужно от человека; видна на доске"
                 )
             if not comments_ok:
                 missing.append(
-                    "comments — ≥1 комментарий от первого лица: итог этапа, что сделано, "
-                    "что дальше (комментировать нечего — продублируй выжимку summary_md "
-                    "одним элементом массива)"
+                    "comments — комментарий-обращение к человеку по разделам «Что "
+                    "случилось», «Почему задача не может продолжить сама», «Корень», «Что "
+                    "нужно от вас», «Технические детали» (скилл harness-contract)"
                 )
             return {
                 "ok": False,
                 "error": "status=blocked требует оба поля: " + "; ".join(missing) + ".",
             }
+
+        if status == "blocked":
+            from daemon.scheduler.appeal_check import block_appeal_error
+
+            appeal_err = await block_appeal_error(maker, task_id, payload)
+            if appeal_err:
+                return {"ok": False, "error": appeal_err}
 
         if status == "success" and not comments_ok:
             return {

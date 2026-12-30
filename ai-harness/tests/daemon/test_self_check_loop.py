@@ -328,7 +328,7 @@ async def test_idle_streak_blocks_task_and_notifies(_test_db):
     async with maker() as s:
         task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
         assert task.status_key == "blocked" and task.blocked_rule == IDLE_LIMIT_RULE
-        assert "тишине модели" in (task.blocked_reason or "")
+        assert "Модель замолкала" in (task.blocked_reason or "")
         note = (
             (await s.execute(sa.select(Notification).where(Notification.code == code)))
             .scalars()

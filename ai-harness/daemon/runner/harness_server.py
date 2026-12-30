@@ -6,8 +6,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from daemon.runner.ask_tool import ask_person_impl
 from daemon.runner.harness_tools import (
-    ask_person_impl,
     checklist_sync_impl,
     create_tasks_impl,
     resource_register_impl,
@@ -167,11 +167,12 @@ def harness_server(sdk, req: RunRequest):
             tool(
                 "ask_person",
                 "Выставить человеку вопрос на карточку задачи (НЕ блокирует работу: "
-                "ответа ждать не нужно). question — суть; choices — варианты "
-                "ответа; recommended — вариант, который ты считаешь правильным. "
-                "Продолжай работу по recommended (или лучшему предположению) и "
-                "явно укажи выбор в отчёте; ответ человека доедет до следующей "
-                "сессии через карточку.",
+                "ответа ждать не нужно). Читатель — системный аналитик: question по "
+                "разделам «Что случилось», «Почему нужен ваш ответ», «Корень», "
+                "«Варианты» (каждый — к чему приведёт), «Рекомендую», «Технические "
+                "детали» (жаргон — только там); choices — короткие подписи кнопок; "
+                "recommended — один из них. Продолжай работу по recommended и явно "
+                "укажи выбор в отчёте; ответ человека доедет до следующей сессии.",
                 {
                     "type": "object",
                     "properties": {

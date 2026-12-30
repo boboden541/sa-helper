@@ -149,50 +149,6 @@ COMMAND_POLICY_NOTE = (
 )
 
 
-def ask_person_impl(req: RunRequest):
-    """Инструмент ask_person (решение владельца 22.12 «не звать и не ждать» +
-    автовыбор рекомендованного сценария): вопрос пишется на карточку и НЕ
-    блокирует работу — инструмент сразу отвечает «вопрос выставлен, продолжай
-    по recommended». Ответ человека доезжает до следующей сессии через
-    контекст задачи (секция «Открытые вопросы»)."""
-
-    async def ask_person(args, ctx=None):
-        question = str((args or {}).get("question") or "").strip()
-        choices = (args or {}).get("choices") or []
-        if isinstance(choices, str):
-            choices = [c.strip() for c in choices.split("\n") if c.strip()]
-        if not question:
-            return {"content": [{"type": "text", "text": "question обязателен"}]}
-        choices = [str(c).strip() for c in choices if str(c).strip()][:8]
-        recommended = str((args or {}).get("recommended") or "").strip()[:200] or None
-        await req.emit(
-            "question",
-            text=question[:500],
-            data={"choices": choices, "recommended": recommended},
-        )
-        result = await req.ask_person(question, choices)
-        if result.get("answered"):
-            # колбэк дождался ответа (легаси-режим ожидания) — вернём как есть
-            await req.emit(
-                "answer",
-                text=str(result.get("answer") or "")[:300] or None,
-                data={"answered": True},
-            )
-            return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
-        result = {
-            **result,
-            "note": (
-                "Вопрос выставлен на карточку — ответа НЕ ждём. Продолжай работу по "
-                f"рекомендованному сценарию: {recommended or 'твоё лучшее предположение'}. "
-                "Выбор явно укажи в отчёте (summary_md/claims с confidence=inferred). "
-                "Ответ человека увидит следующая сессия в контексте задачи."
-            ),
-        }
-        return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
-
-    return ask_person
-
-
 def self_check_impl(req: RunRequest):
     """Инструмент harness_check: проверки проекта с записью результата
     (origin=agent) — агент правит до отчёта, раунд не тратит."""

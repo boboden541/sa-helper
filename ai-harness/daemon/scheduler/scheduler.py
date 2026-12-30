@@ -377,14 +377,18 @@ class Daemon(
             ).scalar_one()
             if has_agent:
                 continue
-            former = task.status_key  # статус до блокировки — попадёт в сообщение
             from usecase.task.transition import apply_blocked
 
+            from daemon.scheduler.block_reason import status_label
+
+            label = await status_label(session, task, task.status_key)
             await apply_blocked(
                 session,
                 task,
                 None,
-                f"Нет назначенного агента на статус «{former}»",
+                f"Задачу некому взять: на этап «{label}» не назначен ни один агент. "
+                "Назначьте агента в настройках («Агенты и назначения») и верните задачу "
+                "в работу.",
                 subject_kind="auto",
                 rule_code="AUTO_BLOCK",
             )

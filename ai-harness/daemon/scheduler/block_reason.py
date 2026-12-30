@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections import Counter
 
 import sqlalchemy as sa
+from domain.model.appeal import plural_ru
 
 # код исхода прогона → понятная формулировка (множественное — через «N раз»)
 _CAUSE_TEXT = {
@@ -55,7 +56,10 @@ def exhausted_reason(
 ) -> str:
     """«Агент не довёл этап «В работе»: попытки 3 из 3 — <причины>. Что сделать: …»."""
     counts: Counter[str] = Counter(_cause(code, detail) for code, detail in fails)
-    parts = [f"{text} ({n} раза)" if n > 1 else text for text, n in counts.most_common(3)]
+    parts = [
+        f"{text} ({plural_ru(n, 'раз', 'раза', 'раз')})" if n > 1 else text
+        for text, n in counts.most_common(3)
+    ]
     what = "; ".join(parts) or "причина не записана"
     action = (
         f"Что сделать: прочитайте последний отчёт или документ передачи на карточке и "

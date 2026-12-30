@@ -15,6 +15,7 @@ from repository.models import Checklist, ChecklistItem, Chronicle, PsiDocument, 
 
 from daemon.scheduler.handoff import last_interrupt_run_id
 from daemon.scheduler.live_tools import default_checklist_kind, validate_report_factory
+from tests.daemon.appeal_samples import APPEAL
 from tests.daemon.test_heartbeat_retry import _maker
 from tests.daemon.test_report_tasks_create import _ready_story
 
@@ -126,7 +127,9 @@ async def test_composer_success_rejected_until_new_version(_test_db, tmp_path):
     report = {"status": "success", "summary_md": "v1 утверждён", "comments": ["готово"]}
     verdict = await validate(report)
     assert not verdict["ok"] and "register_psi" in verdict["error"]
-    blocked = await validate({**report, "status": "blocked", "blocked_reason": "нужен человек"})
+    blocked = await validate(
+        {**report, "status": "blocked", "blocked_reason": "нужен человек", "comments": [APPEAL]}
+    )
     assert blocked["ok"], "blocked остаётся честным выходом"
 
     async with maker() as s:

@@ -14,6 +14,7 @@ from repository.models import Notification, Task, TaskQuestion
 from daemon.questions import close_open_questions, open_question
 from daemon.runner.agent_runner import RunRequest
 from daemon.runner.harness_tools import attach_harness, bash_hook
+from tests.daemon.appeal_samples import QUESTION
 from tests.daemon.test_heartbeat_retry import _maker, _ready_task
 
 
@@ -199,9 +200,10 @@ async def test_harness_tools_attach_to_options():
     check = next(
         t for t in options.mcp_servers["harness"]["tools"] if t.__tool_name__ == "harness_check"
     )
-    out = await ask({"question": "Порт?", "choices": "8080\n8088"})
+    question = QUESTION
+    out = await ask({"question": question, "choices": "Порт 8080\nПорт 8088"})
     assert '"answer": "да"' in out["content"][0]["text"]
-    assert seen["q"] == ("Порт?", ["8080", "8088"])
+    assert seen["q"] == (question, ["Порт 8080", "Порт 8088"])
     assert seen["events"] == ["question", "answer"]
     out2 = await check({})
     assert "пройдено 1/1" in out2["content"][0]["text"]
