@@ -364,6 +364,10 @@ class ClaudeCodeRunner:
                     except asyncio.TimeoutError:
                         if loop.time() >= deadline:
                             raise cut("work") from None
+                        if pending.done():
+                            # сообщение пришло в момент таймаута, до него не дошёл
+                            # колбэк shield — забрать, а не рвать сессию
+                            continue
                         if started and turn_idle > 0:
                             if req.turn_state.get("busy"):
                                 continue
