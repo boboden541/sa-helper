@@ -15,6 +15,7 @@ from domain.model.appeal import (
     BLOCK_TEMPLATE,
     DETAILS,
     appeal_problems,
+    choices_problems,
     human_text,
     mentioned_tasks,
     reason_problems,
@@ -31,10 +32,16 @@ TURN_LIMIT_NOTE = (
     "продолжит с чеклиста и заметок. Сдай промежуточный отчёт status=success без перехода"
 )
 OPEN_CHOICE_NOTE = (
-    "у задачи открыт вопрос с вариантами — по правилу «не звать и не ждать» продолжай по "
-    "рекомендованному варианту и сдай отчёт без блока; ответ человека учтёт следующая "
-    "сессия. Блок нужен, только если безопасного варианта по умолчанию нет — тогда задай "
-    "вопрос без вариантов"
+    "у задачи уже открыт твой вопрос с вариантами и рекомендацией — по правилу «не звать "
+    "и не ждать» продолжай по рекомендованному варианту и сдай отчёт без блока; ответ "
+    "человека учтёт следующая сессия"
+)
+CHOICES_NOTE = (
+    "блок — это решение для человека: дай choices — 2–4 короткие подписи вариантов (до 120 "
+    "знаков, без жаргона; последствия каждого — в разделе «Варианты» обращения) и "
+    "recommended — один из них текстом или номером. Выбор человека сам вернёт задачу в "
+    "работу и придёт тебе комментарием. Ждёшь связанную задачу — варианты не нужны: "
+    "поставь связь blocked_by"
 )
 
 
@@ -117,6 +124,33 @@ async def _unlinked_open_tasks(maker, task_id, codes: set[str], payload: dict) -
     )
 
 
+def _choice_problems(payload: dict) -> list[str]:
+    raw = payload.get("choices")
+    if isinstance(raw, str):
+        raw = raw.split("\n")
+    choices = [str(c).strip() for c in (raw or []) if str(c).strip()]
+    recommended = str(payload.get("recommended") or "").strip() or None
+    if len(choices) < 2 or not recommended:
+        return [CHOICES_NOTE]
+    return choices_problems(choices, recommended)
+
+
+async def _waits_for_links(maker, task_id, payload: dict) -> bool:
+    """Блок «жду связанную задачу» снимется сам — решения человека не требует."""
+    planned = any(
+        isinstance(r, dict) and r.get("kind") == "blocked_by"
+        for r in (payload.get("relations_updates") or [])
+    )
+    if planned or maker is None:
+        return planned
+    from repository.models import Task
+    from usecase.task.blockers import open_blocker_count
+
+    async with maker() as s:
+        task = await s.get(Task, task_id)
+        return bool(task is not None and await open_blocker_count(s, task))
+
+
 async def block_appeal_error(maker, task_id, payload: dict) -> str | None:
     """Текст отказа для агента или None — обращение годится."""
     reason = str(payload.get("blocked_reason") or "")
@@ -130,6 +164,8 @@ async def block_appeal_error(maker, task_id, payload: dict) -> str | None:
         problems.append(TURN_LIMIT_NOTE)
     if await _open_choice_question(maker, task_id):
         problems.append(OPEN_CHOICE_NOTE)
+    if not await _waits_for_links(maker, task_id, payload):
+        problems += _choice_problems(payload)
     waiting = await _unlinked_open_tasks(maker, task_id, mentioned_tasks(human), payload)
     if waiting:
         listed = ", ".join(waiting)

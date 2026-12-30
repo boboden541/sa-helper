@@ -81,6 +81,7 @@ async def apply_transition(
     _allow_cascade: bool = True,
     comment: str = "",
     commit: bool = True,
+    block_decision=None,
 ) -> Task:
     """Валидный переход по flow. Отказ по гейту → TransitionDenied (applied=False);
     отказ по правам агента → 403 + событие «запрет» (ФТ-ah-27); недопустимое ребро → 400."""
@@ -117,6 +118,10 @@ async def apply_transition(
     task.updated_at = dt.datetime.now(dt.timezone.utc)
     if subject.kind != "auto":
         _clear_auto_latches(task)
+    if to == "blocked":
+        from usecase.task.decision import mark_blocked_from
+
+        mark_blocked_from(task, prev_key)
     if to == "blocked" and rule_code:
         task.blocked_rule = rule_code[:16]  # источник блокера — гейт M2 зеркала
     elif to == "blocked" and subject.kind in ("human", "eve"):
@@ -124,6 +129,7 @@ async def apply_transition(
         from domain.mirroring.predicates import MANUAL_BLOCK
 
         task.blocked_rule = MANUAL_BLOCK
+        await _open_manual_decision(session, task, actor, block_decision, comment)
     elif prev_key == "blocked":
         # выход из blocked (человек/автомат): блокер снят — чистим причину и
         # сбрасываем бюджет прогонов: «человек разобрался», счётчик с нуля
@@ -137,7 +143,11 @@ async def apply_transition(
             task.check_fail_streak = 0
         task.blocked_reason = None
         task.blocked_rule = None
+        task.blocked_from = None
         task.runs_reset_at = task.updated_at
+        from usecase.task.decision import cancel_open_decisions
+
+        await cancel_open_decisions(session, task.id)
     if task.reserved_by is not None:
         # перехват человеком/перевод: резерв снимается, агент прервёт работу (ФТ-ah-32)
         task.reserved_by = None
@@ -200,17 +210,33 @@ async def apply_blocked(
     subject_kind: str,
     rule_code: str,
     commit: bool = True,
+    decision=None,
+    options_key: str | None = None,
 ) -> Task:
     """Единственная точка автоблокировки: сначала легальное ребро
     <статус>→blocked движком (с правами субъекта и уведомлениями), при его
     отсутствии — прямой write с rule_code в хронику (escape-семантика engine,
     прежнее поведение). Второй параллельный путь изменения статуса без
     rule_code — источник рассинхрона правил (анализ 30.10.2026).
-    Коммит не делает (кроме внутреннего в apply_transition) — за вызывающим."""
+    Коммит не делает (кроме внутреннего в apply_transition) — за вызывающим.
+    Блоку, который снимает человек, открывается решение (0040): варианты агента
+    (decision) или каталог системы по правилу (options_key — вариант правила)."""
     from domain.transition.engine import check_edge
 
+    from usecase.task.decision import mark_blocked_from, open_block_decision
     from usecase.task.gates import load_gate_data
 
+    mark_blocked_from(task, task.status_key)
+    task.blocked_reason = reason[:500]
+    await open_block_decision(
+        session,
+        task,
+        rule_code,
+        reason,
+        decision=decision,
+        options_key=options_key,
+        author_id=actor.id if actor is not None and subject_kind == "agent" else None,
+    )
     graph = await load_graph(session, await task_flow_version_id(session, task))
     decision = None
     # Агент блокирует вне рёбер flow (escape-семантика: объявить «нужно
@@ -347,7 +373,9 @@ async def _cascade_terminal(
         )
 
 
-async def apply_force(session: AsyncSession, actor: User, code: str, to: str, reason: str) -> Task:
+async def apply_force(
+    session: AsyncSession, actor: User, code: str, to: str, reason: str, block_decision=None
+) -> Task:
     """Форс-переход: только человек, причина обязательна, любой статус (ФТ-ah-28)."""
     task = await _load_task(session, code)
     subject = await _subject_for(session, actor, task)
@@ -374,12 +402,20 @@ async def apply_force(session: AsyncSession, actor: User, code: str, to: str, re
 
         task.blocked_rule = MANUAL_BLOCK
         task.blocked_reason = reason.strip()[:500] or task.blocked_reason
+        from usecase.task.decision import mark_blocked_from
+
+        mark_blocked_from(task, prev_key)
+        await _open_manual_decision(session, task, actor, block_decision, reason)
     elif prev_key == "blocked":
         # форс-выход из blocked: тот же контракт, что у apply_transition —
         # человек разобрался, счётчик прогонов с нуля (инцидент VITRINA-1)
         task.blocked_reason = None
         task.blocked_rule = None
+        task.blocked_from = None
         task.runs_reset_at = task.updated_at
+        from usecase.task.decision import cancel_open_decisions
+
+        await cancel_open_decisions(session, task.id)
     task.reserved_by = None
     task.reserved_at = None
     task.heartbeat_at = None
@@ -431,6 +467,9 @@ async def _record_denial(
         count = count.where(Chronicle.created_at >= stage_start)
     denials = (await session.execute(count)).scalar_one()
     if denials >= 2:
+        from usecase.task.decision import mark_blocked_from, open_block_decision
+
+        mark_blocked_from(task, task.status_key)
         task.status_key = "blocked"
         task.blocked_reason = (
             "Агент дважды на этом этапе пытался перевести задачу так, как процесс "
@@ -439,6 +478,7 @@ async def _record_denial(
         )[:500]
         task.blocked_rule = "DENY"
         _clear_auto_latches(task)
+        await open_block_decision(session, task, "DENY", task.blocked_reason)
         session.add(
             Chronicle(
                 task_id=task.id,
@@ -449,3 +489,22 @@ async def _record_denial(
             )
         )
     await session.commit()
+
+
+async def _open_manual_decision(session, task, actor, block_decision, text: str) -> None:
+    """Ручная блокировка — вопрос тому, кто будет разбираться (0040): варианты
+    человека, а без них (Eve, старые вызовы) — возврат в работу по умолчанию."""
+    from usecase.task.decision import open_block_decision
+
+    if block_decision is not None and block_decision.question.strip():
+        task.blocked_reason = block_decision.question.strip()[:500]
+    elif text.strip():
+        task.blocked_reason = text.strip()[:500]
+    await open_block_decision(
+        session,
+        task,
+        "MANUAL",
+        task.blocked_reason or "",
+        decision=block_decision,
+        author_id=actor.id if actor is not None else None,
+    )

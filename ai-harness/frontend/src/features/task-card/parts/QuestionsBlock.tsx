@@ -21,7 +21,8 @@ export function QuestionsBlock({ code, questions, allowedCommands, reload }: {
 }) {
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [busy, setBusy] = useState<string | null>(null)
-  const open = questions.filter((q) => q.status === 'open')
+  // решение по остановке показывает блок «Ждёт вас» вверху карточки
+  const open = questions.filter((q) => q.status === 'open' && q.kind !== 'decision')
   // история — свежие сверху: владелец первым делом видит последние вопросы
   const history = questions
     .filter((q) => q.status !== 'open')
@@ -97,15 +98,17 @@ export function QuestionsBlock({ code, questions, allowedCommands, reload }: {
               <span className="ava">{(q.answeredBy ?? 'А').slice(0, 1)}</span>
               <div className="b">
                 <div className="h">
-                  <b>Агент</b> · {q.createdAt.slice(0, 16).replace('T', ' ')}
+                  <b>{q.kind === 'decision' ? 'Решение по остановке' : 'Агент'}</b> · {q.createdAt.slice(0, 16).replace('T', ' ')}
                   {q.status === 'expired' && (
                     <span className="badge expired" title="Окно ожидания истекло — агент продолжил с лучшим предположением">
                       истёк без ответа
                     </span>
                   )}
                   {q.status === 'cancelled' && (
-                    <span className="badge" title="Прогон завершился — открытые вопросы отменены">
-                      прогон завершён
+                    <span className="badge" title={q.kind === 'decision'
+                      ? 'Задачу вернули в работу другим способом — решение не понадобилось'
+                      : 'Прогон завершился — открытые вопросы отменены'}>
+                      {q.kind === 'decision' ? 'не понадобилось' : 'прогон завершён'}
                     </span>
                   )}
                 </div>

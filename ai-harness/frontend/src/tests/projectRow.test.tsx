@@ -77,6 +77,7 @@ const { apiMock, state } = vi.hoisted(() => {
     requestProviders: () => Promise.resolve([]),
     tasks: () => Promise.resolve({ total: 0, items: [] }),
     notifications: () => Promise.resolve({ items: [] }),
+    waiting: () => Promise.resolve({ items: [] }),
     // Board монтируется на виде «Доска» до применения hash — его загрузки глушим
     aliasColumns: () => Promise.resolve([]),
     task: () => Promise.resolve({ code: 'AH-1', title: 'Т', priority: 'medium', type: 'common_task', statusKey: 'todo' }),

@@ -58,6 +58,10 @@ class RunReport:
     # без поля (JSON последней строкой, старые раннеры), у которых начало
     # причины обрывалось («…очнице (одна цепочка…»)
     blocked_reason: str | None = None
+    # решение по блокировке (0040): короткие подписи вариантов для человека и
+    # рекомендованный (текстом или номером) — карточка показывает их кнопками
+    choices: list[str] = field(default_factory=list)
+    recommended: str | None = None
     # принят инструментом submit_report (проверки содержания пройдены в сессии);
     # False — резервный JSON-канал: демон проверяет содержание при применении
     via_tool: bool = False
@@ -450,7 +454,24 @@ def _report_from(raw: dict, text: str) -> RunReport:
         psi_verdict=psi_verdict,
         psi_note=psi_note,
         blocked_reason=_blocked_reason(raw.get("blocked_reason")),
+        choices=_choices(raw.get("choices")),
+        recommended=_recommended(raw.get("recommended")),
     )
+
+
+def _choices(raw) -> list[str]:
+    if isinstance(raw, str):
+        raw = raw.split("\n")
+    if not isinstance(raw, list):
+        return []
+    return [str(c).strip()[:300] for c in raw if str(c).strip()][:6]
+
+
+def _recommended(raw) -> str | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    text = str(raw).strip()
+    return text[:300] or None
 
 
 def _tail(s: str, n: int = 600) -> str:

@@ -177,8 +177,10 @@ class VerificationMixin:
 
         limit = max(1, int(cfg.get("daemon.stall_runs") or 2))
         _directive, research_limit = notes_limits(cfg)
+        options_key = "NO_PROGRESS"
         if research_limit and (task.notes_streak or 0) >= research_limit:
             reason = research_block_reason(task.notes_streak)
+            options_key = "RESEARCH"
         elif (task.stall_count or 0) >= limit:
             runs = plural_ru(task.stall_count, "прогон", "прогона", "прогонов")
             reason = (
@@ -199,6 +201,7 @@ class VerificationMixin:
             subject_kind="auto",
             rule_code="NO_PROGRESS",
             commit=commit,
+            options_key=options_key,
         )
         return True
 

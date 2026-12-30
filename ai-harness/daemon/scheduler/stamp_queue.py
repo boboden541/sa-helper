@@ -233,6 +233,8 @@ class StampQueueMixin:
             comment = self._note_pack_regression(session, task, agent, violations)
             rule = "MERGE_GUARD"
         elif violations:
+            if await self._sibling_loss_repeats(session, task, violations):
+                return await self._ask_supersede(session, task, violations)
             comment = await self._note_sibling_loss(session, task, agent, violations)
             rule = "MERGE_GUARD"
         elif note:  # FNR-22: готовый текст остановки (замороженные пути и т. п.)
@@ -302,8 +304,9 @@ class StampQueueMixin:
                 "Если мешают старые тесты — переписывай тесты под постановку, а не код под "
                 "тесты. Чужую сданную работу не откатывать. Возвращать удалённое комментариями "
                 "или мёртвым кодом нельзя — это обход защиты, ревьюер вернёт задачу. Если "
-                "постановка требует переделать работу соседа, в ней нужна строка «Заменяет "
-                "работу: <код>» — её пишет человек или планировщик."
+                "постановка требует переделать работу соседа (например, экран делается заново "
+                "по прототипу) — удалённое не возвращай и сдай работу как есть: при повторной "
+                "остановке система спросит человека, заменяет ли задача эту работу."
             )
         session.add(_chronicle(task.id, "MERGE_GUARD", body))
         if task.story_id:
@@ -311,6 +314,56 @@ class StampQueueMixin:
         if agent is not None:
             session.add(TaskComment(task_id=task.id, author_id=agent.id, body=body[:4000]))
         return f"{head}. Перечень — в комментарии и хронике задачи."
+
+    @staticmethod
+    async def _sibling_loss_repeats(session: AsyncSession, task, violations) -> bool:
+        """Защита уже останавливала вливание этой задачи, а разработчик удалённое не
+        вернул — замена, похоже, задумана: решает человек, а не новый круг."""
+        from infrastructure.git.protected_paths import ProtectedFileDeletion
+        from repository.models import Chronicle
+
+        if isinstance(violations[0], ProtectedFileDeletion):
+            return False
+        earlier = (
+            await session.execute(
+                sa.select(sa.func.count())
+                .select_from(Chronicle)
+                .where(
+                    Chronicle.task_id == task.id,
+                    Chronicle.rule_code == "MERGE_GUARD",
+                    Chronicle.message.like("Вливание остановлено: задача удаляет сданную работу%"),
+                )
+            )
+        ).scalar_one()
+        return earlier > 0
+
+    async def _ask_supersede(self, session: AsyncSession, task, violations) -> int:
+        from infrastructure.git.merge_guard import loss_summary
+        from usecase.journal.notifications import resolve
+        from usecase.task.decision import merge_guard_decision
+        from usecase.task.transition import apply_blocked
+
+        codes = sorted({v.sibling for v in violations})
+        reason = (
+            "Вливание снова остановлено: задача удаляет сданную работу соседних задач "
+            f"({loss_summary(violations)}), а разработчик её не вернул — похоже, замена "
+            "задумана. Решите, заменяет ли задача эту работу."
+        )
+        await self._note_sibling_loss(session, task, None, violations)
+        task.merge_pending_since = None
+        await apply_blocked(
+            session,
+            task,
+            None,
+            reason,
+            subject_kind="auto",
+            rule_code="MERGE_GUARD",
+            decision=merge_guard_decision(reason, codes),
+            commit=False,
+        )
+        await resolve(session, task.code, ["merge_deferred"])
+        await session.commit()
+        return 0
 
     def _note_pack_regression(self, session: AsyncSession, task, agent, regression) -> str:
         """Вливание ломает зелёные проверки истории (СТ FNR-22 4.2.5 п. 2, UI 5.4):

@@ -8,7 +8,17 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, func
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    SmallInteger,
+    String,
+    Text,
+    func,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -104,9 +114,13 @@ class TaskQuestion(Base):
     task_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("task.id", ondelete="CASCADE"))
     run_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("task_run.id", ondelete="SET NULL"))
     agent_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("user.id"))
-    kind: Mapped[str] = mapped_column(String(16), default="question")  # question | command
+    # question | command | decision (решение по остановке: варианты исполняет система)
+    kind: Mapped[str] = mapped_column(String(16), default="question")
     question: Mapped[str] = mapped_column(Text)
     choices: Mapped[list | None] = mapped_column(JSONB)
+    # варианты решения: [{label, effect, action}] — choices хранит те же подписи (0040)
+    options: Mapped[list | None] = mapped_column(JSONB)
+    recommended: Mapped[int | None] = mapped_column(SmallInteger)  # номер варианта с нуля
     status: Mapped[str] = mapped_column(String(16), default="open")
     answer: Mapped[str | None] = mapped_column(Text)
     # для kind=command: разрешение (allow) и «всегда разрешать» такую команду

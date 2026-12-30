@@ -528,10 +528,16 @@ class LaunchMixin:
                     )
                 ).all()
                 label = await status_label(session, task, former)
+                from usecase.task.decision import mark_blocked_from, open_block_decision
+
+                mark_blocked_from(task, former)
                 task.status_key = "blocked"
                 task.blocked_rule = "AUTO_BLOCK"
                 task.blocked_reason = exhausted_reason(
                     [(r[0], r[1]) for r in fails], label, task.retry_count, max_attempts
+                )
+                await open_block_decision(
+                    session, task, "AUTO_BLOCK", task.blocked_reason, options_key="EXHAUSTED"
                 )
                 session.add(
                     _chronicle(task.id, "exhausted", f"Автоблокировка: {task.blocked_reason}")

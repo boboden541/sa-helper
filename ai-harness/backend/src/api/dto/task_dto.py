@@ -88,6 +88,8 @@ class TaskCardOut(BaseModel):
     created_at: str | None = Field(default=None, alias="createdAt")
     updated_at: str | None = Field(default=None, alias="updatedAt")
     blocked_reason: str | None = Field(default=None, alias="blockedReason")
+    blocked_rule: str | None = Field(default=None, alias="blockedRule")
+    blocked_from: str | None = Field(default=None, alias="blockedFrom")
     relations: list[dict] = []
     # конфликтное обновление (чужая правка между чтением и записью): раньше
     # поле не сериализовалось вовсе (exclude=True) — тост фронта не работал
