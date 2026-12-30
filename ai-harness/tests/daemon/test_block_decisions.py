@@ -391,3 +391,31 @@ def test_agent_report_becomes_decision_only_with_choices():
     assert d.question == APPEAL and d.recommended == 1
     assert [o.label for o in d.options] == ["Выдать доступ", "Проверять без стенда"]
     assert agent_decision(RunReport(status="blocked", comments=[APPEAL]), "r") is None
+
+
+async def test_check_fail_fix_goes_to_developer_not_back_to_testing(session):
+    task = await _task(session, "AH-9330", status="in_testing")
+    await _block(session, task, "CHECK_FAIL", "Проверки не пройдены 3 раза подряд.")
+    task = await _fresh(session, "AH-9330")
+    (q,) = await _questions(session, task.id)
+    out = await answer_decision(session, await _human(session), task, q, choice=0, text="")
+    await session.commit()
+    assert out == {"applied": True, "status": "in_progress"}
+    assert (await _fresh(session, "AH-9330")).status_key == "in_progress"
+
+
+async def test_option_target_missing_in_flow_falls_back_to_stopped_stage(session):
+    from usecase.task.decision import Decision, Option, open_decision
+
+    task = await _task(session, "AH-9331", status="in_testing")
+    await _block(session, task, "LINKS", "Ждёт соседа.")
+    task = await _fresh(session, "AH-9331")
+    task.blocked_rule = "MANUAL"
+    await open_decision(
+        session, task, Decision("Куда?", [Option("Вперёд", to="нет_такого_этапа"), Option("Б")])
+    )
+    await session.commit()
+    (q,) = await _questions(session, task.id)
+    out = await answer_decision(session, await _human(session), task, q, choice=0, text="")
+    await session.commit()
+    assert out == {"applied": True, "status": "in_testing"}

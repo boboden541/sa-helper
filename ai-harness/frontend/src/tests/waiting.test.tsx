@@ -59,7 +59,7 @@ describe('WaitingBlock: решение по остановке', () => {
     const reload = vi.fn()
     render(<WaitingBlock code="AH-7" card={card()} L={L} reload={reload} onManual={() => {}} />)
     expect(screen.getByText('Ждёт вашего решения')).toBeTruthy()
-    expect(screen.getByText('вернётся на этап «На тестировании»')).toBeTruthy()
+    expect(screen.getByText('остановлена на этапе «На тестировании»')).toBeTruthy()
     expect(screen.getByText('Разработчик восстановит работу соседей')).toBeTruthy()
     const rec = screen.getByText('рекомендую').closest('button')
     expect(rec?.textContent).toContain('Вернуть удалённое')

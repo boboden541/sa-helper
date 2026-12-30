@@ -162,8 +162,10 @@ def system_decision(key: str, reason: str, *, story_child: bool = False) -> Deci
         "CHECK_FAIL": [
             Option(
                 "Ошибка в работе — исправить",
-                "Агент исправит работу так, чтобы проверки прошли; счёт красных проверок обнулится",
+                "Задача вернётся разработчику: он исправит работу так, чтобы проверки прошли; "
+                "счёт красных проверок обнулится",
                 note="Проверки признаны верными: исправь причины их провала (блок «Проверки»).",
+                to="in_progress",
             ),
             Option(
                 "Неверна сама проверка",
@@ -349,14 +351,19 @@ def mark_blocked_from(task: Task, prev: str | None) -> None:
 # ---------- исполнение решения ----------
 
 
-async def resume_target(session: AsyncSession, task: Task) -> str | None:
-    """Этап возврата: где задачу остановили; без следа — ближайший рабочий из рёбер блока."""
+async def resume_target(
+    session: AsyncSession, task: Task, preferred: str | None = None
+) -> str | None:
+    """Этап возврата: заданный вариантом (если он есть в схеме типа задачи), иначе где
+    задачу остановили; без следа — ближайший рабочий из рёбер блока."""
     from domain.transition.engine import STAGE_ORDER
     from domain.transition.graph import load_graph
 
     from usecase.task.transition import task_flow_version_id
 
     graph = await load_graph(session, await task_flow_version_id(session, task))
+    if preferred and preferred in graph.statuses:
+        return preferred
     if task.blocked_from and task.blocked_from in graph.statuses:
         return task.blocked_from
     targets = [e.to_status for e in graph.edges_from("blocked") if e.to_status != "canceled"]
@@ -376,7 +383,7 @@ async def return_to_work(
     task = (await session.execute(sa.select(Task).where(Task.code == code))).scalar_one()
     if task.status_key != "blocked":
         return {"applied": False, "reason": "Задача уже не заблокирована"}
-    target = to or await resume_target(session, task)
+    target = await resume_target(session, task, preferred=to)
     if not target:
         return {"applied": False, "reason": "Не найден этап для возврата — переведите вручную"}
     try:
