@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import sqlalchemy as sa
+from domain.verification.cases import failed_case_lines
 from repository.models import Task, TaskCheck, TaskClaim, TaskQuestion, Unknown, User
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,20 +34,24 @@ async def verification_block(session: AsyncSession, task: Task) -> str | None:
                     TaskCheck.unknowns,
                     TaskCheck.detail,
                     TaskCheck.origin,
+                    TaskCheck.artifacts,
                 )
                 .where(TaskCheck.task_id == task.id, TaskCheck.batch_id == latest_batch)
                 .order_by(TaskCheck.created_at)
             )
         ).all()
         lines = []
-        for check, title, passed, unknowns, detail, origin in rows:
+        for check, title, passed, unknowns, detail, origin, artifacts in rows:
             ok = passed and not (unknowns or [])
             mark = "✅" if ok else "❌"
             who = "агент (harness_check)" if origin == "agent" else "демон"
             lines.append(f"- {mark} {title} [{who}] (id {check})")
             if unknowns:
                 lines.append(f"  - не удалось проверить: {'; '.join(unknowns)[:300]}")
-            if not ok and detail:
+            case_lines = failed_case_lines(artifacts)
+            if case_lines:  # упавшие случаи: что ожидали и что получили
+                lines += [f"  - {c}" for c in case_lines]
+            elif not ok and detail:
                 last = detail.strip().splitlines()[-1][:240]
                 if last:
                     lines.append(f"  - {last}")

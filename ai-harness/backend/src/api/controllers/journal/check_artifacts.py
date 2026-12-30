@@ -1,5 +1,6 @@
 """Файлы отчёта визуальной сверки и дизайн-ревью (СТ FNR-22 4.3.2, 5.2): снимки
-«эталон / сервис / разница», JSON отчёта, журнал ревьюера.
+«эталон / сервис / разница», JSON отчёта, журнал ревьюера; у командных проверок —
+полный вывод log.txt и доказательства случаев (решение владельца 30.12).
 
 Отдаётся только файл, перечисленный в артефактах этой проверки, и только из
 каталога отчётов проекта (.harness/reports) — обход путей невозможен."""
@@ -20,7 +21,14 @@ from api.middleware.errors import ApiError
 router = APIRouter()
 
 REPORTS_DIR = ".harness/reports"
-_MEDIA = {".png": "image/png", ".json": "application/json", ".md": "text/markdown"}
+_MEDIA = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".json": "application/json",
+    ".md": "text/markdown; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+}
 
 
 def artifact_paths(artifacts: dict | None) -> set[str]:
@@ -36,6 +44,10 @@ def artifact_paths(artifacts: dict | None) -> set[str]:
     for sc in art.get("scenarios") or []:
         if isinstance(sc, dict):
             out |= {v for v in (sc.get("images") or {}).values() if isinstance(v, str)}
+    for case in art.get("cases") or []:
+        for ev in (case.get("evidence") or []) if isinstance(case, dict) else []:
+            if isinstance(ev, dict) and isinstance(ev.get("path"), str):
+                out.add(ev["path"])
     return out
 
 

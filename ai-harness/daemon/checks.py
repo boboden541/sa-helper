@@ -36,6 +36,9 @@
     только в проверках приёмки истории — там она закреплена за задачами (tasks).
     В общем списке проекта такая запись не исполняется: вместо неё в пачке
     красная строка с причиной (вид rejected), остальные проверки идут как обычно.
+    Решение владельца 30.12 (2а): результат командной проверки — список случаев.
+    Команда получает HARNESS_REPORT_DIR и HARNESS_CASES, пишет туда cases.json или
+    JUnit XML; полный вывод — log.txt (daemon/check_cases.py).
 """
 
 from __future__ import annotations
@@ -50,6 +53,10 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from daemon.check_cases import CASES_FILE, REPORTS_DIR
+from daemon.check_cases import collect as collect_cases
+from daemon.check_cases import run_dir as case_run_dir
 
 DEFAULT_KINDS = ("work", "acceptance")
 # меньше этого остатка бюджета проверку не начинаем: не успеет ничего показать
@@ -279,14 +286,20 @@ def select_checks(
 
 
 async def run_check(
-    defn: CheckDef, cwd: Path, timeout_sec: int | None = None, att_refs: dict | None = None
+    defn: CheckDef,
+    cwd: Path,
+    timeout_sec: int | None = None,
+    att_refs: dict | None = None,
+    kind_ctx=None,
 ) -> CheckOutcome:
     """Запускает одну проверку в cwd (или defn.cwd под ним) с таймаутом.
     Код 0 — пройдено; иначе — не пройдено с хвостом вывода; таймаут/запуск
     невозможен — неизвестность (не засчитывается ни как успех, ни как провал).
     Плейсхолдер {cwd} в команде подставляется каталогом работы задачи
     (СТ FNR-19 4.1.1.2 п.6): команда типа docker exec -w {cwd} … исполняется
-    в контейнере окружения над кодом ветки задачи."""
+    в контейнере окружения над кодом ветки задачи.
+    kind_ctx (задача и корень проекта) включает формат «случаи»: команда получает
+    HARNESS_REPORT_DIR и HARNESS_CASES, вывод сохраняется в log.txt (daemon/check_cases)."""
     if defn.kind == REJECTED_KIND:
         return rejected_outcome(defn)
     limit = int(timeout_sec or defn.timeout_sec or 600)
@@ -314,6 +327,11 @@ async def run_check(
             unknowns=[f"вложение не найдено: {', '.join(sorted(set(missing_att)))}"],
         )
     shell = ["/bin/sh", "-c", cmd] if sys.platform != "win32" else ["cmd", "/c", cmd]
+    report = _report_dir(kind_ctx, defn.id)
+    env = {k: v for k, v in _base_env().items() if k not in ("HARNESS_REPORT_DIR", "HARNESS_CASES")}
+    env.update(defn.env)  # папка отчёта родителя не наследуется — только своя
+    if report is not None:
+        env.update(HARNESS_REPORT_DIR=str(report), HARNESS_CASES=str(report / CASES_FILE))
     started = time.monotonic()
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -321,7 +339,7 @@ async def run_check(
             cwd=str(workdir),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
-            env={**_base_env(), **defn.env},
+            env=env,
             **spawn_group(),
         )
     except OSError as err:
@@ -350,6 +368,11 @@ async def run_check(
     text = out.decode("utf-8", errors="replace").strip()
     tail = text[-OUTPUT_TAIL:] if len(text) > OUTPUT_TAIL else text
     passed = proc.returncode == 0
+    unknowns: list[str] = []
+    if report is not None:
+        extra, contradiction = collect_cases(report, kind_ctx.project_root, text, proc.returncode)
+        artifacts = {**(artifacts or {}), **extra} or None
+        unknowns = [contradiction] if contradiction else []
     return CheckOutcome(
         check=defn.id,
         title=defn.title,
@@ -357,9 +380,20 @@ async def run_check(
         # FNR-21 FR-5.4: агенту — выжимка (упавшие тесты + хвост трейсбека),
         # не сырые сотни строк лога
         detail=(f"exit {proc.returncode}\n{compact_failure(text)}" if not passed else tail[-400:]),
+        unknowns=unknowns,
         duration_ms=int((time.monotonic() - started) * 1000),
         artifacts=artifacts,
     )
+
+
+def _report_dir(kind_ctx, check_id: str) -> Path | None:
+    """Папка отчёта запуска; нет контекста задачи — формат «случаи» выключен."""
+    if kind_ctx is None or not getattr(kind_ctx, "project_root", None):
+        return None
+    try:
+        return case_run_dir(kind_ctx.project_root, kind_ctx.task_code, check_id)
+    except OSError:
+        return None
 
 
 async def changed_files(cwd: Path, base_branch: str | None) -> set[str] | None:
@@ -368,7 +402,8 @@ async def changed_files(cwd: Path, base_branch: str | None) -> set[str] | None:
     cmds: list[list[str]] = []
     if base_branch:
         cmds.append(["diff", "--name-only", f"{base_branch}...HEAD"])
-    cmds += [["diff", "--name-only"], ["status", "--porcelain"]]
+    # неотслеживаемое — по файлам: свёрнутый каталог (".harness/") не отделить от отчётов
+    cmds += [["diff", "--name-only"], ["status", "--porcelain", "--untracked-files=all"]]
     files: set[str] = set()
     for args in cmds:
         try:
@@ -385,8 +420,15 @@ async def changed_files(cwd: Path, base_branch: str | None) -> set[str] | None:
                 line = line[3:].strip().strip('"')
                 if line.startswith("?? "):
                     line = line[3:].strip().strip('"')
-            files.add(line)
+            if not _is_report(line):
+                files.add(line)
     return files
+
+
+def _is_report(path: str) -> bool:
+    """Отчёты проверок (.harness/reports) — выход демона, не работа задачи: они не
+    входят ни в дельту для paths, ни в отпечатки прогресса и пере-использования."""
+    return path == REPORTS_DIR or path.startswith(REPORTS_DIR + "/")
 
 
 _FAIL_MARKS = ("FAILED", "ERROR ", "ERROR:", "AssertionError", "Traceback", "✕", "FAIL")
@@ -455,7 +497,7 @@ async def run_one(
         from daemon.visual.runner import run_visual_check
 
         return await run_visual_check(defn, Path(cwd), timeout, kind_ctx)
-    return await run_check(defn, cwd, timeout, att_refs=att_refs)
+    return await run_check(defn, cwd, timeout, att_refs=att_refs, kind_ctx=kind_ctx)
 
 
 async def run_in_budget(
@@ -532,7 +574,7 @@ async def _hash_status_entries(h, root: Path, status: str, skip=None) -> None:
         xy, path_text = entry[:2], entry[3:]
         if xy[:1] in ("R", "C"):
             skip_next = True
-        if skip is not None and skip(path_text):
+        if _is_report(path_text) or (skip is not None and skip(path_text)):
             continue
         h.update(xy.encode("utf-8", errors="replace"))
         h.update(path_text.encode("utf-8", errors="replace"))

@@ -678,15 +678,20 @@ def _checks_payload(outcomes: list[CheckOutcome], batch_id=None, budget=None) ->
     """Ответ harness_check агенту: машинный JSON + короткая сводка; batch —
     ссылка на пачку для доказательств (FNR-22 4.1.5: check:<пачка>[/<id>]);
     deferred — проверки, отложенные демону бюджетом сессии."""
+    from domain.verification.cases import failed_case_lines
+
     deferred = list(budget.deferred) if budget is not None else []
     failed = [o for o in outcomes if not (o.passed and not o.unknowns)]
+    cases = {o.check: failed_case_lines(o.artifacts) for o in outcomes}
     lines = []
     for o in outcomes:
         mark = "✅" if (o.passed and not o.unknowns) else "❌"
         lines.append(f"{mark} {o.title}")
         if o.unknowns:
             lines.append(f"   неизвестно: {'; '.join(o.unknowns)[:300]}")
-        if not o.passed and o.detail:
+        if cases[o.check]:
+            lines += [f"   {c}" for c in cases[o.check]]
+        elif not o.passed and o.detail:
             lines.append(
                 "   " + o.detail.strip().splitlines()[-1][:200] if o.detail.strip() else ""
             )
@@ -712,6 +717,7 @@ def _checks_payload(outcomes: list[CheckOutcome], batch_id=None, budget=None) ->
                 "passed": o.passed and not o.unknowns,
                 "unknowns": o.unknowns,
                 "detail": (o.detail or "")[-600:],
+                "failed_cases": cases[o.check],
             }
             for o in outcomes
         ],
