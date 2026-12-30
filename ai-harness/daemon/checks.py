@@ -32,6 +32,10 @@
     (дизайн-ревью после сверки, daemon/scheduler/design_review.py). Для них
     cmd не нужен, поля описания — в spec; область по умолчанию visual, фильтр
     paths не применяется, пере-использования нет.
+    Решение владельца 30.12: сверка с макетом (visual, design_review) живёт
+    только в проверках приёмки истории — там она закреплена за задачами (tasks).
+    В общем списке проекта такая запись не исполняется: вместо неё в пачке
+    красная строка с причиной (вид rejected), остальные проверки идут как обычно.
 """
 
 from __future__ import annotations
@@ -61,6 +65,12 @@ SCOPES = ("", "fast", "full", "e2e", "visual", "story", "acceptance")
 NO_REUSE_SCOPES = frozenset({"e2e", "visual", "story", "acceptance"})
 _ACCEPTANCE_SCOPES = ("e2e", "visual", "acceptance")
 KINDS = ("cmd", "visual", "design_review")
+COMPARISON_KINDS = frozenset({"visual", "design_review"})
+REJECTED_KIND = "rejected"
+COMPARISON_IN_PROJECT = (
+    "Сверка с макетом в общем списке проверок проекта не поддерживается: её закрепляют "
+    "за задачами в проверках приёмки истории"
+)
 # строки дизайн-ревью в пачке: dr-<id визуальной сверки> (состав пачки для пере-использования)
 DESIGN_REVIEW_PREFIX = "dr-"
 
@@ -143,9 +153,11 @@ def kill_group(proc) -> None:
         pass
 
 
-def load_checks(project_root: Path) -> list[CheckDef]:
+def load_checks(project_root: Path, *, allow_comparison: bool = False) -> list[CheckDef]:
     """Список проверок проекта; [] — файла нет (проверки не настроены).
-    CheckConfigError — файл есть, но не разбирается."""
+    CheckConfigError — файл есть, но не разбирается. allow_comparison — сверку
+    с макетом принимает только разбор проверок приёмки истории; в общем списке
+    проекта она становится строкой вида rejected (см. COMPARISON_IN_PROJECT)."""
     path = Path(project_root) / CHECKS_FILE
     if not path.is_file():
         return []
@@ -182,6 +194,7 @@ def load_checks(project_root: Path) -> list[CheckDef]:
             scope = ""
         if kind != "cmd" and scope in ("", "fast", "full"):
             scope = "visual"  # сверка зависит от чужих стилей — не пере-используется
+        rejected = kind in COMPARISON_KINDS and not allow_comparison
         raw_paths = raw.get("paths")
         paths = (
             tuple(str(g).strip()[:200] for g in raw_paths if isinstance(g, str) and str(g).strip())[
@@ -206,8 +219,14 @@ def load_checks(project_root: Path) -> list[CheckDef]:
                 else {},
                 scope=scope,
                 paths=paths,
-                kind=kind,
-                spec=_kind_spec(raw) if kind != "cmd" else {},
+                kind=REJECTED_KIND if rejected else kind,
+                spec=(
+                    {"reason": COMPARISON_IN_PROJECT, "declared_kind": kind}
+                    if rejected
+                    else _kind_spec(raw)
+                    if kind != "cmd"
+                    else {}
+                ),
             )
         )
     return out
@@ -268,6 +287,8 @@ async def run_check(
     Плейсхолдер {cwd} в команде подставляется каталогом работы задачи
     (СТ FNR-19 4.1.1.2 п.6): команда типа docker exec -w {cwd} … исполняется
     в контейнере окружения над кодом ветки задачи."""
+    if defn.kind == REJECTED_KIND:
+        return rejected_outcome(defn)
     limit = int(timeout_sec or defn.timeout_sec or 600)
     workdir = Path(cwd)
     if defn.cwd:
@@ -458,6 +479,17 @@ async def run_in_budget(
         budget.defer(defn, f"оборвана бюджетом сессии ({slot} с)")
         return None
     return got
+
+
+def rejected_outcome(defn: CheckDef) -> CheckOutcome:
+    """Запись, которую общий список проекта не исполняет: красная строка с
+    причиной вместо молчаливого пропуска — остальные проверки идут как обычно."""
+    return CheckOutcome(
+        check=defn.id,
+        title=defn.title,
+        passed=False,
+        unknowns=[str((defn.spec or {}).get("reason") or COMPARISON_IN_PROJECT)],
+    )
 
 
 def config_error_outcome(err: CheckConfigError) -> CheckOutcome:

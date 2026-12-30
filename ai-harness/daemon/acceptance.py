@@ -93,7 +93,7 @@ def parse_story_acceptance(story_code: str, text: str) -> StoryAcceptance:
         (decl / "checks.json").write_text(
             json.dumps({"checks": raw_checks}, ensure_ascii=False), encoding="utf-8"
         )
-        defs = load_checks(Path(tmp))
+        defs = load_checks(Path(tmp), allow_comparison=True)  # сверка с макетом — только здесь
     raw_by_id = {str(r.get("id") or "").strip()[:32]: r for r in raw_checks if isinstance(r, dict)}
     checks: list[CheckDef] = []
     criteria: dict[str, str] = {}

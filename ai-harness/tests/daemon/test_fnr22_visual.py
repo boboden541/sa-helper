@@ -18,8 +18,11 @@ from repository.models import TaskCheck
 from usecase.attachment.refs import AttRef
 from usecase.task.gates import latest_batch_verdict
 
+from daemon.acceptance import parse_story_acceptance
 from daemon.checks import (
+    COMPARISON_IN_PROJECT,
     NO_REUSE_SCOPES,
+    REJECTED_KIND,
     CheckDef,
     load_checks,
     run_checks,
@@ -96,7 +99,7 @@ def _ctx(tmp_path: Path, refs=None, passport=None) -> KindContext:
     )
 
 
-def test_load_checks_visual_kind_without_cmd(tmp_path):
+def _comparison_decl(tmp_path: Path) -> None:
     (tmp_path / ".harness").mkdir()
     (tmp_path / ".harness" / "checks.json").write_text(
         json.dumps(
@@ -106,6 +109,7 @@ def test_load_checks_visual_kind_without_cmd(tmp_path):
                     {
                         "id": "vis",
                         "kind": "visual",
+                        "title": "Сверка с прототипом",
                         "reference": "{att:proto}/index.html",
                         "scenarios": [{"id": "board", "ref": "#board"}],
                         "paths": ["src/**"],
@@ -119,13 +123,65 @@ def test_load_checks_visual_kind_without_cmd(tmp_path):
         ),
         "utf-8",
     )
+
+
+def test_project_list_rejects_comparison_kinds(tmp_path):
+    """Решение владельца 30.12: сверка с макетом в общем списке проекта не
+    исполняется — запись становится строкой rejected с понятной причиной."""
+    _comparison_decl(tmp_path)
     defs = {d.id: d for d in load_checks(tmp_path)}
+    assert set(defs) == {"build", "vis", "dr"}
+    assert defs["build"].kind == "cmd"
+    for cid in ("vis", "dr"):
+        d = defs[cid]
+        assert d.kind == REJECTED_KIND and d.spec["reason"] == COMPARISON_IN_PROJECT
+        assert "reference" not in d.spec
+    assert defs["vis"].scope == "visual" and defs["vis"].statuses == ("in_testing",)
+    assert defs["vis"].spec["declared_kind"] == "visual"
+
+
+async def test_rejected_row_is_red_and_other_checks_still_run(tmp_path):
+    _comparison_decl(tmp_path)
+    out = await run_checks(load_checks(tmp_path), tmp_path, "in_testing", "acceptance", 60)
+    by_id = {o.check: o for o in out}
+    assert set(by_id) == {"build", "vis", "dr"}
+    assert by_id["build"].passed
+    for cid in ("vis", "dr"):
+        assert not by_id[cid].passed and by_id[cid].unknowns == [COMPARISON_IN_PROJECT]
+    assert by_id["vis"].title == "Сверка с прототипом"
+    assert not (tmp_path / ".harness" / "reports").exists(), "сверка не запускалась"
+
+
+def test_acceptance_loader_keeps_comparison_kinds(tmp_path):
+    _comparison_decl(tmp_path)
+    defs = {d.id: d for d in load_checks(tmp_path, allow_comparison=True)}
     assert set(defs) == {"build", "vis", "dr"}
     assert defs["build"].kind == "cmd" and defs["build"].spec == {}
     vis = defs["vis"]
     assert vis.kind == "visual" and vis.scope == "visual" and vis.scope in NO_REUSE_SCOPES
     assert vis.spec["reference"] == "{att:proto}/index.html" and vis.spec["pixel_threshold"] == 0.02
     assert defs["dr"].spec["targets"] == ["vis"]
+
+
+def test_story_acceptance_keeps_comparison_kinds():
+    spec = parse_story_acceptance(
+        "AH-9",
+        json.dumps(
+            {
+                "checks": [
+                    {
+                        "id": "vis",
+                        "kind": "visual",
+                        "reference": "{att:proto}/index.html",
+                        "scenarios": [{"id": "a"}],
+                        "tasks": ["AH-10"],
+                    }
+                ]
+            }
+        ),
+    )
+    (vis,) = spec.checks
+    assert vis.id == "acc-vis" and vis.kind == "visual" and spec.tasks["acc-vis"] == ("AH-10",)
 
 
 def test_paths_filter_does_not_skip_visual():
@@ -171,6 +227,37 @@ async def test_missing_attachment_and_reference_unknown(tmp_path):
         _visual_def(reference="nope/index.html"), tmp_path, 60, _ctx(tmp_path)
     )
     assert "эталон недоступен" in out.unknowns[0]
+
+
+async def test_reference_attachment_must_be_marked(tmp_path):
+    """Эталон — только вложение с отметкой «Это эталон» (её ставит человек)."""
+    site = _ref_site(tmp_path)
+    refs = {"proto": AttRef(name="proto", path=str(site), version=1, is_reference=False)}
+    out = await run_visual_check(
+        _visual_def(reference="{att:proto}/index.html"), tmp_path, 60, _ctx(tmp_path, refs)
+    )
+    assert not out.passed and out.artifacts == {"kind": "visual", "state": "unknown"}
+    assert "«proto» не отмечено как эталон" in out.unknowns[0]
+
+
+async def test_picture_reference_needs_prototype(tmp_path):
+    """Макет-картинка не эталон сверки: нужен утверждённый веб-прототип."""
+    pic_dir = tmp_path / "mock"
+    pic_dir.mkdir()
+    (pic_dir / "mock.png").write_bytes(b"\x89PNG\r\n")
+    refs = {"mock": AttRef(name="mock", path=str(pic_dir), version=1, is_reference=True)}
+    for reference in ("{att:mock}", "{att:mock}/mock.png"):
+        out = await run_visual_check(
+            _visual_def(reference=reference), tmp_path, 60, _ctx(tmp_path, refs)
+        )
+        assert not out.passed and "Эталон — картинка (mock.png)" in out.unknowns[0]
+        assert "нужен утверждённый прототип" in out.unknowns[0]
+    (pic_dir / "notes.txt").write_text("x", "utf-8")
+    (pic_dir / "mock.png").unlink()
+    out = await run_visual_check(
+        _visual_def(reference="{att:mock}"), tmp_path, 60, _ctx(tmp_path, refs)
+    )
+    assert "нет веб-страницы (index.html)" in out.unknowns[0]
 
 
 async def test_no_passport_is_unknown(tmp_path):
@@ -310,46 +397,52 @@ def test_summary_text_names_worst_scenarios():
     )
 
 
-async def test_daemon_reruns_visual_each_transition_and_records_artifacts(
+async def test_daemon_reruns_story_visual_each_transition_and_records_artifacts(
     _test_db, tmp_path, pw_env
 ):
-    """AC-4.3.2.4: повторный переход без изменений кода исполняет сверку заново
-    (стиль переносится); строка пачки несёт artifacts; дизайн-ревью без
-    подключения — пометка в пачке, которая не держит переход."""
-    from tests.daemon.test_fnr22_reuse import (
-        _cfg,
-        _Daemon,
-        _latest_batch,
-        _project_path,
-        _repo_with_checks,
-        _restore_project_path,
-        _run,
-    )
-    from tests.daemon.test_heartbeat_retry import _maker, _ready_task
+    """AC-4.3.2.4 (сверка — из проверок приёмки истории, решение 30.12): повторный
+    переход без изменений кода исполняет сверку заново; строка пачки несёт
+    artifacts; дизайн-ревью без подключения — пометка, которая не держит переход."""
+    from repository.models import Task, User
 
-    agent_id, code = await _ready_task(_test_db, status="in_testing")
-    maker = _maker(_test_db)
-    daemon = _Daemon(maker)
-    cfg = await _cfg(maker)
+    from daemon.runner import agent_runner as ar
+    from daemon.runner.reservation import release_reservation
+    from daemon.scheduler.scheduler import Daemon
+    from tests.daemon.test_fnr22_acceptance import _commit_all, _git
+    from tests.daemon.test_fnr22_acceptance_flow import _story_setup
+    from tests.daemon.test_fnr22_reuse import _latest_batch
+    from tests.daemon.test_oracles_flow import _reserve
+
+    maker, agent_id, code, story_code, story_branch, root = await _story_setup(
+        _test_db, tmp_path, "in_testing"
+    )
     site = _ref_site(tmp_path, name="site")
     data = tmp_path / "data.json"
     data.write_text(json.dumps({"routes": []}), "utf-8")
-    checks = [
-        {"id": "style", "title": "Стиль", "cmd": "echo s >> ../style_runs.txt"},
-        {
-            "id": "vis",
-            "kind": "visual",
-            "title": "Вид",
-            "reference": str(site),
-            "reference_data": str(data),
-            "service_dist": str(site),
-            "timeout_sec": 180,
-            "scenarios": [{"id": "main", "ref": "#m", "wait": ".card"}],
-            "elements": [{"ref": ".title"}],
-        },
-    ]
-    repo_dir = _repo_with_checks(tmp_path, code, checks)
-    (repo_dir / ".harness" / "passport.json").write_text(
+    decl = {
+        "checks": [
+            {
+                "id": "vis",
+                "kind": "visual",
+                "title": "Вид",
+                "tasks": [code],
+                "reference": str(site),
+                "reference_data": str(data),
+                "service_dist": str(site),
+                "timeout_sec": 180,
+                "scenarios": [{"id": "main", "ref": "#m", "wait": ".card"}],
+                "elements": [{"ref": ".title"}],
+            }
+        ]
+    }
+    _git(root, "checkout", "-q", story_branch)
+    (root / ".harness" / "acceptance" / story_code / "checks.json").write_text(
+        json.dumps(decl, ensure_ascii=False), "utf-8"
+    )
+    _commit_all(root, "сверка с макетом — в проверках приёмки")
+    _git(root, "checkout", "-q", "main")
+    (root / ".harness").mkdir(exist_ok=True)
+    (root / ".harness" / "passport.json").write_text(
         json.dumps(
             {
                 "start": "true",
@@ -362,34 +455,38 @@ async def test_daemon_reruns_visual_each_transition_and_records_artifacts(
         ),
         "utf-8",
     )
+    child_wt = tmp_path / "child-wt"
+    _git(root, "worktree", "add", "-q", str(child_wt), f"task/{code}")
+    daemon = Daemon(maker, runner=None)
     async with maker() as s:
-        old = await _project_path(s, repo_dir)
         await s.execute(sa.text("UPDATE agent_profile SET connection_id = NULL"))
         await s.commit()
-    try:
-        for _ in range(2):
-            await _run(maker, daemon, code, agent_id, repo_dir, cfg, checks, "in_testing")
-        runs = list((repo_dir / ".harness" / "reports" / code / "vis").iterdir())
-        assert len(runs) == 2  # сверка исполнена на каждом переходе
-        assert len((tmp_path / "style_runs.txt").read_text().splitlines()) == 1
-        batch = dict(await _latest_batch(maker, code))
-        assert set(batch) == {"style", "vis", "dr-off"}
+    for _ in range(2):
         async with maker() as s:
-            row = (
-                await s.execute(
-                    sa.select(TaskCheck)
-                    .where(TaskCheck.check == "vis")
-                    .order_by(TaskCheck.created_at.desc())
-                    .limit(1)
-                )
-            ).scalar_one()
-            assert row.passed and row.artifacts["kind"] == "visual"
-            assert row.artifacts["images"][0]["diff"].endswith("-diff.png")
-            verdict, _ids = await latest_batch_verdict(s, row.task_id)
-            assert verdict == "green"
-    finally:
+            task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
+            run_id = await _reserve(s, task, agent_id)
+            agent = await s.get(User, agent_id)
+        report = ar.RunReport(status="success", summary_md="проверено")
+        await daemon._after_run(task, agent, report, run_id, str(child_wt), "in_testing", {})
         async with maker() as s:
-            await _restore_project_path(s, old)
+            await release_reservation(s, task.id, run_id)
+    runs = list((root / ".harness" / "reports" / code / "acc-vis").iterdir())
+    assert len(runs) == 2  # сверка исполнена на каждом переходе
+    batch = dict(await _latest_batch(maker, code))
+    assert set(batch) == {"acc-vis", "dr-off"}
+    async with maker() as s:
+        row = (
+            await s.execute(
+                sa.select(TaskCheck)
+                .where(TaskCheck.check == "acc-vis")
+                .order_by(TaskCheck.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one()
+        assert row.passed and row.artifacts["kind"] == "visual"
+        assert row.artifacts["images"][0]["diff"].endswith("-diff.png")
+        verdict, _ids = await latest_batch_verdict(s, row.task_id)
+        assert verdict == "green"
 
 
 async def test_visual_context_survives_attachment_refresh_failure(_test_db, monkeypatch):
