@@ -86,7 +86,7 @@ export function WaitingBlock({ code, card, L, reload, onManual }: {
       <div className="waiting-head">
         <span className="dot" />
         <b>{title}</b>
-        {blocked && back && <span className="waiting-side">вернётся на этап «{back}»</span>}
+        {blocked && back && <span className="waiting-side">остановлена на этапе «{back}»</span>}
       </div>
       <div className="waiting-reason">{card.blockedReason || (decision ? '' : 'Причина не указана')}</div>
       {waitsLinks && (
@@ -120,7 +120,8 @@ export function WaitingBlock({ code, card, L, reload, onManual }: {
           </button>
         )}
         {blocked && (
-          <button className={`btn small${decision ? '' : ' primary'}`} disabled={busy} onClick={() => void unblock()}>
+          <button className={`btn small${decision ? '' : ' primary'}`} disabled={busy} onClick={() => void unblock()}
+            title={back ? `Вернуть на этап «${back}» без выбора варианта` : 'Вернуть в работу без выбора варианта'}>
             Снять блокировку
           </button>
         )}
