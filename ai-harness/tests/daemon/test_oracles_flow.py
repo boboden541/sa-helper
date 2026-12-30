@@ -281,7 +281,7 @@ async def test_stall_blocks_after_runs_without_changes(_test_db, tmp_path):
             await s.commit()
             task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
             assert task.status_key == "blocked" and task.blocked_rule == "NO_PROGRESS"
-            assert "без единого изменения" in (task.blocked_reason or "")
+            assert "Агент застрял" in (task.blocked_reason or "")
     finally:
         async with maker() as s:
             await _restore_project_path(s, old)

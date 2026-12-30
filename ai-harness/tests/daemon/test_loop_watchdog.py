@@ -118,7 +118,7 @@ async def test_empty_cycles_block_and_notify(_test_db, repo_fixture):
         else:
             assert refreshed.status_key == "blocked", refreshed.status_key
             assert refreshed.blocked_rule == "LOOP_WATCHDOG"
-            assert "процессная проблема" in (refreshed.blocked_reason or "")
+            assert "спор не о коде" in (refreshed.blocked_reason or "")
     maker2 = _maker(_test_db)
     async with maker2() as s:
         task = await _task_by_code(s, "AH-ST")

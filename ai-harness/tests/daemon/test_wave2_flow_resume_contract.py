@@ -42,6 +42,7 @@ from daemon.scheduler.live_tools import (
 )
 from daemon.scheduler.resume import build_resume_delta_prompt, select_resume_candidate
 from daemon.scheduler.scheduler import Daemon
+from tests.daemon.appeal_samples import APPEAL
 
 
 async def _mk_task(session, code: str, *, type_key: str = "common_task", status: str = "todo"):
@@ -648,7 +649,7 @@ async def test_submit_report_blocked_requires_blocked_reason_in_session(session)
             "status": "blocked",
             "summary_md": "стоп",
             "blocked_reason": reason,
-            "comments": ["Упёрся в стенд: нужен токен, продолжу после разблокировки."],
+            "comments": [APPEAL],
         }
     )
     assert verdict["ok"] is True
@@ -669,7 +670,7 @@ async def test_submit_report_blocked_requires_blocked_reason_in_session(session)
                     "status": "blocked",
                     "summary_md": "стоп",
                     "blocked_reason": reason,
-                    "comments": ["Упёрся в стенд: нужен токен, продолжу после разблокировки."],
+                    "comments": [APPEAL],
                 }
             )
         )["content"][0]["text"]

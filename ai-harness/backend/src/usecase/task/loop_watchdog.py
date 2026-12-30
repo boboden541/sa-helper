@@ -63,10 +63,13 @@ async def watch_rework(session: AsyncSession, task, prev_key: str) -> None:
     task.empty_cycles = (task.empty_cycles or 0) + 1
     if task.empty_cycles < threshold:
         return
+    from domain.model.appeal import plural_ru
+
     reason = (
-        f"Дозор циклов: {task.empty_cycles} возвратов с верификации подряд без "
-        "изменения продуктового кода — это процессная проблема, не задача. "
-        "Разберитесь вручную и снимите блокировку"
+        f"Задачу {plural_ru(task.empty_cycles, 'раз', 'раза', 'раз')} подряд вернули с "
+        "проверки, а код не менялся — значит, спор не о коде: исполнитель и проверяющий "
+        "понимают задачу по-разному. Прочитайте последние отчёты ревью и тестирования, "
+        "уточните постановку или критерии и верните задачу в работу."
     )
     await apply_blocked(
         session,

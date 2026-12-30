@@ -10,6 +10,7 @@ import asyncio
 import datetime as dt
 
 import sqlalchemy as sa
+from domain.model.appeal import plural_ru
 from domain.model.enums import PRIORITY_RANK
 from repository.models import Assignment, Project, Task, TaskRelation, TaskType, User
 from sqlalchemy.dialects.postgresql import distinct_on
@@ -431,10 +432,11 @@ class LaunchMixin:
                         session,
                         task,
                         None,
-                        f"Требуется участие человека: этап потребовал {mig_count} миграций "
-                        f"контекста (daemon.max_migrations_per_stage={mig_n}) — задача не "
-                        f"укладывается в окно модели; разбей её на подзадачи или подними "
-                        f"лимит. Верните задачу в нужный статус вручную",
+                        "Этап не помещается в память модели: "
+                        f"{plural_ru(mig_count, 'раз', 'раза', 'раз')} пришлось переносить "
+                        f"работу в новую сессию (лимит {mig_n}). Разбейте задачу на части "
+                        "поменьше или поднимите лимит в настройках демона, затем верните "
+                        "задачу в нужный статус.",
                         subject_kind="auto",
                         rule_code="MIGRATION_LIMIT",
                     )
@@ -456,11 +458,12 @@ class LaunchMixin:
                     session,
                     task,
                     None,
-                    f"Требуется участие человека: исчерпан лимит прогонов задачи "
-                    f"({total_runs} из daemon.max_runs_per_task={max_n}) — цикл "
-                    f"разработки не сходится; проверьте ревью/тесты или поднимите лимит. "
-                    f"Верните задачу в нужный статус вручную — счётчик прогонов "
-                    f"сбросится автоматически",
+                    "Задача не сходится — исчерпан лимит прогонов: "
+                    f"{plural_ru(total_runs, 'прогон', 'прогона', 'прогонов')} при лимите "
+                    f"{max_n}. Работа ходит по кругу между этапами: ревью или тестирование раз "
+                    "за разом возвращают её. Прочитайте их последние отчёты — обычно мешает "
+                    "противоречие в постановке или проверка, которую нельзя пройти. После "
+                    "разбора верните задачу в нужный статус — счётчик обнулится.",
                     subject_kind="auto",
                     rule_code="RUN_LIMIT",
                 )

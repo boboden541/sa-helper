@@ -33,7 +33,9 @@ async def test_agent_stage_without_agent_gets_blocked(_test_db):
     async with maker() as s:
         task = (await s.execute(sa.select(Task).where(Task.code == code))).scalar_one()
         assert task.status_key == "blocked"
-        assert "in_progress" in (task.blocked_reason or "")
+        reason = task.blocked_reason or ""
+        assert "не назначен ни один агент" in reason
+        assert "in_progress" not in reason, "подпись этапа из схемы, а не ключ"
     assert blocked >= 1
 
 

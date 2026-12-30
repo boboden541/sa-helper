@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import sqlalchemy as sa
+from domain.model.appeal import plural_ru
 
 IDLE_LIMIT_RULE = "IDLE_LIMIT"
 
@@ -60,10 +61,10 @@ async def block_idle_loop(session, task, cfg) -> bool:
         session,
         task,
         None,
-        f"Требуется участие человека: обрывов подряд по тишине модели — {streak} "
-        f"(daemon.idle_timeout_limit={limit}). Повтор без изменений ничего не даст: "
-        "проверьте провайдера и ленту последних прогонов. Верните задачу в нужный "
-        "статус вручную — счёт обнулится",
+        f"Модель замолкала посреди работы {plural_ru(streak, 'раз', 'раза', 'раз')} подряд, "
+        "и конвейер останавливал прогоны по таймауту. Скорее всего, сбоит провайдер модели "
+        "или ей не по силам объём задачи. Проверьте подключение модели и ленту прогонов, "
+        "затем верните задачу в работу — счёт обнулится.",
         subject_kind="auto",
         rule_code=IDLE_LIMIT_RULE,
     )
@@ -71,7 +72,8 @@ async def block_idle_loop(session, task, cfg) -> bool:
         session,
         task.code,
         "idle_timeout_limit",
-        f"Задача {task.code}: {streak} обрыва подряд — модель молчит, нужен человек",
+        f"Задача {task.code}: модель замолкала {plural_ru(streak, 'раз', 'раза', 'раз')} "
+        "подряд — нужен человек",
     )
     await session.commit()
     return True

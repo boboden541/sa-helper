@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 
 import sqlalchemy as sa
+from domain.model.appeal import plural_ru
 from repository.models import Project, Task, TaskCheck, User
 
 from daemon.checks import (
@@ -169,9 +170,11 @@ class VerificationMixin:
             session,
             task,
             None,
-            "Требуется участие человека: "
-            f"{task.stall_count} прогонов подряд без единого изменения — ни кода, ни "
-            "чеклиста, ни отчёта. Проверьте постановку и доступность провайдера.",
+            f"Агент застрял: {plural_ru(task.stall_count, 'прогон', 'прогона', 'прогонов')} "
+            "подряд он не изменил ни кода, ни чеклиста, ни отчёта. Часто это значит, что он "
+            "изучает задачу и пишет заметки, но не переходит к работе. Посмотрите его "
+            "последний отчёт: если план есть — верните задачу в работу с комментарием, с "
+            "чего начать; если задача неясна — уточните постановку.",
             subject_kind="auto",
             rule_code="NO_PROGRESS",
             commit=commit,
@@ -205,13 +208,15 @@ class VerificationMixin:
         from usecase.task.transition import apply_blocked
 
         names = ", ".join(explicit[:5])
+        times = plural_ru(task.check_fail_streak or 0, "раз", "раза", "раз")
         await apply_blocked(
             session,
             task,
             None,
-            f"Стоп-кран проверок: {task.check_fail_streak} красных пачек подряд — "
-            f"не проходят: {names}. Разберитесь вручную и снимите блокировку "
-            "(снятие обнуляет счёт)",
+            f"Автоматические проверки не пройдены {times} подряд: {names}. Чтобы не "
+            "тратить прогоны впустую, конвейер остановил задачу. Посмотрите блок «Проверки» "
+            "на карточке: ошибка в работе задачи — верните её в работу с комментарием; "
+            "неверна сама проверка — исправьте проверку. Возврат обнуляет счёт.",
             subject_kind="auto",
             rule_code="CHECK_FAIL",
             commit=False,
@@ -220,8 +225,7 @@ class VerificationMixin:
             session,
             task.code,
             "check_fail_limit",
-            f"{task.code}: стоп-кран проверок — {task.check_fail_streak} красных пачек "
-            f"подряд ({names}). Требуется участие человека",
+            f"{task.code}: проверки не пройдены {times} подряд ({names}) — нужен человек",
             tech_detail="; ".join(explicit)[:500],
         )
 

@@ -51,7 +51,8 @@ async def open_question(
     следующей сессии через контекст задачи. Прогон вопросом не блокируется и
     попытку не жжёт."""
     text = (question or "").strip()[:MAX_QUESTION]
-    clean_choices = [str(c).strip()[:200] for c in (choices or []) if str(c).strip()][:MAX_CHOICES]
+    # подписи кнопок проверяет инструмент (до 120 знаков); здесь — последний предел
+    clean_choices = [str(c).strip()[:300] for c in (choices or []) if str(c).strip()][:MAX_CHOICES]
     expires = _now() + dt.timedelta(
         minutes=max(0.0, float(wait_minutes)) if blocking else QUESTION_OPEN_HOURS * 60
     )
