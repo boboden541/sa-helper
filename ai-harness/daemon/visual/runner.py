@@ -54,6 +54,41 @@ SPEC_KEYS = (
 )
 _PLACEHOLDER = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
 _DETAIL_CAP = 1500
+_PAGE_SUFFIXES = (".html", ".htm")
+_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".svg")
+_NEED_PROTOTYPE = (
+    "сверка сравнивает две веб-страницы — нужен утверждённый прототип: картинку сначала "
+    "превращают в прототип, человек утверждает его отметкой «Это эталон»"
+)
+
+
+def _not_marked(spec: dict, refs: dict[str, AttRef]) -> str | None:
+    """Эталон — только вложение с отметкой «Это эталон» (её ставит человек)."""
+    for name in sorted(att_names(spec.get("reference"))):
+        ref = refs.get(name)
+        if ref is not None and not ref.is_reference:
+            return (
+                f"Вложение «{name}» не отмечено как эталон — сверять не с чем. "
+                "Отметку «Это эталон» ставит человек в форме вложения"
+            )
+    return None
+
+
+def _not_a_page(reference: str) -> str | None:
+    """Эталон сверки — веб-страница (файл .html или каталог с index.html)."""
+    p = Path(reference)
+    if p.is_dir():
+        if (p / "index.html").is_file():
+            return None
+        pictures = [f.name for f in p.iterdir() if f.suffix.lower() in _IMAGE_SUFFIXES]
+        if pictures:
+            return f"Эталон — картинка ({pictures[0]}), а {_NEED_PROTOTYPE}"
+        return f"В эталоне нет веб-страницы (index.html): {_NEED_PROTOTYPE}"
+    if p.suffix.lower() in _PAGE_SUFFIXES:
+        return None
+    if p.suffix.lower() in _IMAGE_SUFFIXES:
+        return f"Эталон — картинка ({p.name}), а {_NEED_PROTOTYPE}"
+    return f"Эталон не веб-страница ({p.name}): {_NEED_PROTOTYPE}"
 
 
 @dataclass(frozen=True)
@@ -314,6 +349,9 @@ async def run_visual_check(
         return _unknown(defn, "в описании визуальной сверки нет сценариев")
     if ctx.problems and (att_names(spec.get("reference")) | att_names(spec.get("reference_data"))):
         return _unknown(defn, "; ".join(ctx.problems))
+    unmarked = _not_marked(spec, ctx.att_refs)
+    if unmarked:
+        return _unknown(defn, unmarked)
     texts: dict[str, str | None] = {}
     for key in ("reference", "reference_data"):
         raw = spec.get(key)
@@ -326,6 +364,9 @@ async def run_visual_check(
         texts[key] = _resolve(value, cwd)
     if not Path(texts["reference"] or "").exists():
         return _unknown(defn, f"эталон недоступен: {texts['reference']}")
+    not_page = _not_a_page(texts["reference"] or "")
+    if not_page:
+        return _unknown(defn, not_page)
     service, why = _service(spec, ctx, cwd)
     if why:
         return _unknown(defn, why, started)

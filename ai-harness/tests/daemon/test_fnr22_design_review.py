@@ -10,6 +10,7 @@ from pathlib import Path
 import sqlalchemy as sa
 from repository.models import Task
 
+from daemon.acceptance import parse_story_acceptance
 from daemon.checks import CheckOutcome
 from daemon.runner.agent_runner import RunReport
 from daemon.runner.fake_runner import FakeRunner
@@ -17,6 +18,7 @@ from daemon.runner.tool_truncator import read_guard_hook
 from daemon.scheduler.design_review import (
     OFF_ID,
     allowed_deviations,
+    declared_from_spec,
     parse_verdict,
     run_design_reviews,
 )
@@ -284,3 +286,25 @@ async def test_unparsed_answer_is_unknown(_test_db, tmp_path):
             await s.commit()
     assert len(out) == 1 and not out[0].passed
     assert "ответ не разобран" in out[0].unknowns[0]
+
+
+def test_declared_targets_come_from_story_acceptance():
+    """Объявление дизайн-ревью живёт в проверках приёмки истории (решение 30.12):
+    цели пишутся id декларации, в пачке у сверок префикс acc-."""
+    vis = {"id": "vis", "kind": "visual", "reference": "{att:p}/index.html", "scenarios": [{}]}
+    spec = parse_story_acceptance(
+        "AH-9",
+        json.dumps(
+            {
+                "checks": [
+                    vis,
+                    {"id": "dr", "kind": "design_review", "title": "Вид", "targets": ["vis"]},
+                    {"id": "dr2", "kind": "design_review", "targets": ["acc-other"]},
+                ]
+            }
+        ),
+    )
+    assert declared_from_spec(spec) == {"acc-vis": "Приёмка: Вид", "acc-other": "Приёмка: dr2"}
+    only_vis = parse_story_acceptance("AH-9", json.dumps({"checks": [vis]}))
+    assert declared_from_spec(only_vis) is None
+    assert declared_from_spec(None) is None

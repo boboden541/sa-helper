@@ -22,7 +22,8 @@ from pathlib import Path
 
 import sqlalchemy as sa
 
-from daemon.checks import DESIGN_REVIEW_PREFIX, CheckOutcome, load_checks
+from daemon.acceptance import ACC_ID_PREFIX, read_story_acceptance
+from daemon.checks import DESIGN_REVIEW_PREFIX, CheckOutcome
 
 REVIEWER = "Дизайн-ревьюер"
 SKILL = "design-review-methodology"
@@ -62,22 +63,42 @@ def _qualifies(o: CheckOutcome) -> bool:
     return o.passed or not art.get("pixelApplied", True)
 
 
-def _declared_targets(project_root: str | None) -> dict[str, str] | None:
-    """{id визуальной сверки: заголовок ревью} из объявленных design_review;
-    None — не объявлены (ревью по всем подходящим сверкам)."""
-    if not project_root:
-        return None
-    try:
-        defs = [d for d in load_checks(Path(project_root)) if d.kind == "design_review"]
-    except Exception:  # noqa: BLE001 — нечитаемая декларация видна строкой checks-config
-        return None
+def declared_from_spec(spec) -> dict[str, str] | None:
+    """{id визуальной сверки (acc-…): заголовок ревью} из design_review проверок
+    приёмки истории; None — не объявлены (ревью по всем подходящим сверкам).
+    Цели пишутся id из декларации — в пачке у них префикс acc-."""
+    defs = [d for d in (spec.checks if spec is not None else []) if d.kind == "design_review"]
     if not defs:
         return None
     out: dict[str, str] = {}
     for d in defs:
         for t in (d.spec or {}).get("targets") or ["*"]:
-            out[str(t)] = d.title
+            t = str(t)
+            key = t if t == "*" or t.startswith(ACC_ID_PREFIX) else (ACC_ID_PREFIX + t)[:32]
+            out[key] = d.title
     return out
+
+
+async def _declared_targets(daemon, task, project_root: str | None) -> dict[str, str] | None:
+    """Объявления дизайн-ревью — в проверках приёмки истории задачи (решение
+    владельца 30.12: сверка с макетом живёт только там)."""
+    if not project_root:
+        return None
+    from usecase.task.git_refs import branch_names
+
+    async with daemon._maker() as s:
+        fresh = await s.get(type(task), task.id)
+        names = await branch_names(s, fresh) if fresh is not None else None
+    if names is None:
+        return None
+    story_code, branch = (
+        (names.story_code, names.story_branch) if names.story_code else (fresh.code, names.branch)
+    )
+    try:
+        spec = await read_story_acceptance(project_root, story_code, branch)
+    except Exception:  # noqa: BLE001 — нечитаемая декларация видна строкой acc-config
+        return None
+    return declared_from_spec(spec)
 
 
 def parse_verdict(text: str, allowed: list[dict]) -> list[dict] | None:
@@ -238,10 +259,12 @@ def _off(reason: str) -> CheckOutcome:
 async def run_design_reviews(daemon, task, outcomes, project_root, cfg) -> list[CheckOutcome]:
     """Строки дизайн-ревью к свежей пачке; [] — визуальных сверок для ревью нет."""
     targets = [o for o in outcomes if _qualifies(o)]
-    declared = _declared_targets(project_root)
+    if not targets or not project_root:
+        return []
+    declared = await _declared_targets(daemon, task, project_root)
     if declared is not None and "*" not in declared:
         targets = [o for o in targets if o.check in declared]
-    if not targets or not project_root:
+    if not targets:
         return []
     from usecase.attachment.refs import current_attachment_refs
 
