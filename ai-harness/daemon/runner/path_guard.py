@@ -26,12 +26,18 @@ from typing import Any
 
 ACCEPTANCE = "acceptance"
 ATTACHMENTS = "attachments"
+PROJECT_CHECKS = "project_checks"
 _EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
 GUARD_TOOLS = "Edit|Write|MultiEdit|NotebookEdit|Bash"
 _ACC_RE = re.compile(r"(?:^|/)\.harness/acceptance(?:/([^/]+))?(?:/|$)")
 _ATT_RE = re.compile(r"(?:^|/)\.harness/attachments(?:/|$)")
+# настройки проверок и паспорт проекта: по ним конвейер судит задачи
+_CHECKS_RE = re.compile(r"(?:^|/)\.harness/(?:checks|passport)\.json$")
 _MENTION = re.compile(r"acceptance|attachments|\.harness")
-_SCRIPT_PATH = re.compile(r"[^\s\"'`()=,]*(?:acceptance|attachments)[^\s\"'`(),]*")
+_SCRIPT_PATH = re.compile(
+    r"[^\s\"'`()=,]*(?:acceptance|attachments|\.harness/(?:checks|passport)\.json)"
+    r"[^\s\"'`(),]*"
+)
 _REDIRECT = re.compile(r"(?:^|[^<0-9&>])(?:[0-9]?>>?|&>>?)\s*([^\s;|&<>]+)")
 _WRAPPERS = frozenset({"sudo", "env", "command", "nohup", "time", "exec", "xargs"})
 _ANY_ARG = frozenset({"rm", "rmdir", "unlink", "truncate", "touch", "mkdir", "chmod", "chown"})
@@ -93,6 +99,8 @@ def protected_kind(path: str, cwd: Any) -> tuple[str, str | None] | None:
     norm = _norm(path, cwd)
     if _ATT_RE.search(norm):
         return ATTACHMENTS, None
+    if _CHECKS_RE.search(norm):
+        return PROJECT_CHECKS, None
     m = _ACC_RE.search(norm)
     if m:
         return ACCEPTANCE, m.group(1)
@@ -114,6 +122,13 @@ def _ancestor_hit(path: str, cwd: Any) -> tuple[str, str | None] | None:
 
 def _denial(hit: tuple[str, str | None], cfg: dict) -> str:
     kind, code = hit
+    if kind == PROJECT_CHECKS:
+        return (
+            "AI-Harness: .harness/checks.json и .harness/passport.json — настройки проверок "
+            "проекта: по ним конвейер судит задачи, меняет их только человек через PR. Если "
+            "проверка неверна или устарела — опиши это в обращении к человеку (раздел "
+            "«Корень»: правило или инструмент) и предложи правку вариантом."
+        )
     if kind == ATTACHMENTS:
         return (
             "AI-Harness: .harness/attachments/ — хранилище вложений конвейера, его версии "

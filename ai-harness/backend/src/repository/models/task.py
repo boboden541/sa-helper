@@ -83,6 +83,9 @@ class Task(Base):
     # воркtree) и число подряд идущих прогонов без единого изменения состояния
     stall_count: Mapped[int] = mapped_column(SmallInteger, default=0, server_default="0")
     progress_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    # изыскание (0039): отпечаток заметок досье и прогоны подряд «только заметки»
+    notes_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    notes_streak: Mapped[int] = mapped_column(SmallInteger, default=0, server_default="0")
     # защёлки автозеркала: {«<из>→<в>»: {fp, armed, notified}} — ребро не
     # применяется повторно при тех же фактах (анти-цикл); сбрасывается при
     # любом не-автоматическом переходе задачи

@@ -108,6 +108,7 @@ async def apply_transition(
     task.status_key = to
     task.retry_count = 0  # счётчик попыток сбрасывается при входе в статус (ФТ-ah-33)
     task.stall_count = 0  # смена статуса — прогресс по определению (0021)
+    task.notes_streak = 0  # новый этап — счёт изыскания с нуля (0039)
     # любой переход снимает отложенное слияние: задача вышла из состояния
     # ожидания очереди (ручной перевод человека — честный способ расцепить)
     task.merge_pending_since = None
@@ -361,6 +362,7 @@ async def apply_force(session: AsyncSession, actor: User, code: str, to: str, re
     task.status_key = to
     task.retry_count = 0
     task.stall_count = 0
+    task.notes_streak = 0
     task.updated_at = dt.datetime.now(dt.timezone.utc)
     _clear_auto_latches(task)
     if to == "blocked":

@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import re
+
 import sqlalchemy as sa
 from domain.model.appeal import (
     BLOCK_SECTIONS,
@@ -17,6 +19,44 @@ from domain.model.appeal import (
     mentioned_tasks,
     reason_problems,
 )
+
+# лимит ходов — плановая смена сессии: демон продолжит сам, человек не нужен
+_TURN_LIMIT = re.compile(
+    r"лимит\w*\s+ход\w*|мягк\w*\s+лимит\w*|нуж(?:ен|на)\s+следующ\w*\s+(?:прогон|сесси)"
+    r"|не\s+успе\w*\s+в\s+(?:этом|текущ\w*)\s+(?:прогон|сесси)",
+    re.IGNORECASE,
+)
+TURN_LIMIT_NOTE = (
+    "лимит ходов — не причина блокировки: смена сессии происходит сама, следующая "
+    "продолжит с чеклиста и заметок. Сдай промежуточный отчёт status=success без перехода"
+)
+OPEN_CHOICE_NOTE = (
+    "у задачи открыт вопрос с вариантами — по правилу «не звать и не ждать» продолжай по "
+    "рекомендованному варианту и сдай отчёт без блока; ответ человека учтёт следующая "
+    "сессия. Блок нужен, только если безопасного варианта по умолчанию нет — тогда задай "
+    "вопрос без вариантов"
+)
+
+
+async def _open_choice_question(maker, task_id) -> bool:
+    if maker is None:
+        return False
+    from repository.models import TaskQuestion
+
+    async with maker() as s:
+        found = (
+            await s.execute(
+                sa.select(TaskQuestion.id)
+                .where(
+                    TaskQuestion.task_id == task_id,
+                    TaskQuestion.status == "open",
+                    TaskQuestion.kind == "question",
+                    sa.func.jsonb_array_length(TaskQuestion.choices) >= 2,
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+    return found is not None
 
 
 def _appeal_comment(comments: list[str]) -> tuple[str | None, list[str]]:
@@ -86,6 +126,10 @@ async def block_appeal_error(maker, task_id, payload: dict) -> str | None:
     appeal, appeal_bad = _appeal_comment(comments)
     problems += [f"комментарий-обращение: {p}" for p in appeal_bad]
     human = human_text(appeal or "") + "\n" + reason
+    if _TURN_LIMIT.search(human):
+        problems.append(TURN_LIMIT_NOTE)
+    if await _open_choice_question(maker, task_id):
+        problems.append(OPEN_CHOICE_NOTE)
     waiting = await _unlinked_open_tasks(maker, task_id, mentioned_tasks(human), payload)
     if waiting:
         listed = ", ".join(waiting)

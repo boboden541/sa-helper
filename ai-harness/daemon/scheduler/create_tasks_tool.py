@@ -44,10 +44,24 @@ class CreateTasksToolMixin:
                     await s.execute(sa.select(Task).where(Task.id == task.id))
                 ).scalar_one_or_none()
                 if story is not None and story.story_id and not await is_story(s, story):
-                    # ребёнок истории — только заявка на исправление проверок приёмки
-                    from daemon.scheduler.acceptance_request import create_acceptance_request
+                    # ребёнок истории: заявка на исправление проверок приёмки или
+                    # связанные задачи (изыскание, выделенная часть работы)
+                    from daemon.scheduler.acceptance_request import (
+                        ACCEPTANCE_TAG,
+                        create_acceptance_request,
+                    )
 
-                    return await create_acceptance_request(
+                    if any(
+                        isinstance(i, dict)
+                        and ACCEPTANCE_TAG in normalize_child_tags(i.get("tags"))
+                        for i in tasks
+                    ):
+                        return await create_acceptance_request(
+                            self._maker, task.id, agent_id, tasks, cfg_spec_mode
+                        )
+                    from daemon.scheduler.linked_tasks import create_linked_tasks
+
+                    return await create_linked_tasks(
                         self._maker, task.id, agent_id, tasks, cfg_spec_mode
                     )
                 if story is None or not await is_story(s, story):
