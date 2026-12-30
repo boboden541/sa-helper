@@ -20,7 +20,7 @@ from daemon.runner.path_guard import command_denial_reason, guard_config, path_d
 from daemon.scheduler.live_tools import validate_report_factory
 from daemon.scheduler.research import dossier_fingerprint
 from daemon.scheduler.scheduler import Daemon
-from tests.daemon.appeal_samples import APPEAL
+from tests.daemon.appeal_samples import APPEAL, DECISION
 from tests.daemon.test_acceptance_request import _agent_id, _request_cb
 from tests.daemon.test_conveyor_autonomy import FULL_SPEC
 from tests.daemon.test_fnr22_story_children import _fresh, _mk
@@ -178,6 +178,7 @@ def _blocked(reason: str) -> dict:
         "summary_md": "стоп",
         "blocked_reason": reason,
         "comments": [APPEAL],
+        **DECISION,
     }
 
 

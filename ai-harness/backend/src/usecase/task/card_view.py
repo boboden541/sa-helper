@@ -182,5 +182,7 @@ async def build_task_card(session: AsyncSession, code: str, actor: User) -> Task
         createdAt=task.created_at.isoformat(),
         updatedAt=task.updated_at.isoformat(),
         blockedReason=task.blocked_reason,
+        blockedRule=task.blocked_rule,
+        blockedFrom=task.blocked_from,
         relations=rel_out,
     )

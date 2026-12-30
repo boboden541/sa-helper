@@ -23,8 +23,17 @@ import { HandoffBlock } from './parts/HandoffBlock'
 import { CommentsBlock } from './parts/CommentsBlock'
 import { RelationsBlock } from './parts/RelationsBlock'
 import { QuestionsBlock } from './parts/QuestionsBlock'
+import { WaitingBlock } from './parts/WaitingBlock'
 import { ChecksBlock } from './parts/ChecksBlock'
 import type { ChronicleItem, LiveRun } from './parts/common'
+
+// «Перевести вручную…» из блока «Ждёт вас» — раскрыть форс-переход в TransBlock
+function openForce(code: string) {
+  const el = document.getElementById(`force-${code}`) as HTMLDetailsElement | null
+  if (!el) return
+  el.open = true
+  el.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+}
 
 function useTaskCode(): string | null {
   const hash = window.location.hash.replace(/^#/, '')
@@ -232,12 +241,7 @@ function TaskBody({ code, page }: { code: string; page?: boolean }) {
         03.11.2026): рудимент старой реализации — «Одобрить» вела в статус
         backlog, которого в актуальных flow нет; переходы по статусам —
         кнопки TransBlock из gate.allowed ниже */}
-      {card.statusKey === 'blocked' && (
-        <div className="callout bad">
-          <span className="ci">⛔</span>
-          <div className="body">{card.blockedReason || 'Работа заблокирована'}</div>
-        </div>
-      )}
+      <WaitingBlock code={code} card={card} L={L} reload={reload} onManual={() => openForce(code)} />
       <QuestionsBlock code={code} questions={card.questions ?? []}
         allowedCommands={card.allowedCommands ?? []} reload={reload} />
 

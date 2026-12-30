@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from daemon.runner.agent_runner import RunRequest
 from daemon.runner.ask_tool import ask_person_impl
 from daemon.scheduler.live_tools import validate_report_factory
-from tests.daemon.appeal_samples import APPEAL, QUESTION
+from tests.daemon.appeal_samples import APPEAL, DECISION, QUESTION
 from tests.daemon.test_wave2_flow_resume_contract import _mk_task
 
 # --- формат: разделы и жаргон ---------------------------------------------------
@@ -107,6 +107,7 @@ def _blocked(comment: str, **extra) -> dict:
         "summary_md": "стоп",
         "blocked_reason": "Нет доступа к стенду — нужен доступ.",
         "comments": [comment],
+        **DECISION,
         **extra,
     }
 

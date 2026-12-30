@@ -435,6 +435,9 @@ class ReportMixin:
             # последней строкой мимо инструмента): там начало причины обрывалось
             # («…очнице (одна цепочка…») и не читалось на карточке.
             reason = report.blocked_reason or blocked_reason_from_summary(report.summary_md)
+            from daemon.scheduler.appeal_check import agent_decision
+
+            decision = agent_decision(report, reason)
             await apply_blocked(
                 session,
                 task,
@@ -443,6 +446,7 @@ class ReportMixin:
                 subject_kind="agent",
                 rule_code=await agent_block_rule(session, task),
                 commit=False,
+                decision=decision,
             )
             await release_reservation(session, task.id, run_id, "blocked", commit=False)
             await session.commit()

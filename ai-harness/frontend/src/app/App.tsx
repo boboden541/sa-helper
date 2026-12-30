@@ -26,6 +26,7 @@ import { currentLiveProjects, subscribeLive } from '../shared/live'
 import { mergeProjectStates, sameProjectStates } from '../features/projects/projectRowModel'
 import { ProjectRow } from '../features/projects/ProjectRow'
 import { GlobalSearch } from '../features/search/GlobalSearch'
+import { WaitingPill } from '../features/waiting/WaitingPill'
 
 const TYPE_FILTERS = [
   ['', 'Все'], ['story', 'Истории'], ['common_task', 'Задачи'],
@@ -358,6 +359,7 @@ export function App() {
               <span className="dot" style={{ background: '#c07d1e' }} /> <span className="conn-label">Подключение не настроено</span>
             </button>
           )}
+          <WaitingPill navigate={navigate} />
           <details className="pop">
             <summary className="icon-btn" aria-label="Уведомления">
               <svg width="16" height="16" viewBox="0 0 16 16"><path d="M8 2a4.2 4.2 0 014.2 4.2c0 3 .9 4.2 1.5 4.8H2.3c.6-.6 1.5-1.8 1.5-4.8A4.2 4.2 0 018 2zM6.5 13.2a1.6 1.6 0 003 0" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"/></svg>

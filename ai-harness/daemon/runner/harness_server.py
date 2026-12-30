@@ -89,10 +89,13 @@ def harness_server(sdk, req: RunRequest):
                 "надобности (proposed_transition, comments, artifact_kind, "
                 "artifact_md/artifact_file, claims, unknowns, checklist_updates, "
                 "relations_updates, tasks_create, dossier_path, handoff_md, "
-                "stack_op, psi_verdict, psi_note, blocked_reason). При "
-                "status=blocked заполни blocked_reason (≤500 знаков) — короткая "
-                "причина «что мешает и что нужно от человека», попадает на "
-                "карточку целиком. Отсутствующее поле передавать не нужно: "
+                "stack_op, psi_verdict, psi_note, blocked_reason, choices, "
+                "recommended). При status=blocked заполни blocked_reason (≤300 "
+                "знаков) — короткая причина «что мешает и что нужно от человека», "
+                "попадает на карточку целиком, и решение для человека: choices — "
+                "2–4 короткие подписи вариантов, recommended — один из них "
+                "(текстом или номером); выбор человека вернёт задачу в работу "
+                "сам. Отсутствующее поле передавать не нужно: "
                 "пустые значения (null/{}) означают «без перехода».",
                 {
                     "type": "object",
@@ -126,6 +129,8 @@ def harness_server(sdk, req: RunRequest):
                         "psi_verdict": {"type": "boolean"},
                         "psi_note": {"type": "string"},
                         "blocked_reason": {"type": "string"},
+                        "choices": {"type": "array", "items": {"type": "string"}},
+                        "recommended": {"type": "string"},
                     },
                     "required": ["status", "summary_md"],
                 },

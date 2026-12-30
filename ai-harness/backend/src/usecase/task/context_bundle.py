@@ -599,7 +599,19 @@ async def build_context_md(session: AsyncSession, task: Task, light: bool = Fals
             sa.select(
                 TaskQuestion.question, TaskQuestion.answer, TaskQuestion.status, TaskQuestion.id
             )
-            .where(TaskQuestion.task_id == task.id, TaskQuestion.status == "open")
+            .where(
+                TaskQuestion.task_id == task.id,
+                # решение по остановке приходит комментарием человека
+                TaskQuestion.kind != "decision",
+                sa.or_(
+                    TaskQuestion.status == "open",
+                    # отвеченный вопрос раньше выпадал из контекста — ответ не доезжал
+                    sa.and_(
+                        TaskQuestion.status == "answered",
+                        TaskQuestion.answered_at > sa.func.now() - sa.text("interval '3 days'"),
+                    ),
+                ),
+            )
             .order_by(TaskQuestion.created_at.desc())
             .limit(5)
         )
@@ -614,7 +626,7 @@ async def build_context_md(session: AsyncSession, task: Task, light: bool = Fals
                 line += " → ответа пока нет: действуй по рекомендованному сценарию"
             lines.append(line)
         parts.append(
-            "\n## Открытые вопросы человеку (ответы учитывай в работе)\n" + "\n".join(lines)
+            "\n## Вопросы человеку и его ответы (ответы учитывай в работе)\n" + "\n".join(lines)
         )
 
     tail = (

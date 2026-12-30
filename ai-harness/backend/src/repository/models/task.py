@@ -73,6 +73,8 @@ class Task(Base):
     # зеркалу M2 нужен источник блокера — из blocked историю поднимает только
     # «детский» M5 (инцидент VITRINA-1: самоблок не воскресает сам)
     blocked_rule: Mapped[str | None] = mapped_column(String(16))
+    # этап, на котором задачу остановили: решение человека возвращает её туда (0040)
+    blocked_from: Mapped[str | None] = mapped_column(String(32))
     # момент последнего выхода из blocked (человек разобрался): счётчик
     # daemon.max_runs_per_task считается по прогонам позже этого момента
     runs_reset_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

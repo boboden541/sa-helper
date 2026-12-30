@@ -36,6 +36,10 @@ def _question_out(q: TaskQuestion, who: str | None) -> dict:
         "kind": q.kind,
         "question": q.question,
         "choices": q.choices or [],
+        "options": [
+            {"label": o.get("label", ""), "effect": o.get("effect", "")} for o in (q.options or [])
+        ],
+        "recommended": q.recommended,
         "status": q.status,
         "answer": q.answer,
         "allow": q.allow,
@@ -199,7 +203,9 @@ async def questions_view(
 
 
 class AnswerIn(BaseModel):
-    answer: str = Field(min_length=1, max_length=2000)
+    answer: str = Field(default="", max_length=2000)
+    # номер выбранного варианта решения (с нуля); без него — свободный ответ
+    choice: int | None = None
     # для kind=command: разрешение и «всегда разрешать» эту команду
     allow: bool | None = None
     always: bool = False
@@ -229,6 +235,13 @@ async def question_answer(
     if q.status != "open":
         raise ApiError(409, f"Вопрос уже закрыт ({q.status})")
     text = payload.answer.strip()
+    if not text and payload.choice is None:
+        raise ApiError(400, "Ответ пустой: выберите вариант или напишите ответ")
+    if q.kind == "decision":
+        from usecase.task.decision import answer_decision
+
+        outcome = await answer_decision(session, actor, task, q, choice=payload.choice, text=text)
+        return await _answered(session, task, q, actor, outcome)
     if q.kind == "command":
         # выбор из карточки: «Разрешить» / «Разрешить всегда» / «Запретить»;
         # произвольный текст трактуем по первому слову — единый разбор с демоном
@@ -251,6 +264,28 @@ async def question_answer(
         command = q.question.split("\n", 1)[1].strip() if "\n" in q.question else ""
         if command:
             await remember_command(session, task.project_id, command)
+    outcome = None
+    if (
+        q.kind == "question"
+        and task.status_key == "blocked"
+        and task.blocked_rule
+        in (
+            "AGENT_REPORT",
+            "MANUAL",
+            None,
+        )
+    ):
+        # ответ на вопрос остановленной задачи — это решение: задача возвращается
+        # туда, где её остановили, ответ агент увидит в контексте (0040)
+        from usecase.task.decision import return_to_work
+
+        outcome = await return_to_work(
+            session, actor, task.code, comment=f"Ответ человека: {text[:200]}"
+        )
+    return await _answered(session, task, q, actor, outcome)
+
+
+async def _answered(session, task, q, actor, outcome: dict | None) -> dict:
     still_open = (
         await session.execute(
             sa.select(sa.func.count())
@@ -266,7 +301,22 @@ async def question_answer(
 
     await notify_daemon(session, f"question_answered:{task.code}")
     await session.commit()
-    return {"ok": True, "question": _question_out(q, actor.name)}
+    out = {"ok": True, "question": _question_out(q, actor.name)}
+    if outcome is not None:
+        out["resumed"] = bool(outcome.get("applied"))
+        out["status"] = outcome.get("status")
+        out["reason"] = outcome.get("reason")
+    return out
+
+
+@router.get("/waiting")
+async def waiting_view(
+    session: AsyncSession = Depends(get_session), actor: User = Depends(get_actor)
+):
+    """«Ждут вас»: решения по остановкам, вопросы агентов и блоки без решения."""
+    from usecase.task.waiting import waiting_items
+
+    return {"items": await waiting_items(session)}
 
 
 # ---------- неизвестности ----------

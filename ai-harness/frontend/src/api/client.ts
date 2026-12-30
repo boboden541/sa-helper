@@ -1,10 +1,14 @@
 // Типизированный клиент REST API (СТ §4.1.2, Приложение В)
 
+export interface DecisionOption { label: string; effect: string }
+
 export interface TaskQuestion {
   id: string
-  kind: string              // question | command
+  kind: string              // question | command | decision (решение по остановке)
   question: string
   choices: string[]
+  options?: DecisionOption[] // варианты решения с последствиями (0040)
+  recommended?: number | null // номер рекомендованного варианта с нуля
   status: string            // open | answered | expired | cancelled
   answer: string | null
   allow: boolean | null
@@ -125,6 +129,8 @@ export interface TaskCard {
   changedByOther?: boolean
   relations?: { id: string; kind: string; code: string; title: string }[]
   blockedReason?: string | null
+  blockedRule?: string | null
+  blockedFrom?: string | null  // этап, на котором задачу остановили (туда она вернётся)
   createdAt?: string
   updatedAt?: string
   // верификация и диалог (0021): вопросы агента, неизвестности, проверки, доказательства
@@ -135,6 +141,18 @@ export interface TaskCard {
   allowedCommands?: string[]
   // FNR-22 UI 5.4: остановленное вливание (удаляет работу соседа / ломает проверки истории)
   stoppedMerge?: string | null
+}
+
+// ручная блокировка — вопрос и минимум два варианта; recommended — номер с единицы
+export interface BlockChoices { question?: string; choices: string[]; recommended?: number | null }
+
+// «Ждут вас» (0040): решение по остановке, вопрос агента или блок без решения
+export interface WaitingItem {
+  code: string
+  title: string
+  kind: 'decision' | 'question' | 'command' | 'blocked'
+  line: string
+  since: string | null
 }
 
 export interface GateInfo { allowed: string[]; denied: { to: string; reason: string }[] }
@@ -384,19 +402,24 @@ export const api = {
     request<{ items: { name: string; description: string }[] }>('/api/v1/flow/predicates'),
   flowBehaviors: () =>
     request<{ behaviors: { name: string; description: string }[]; kinds: { name: string; description: string }[] }>('/api/v1/flow/behaviors'),
-  transition: (code: string, to: string, comment = '') =>
+  transition: (code: string, to: string, comment = '', block?: BlockChoices) =>
     request<{ applied: boolean; reason?: string }>(`/api/v1/tasks/${code}/transitions`, {
-      method: 'POST', body: JSON.stringify({ to, comment }),
+      method: 'POST', body: JSON.stringify({ to, comment, ...(block ?? {}) }),
     }),
+  // «Снять блокировку» (0040): задача возвращается на этап, где её остановили
+  resumeTask: (code: string, comment = '') =>
+    request<{ applied: boolean; reason?: string | null; status?: string | null }>(
+      `/api/v1/tasks/${code}/resume`, { method: 'POST', body: JSON.stringify({ comment }) }),
+  waiting: () => request<{ items: WaitingItem[] }>('/api/v1/waiting'),
   // откат последнего перехода (AH-376, контракт задачи T1 / AH-374): бэкенд сам
   // находит предыдущий статус по журналу и применяет правила REVERT
   revertTransition: (code: string) =>
     request<{ applied: boolean; reason?: string; status?: string }>(
       `/api/v1/tasks/${code}/revert-transition`, { method: 'POST' },
     ),
-  force: (code: string, to: string, reason: string) =>
+  force: (code: string, to: string, reason: string, block?: BlockChoices) =>
     request<{ applied: boolean }>(`/api/v1/tasks/${code}/force`, {
-      method: 'POST', body: JSON.stringify({ to, reason }),
+      method: 'POST', body: JSON.stringify({ to, reason, ...(block ?? {}) }),
     }),
   runs: (code: string) =>
     request<{ id: string; attempt: number; running: boolean; stale: boolean; outcome: string | null; agent: string; input: number; output: number; cache: number; tokens: number; lastContextTokens?: number; modelUsed?: string; connectionName?: string; startedAt: string; heartbeatAt: string | null; finishedAt: string | null; statusKey: string; logPruned: boolean; logRetentionDays: number }[]>(`/api/v1/tasks/${code}/runs`),
@@ -449,8 +472,8 @@ export const api = {
     request<{ version: number }>(`/api/v1/tasks/${code}/artifacts/${kind}`, { method: 'POST', body: JSON.stringify({ bodyMd }) }),
   patchTags: (code: string, tags: string[]) =>
     request<TaskCard>(`/api/v1/tasks/${code}`, { method: 'PATCH', body: JSON.stringify({ tags }) }),
-  answerQuestion: (code: string, id: string, payload: { answer: string; allow?: boolean | null; always?: boolean }) =>
-    request<{ ok: boolean; question: TaskQuestion }>(`/api/v1/tasks/${code}/questions/${id}/answer`, {
+  answerQuestion: (code: string, id: string, payload: { answer: string; allow?: boolean | null; always?: boolean; choice?: number }) =>
+    request<{ ok: boolean; question: TaskQuestion; resumed?: boolean; status?: string | null; reason?: string | null }>(`/api/v1/tasks/${code}/questions/${id}/answer`, {
       method: 'POST', body: JSON.stringify(payload),
     }),
   resolveUnknown: (code: string, id: string, resolution: string) =>
