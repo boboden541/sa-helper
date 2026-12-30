@@ -87,15 +87,28 @@ async def test_story_child_cannot_create_other_tasks(_test_db):
         story = await _mk(s, "AH-1", "story", "in_progress")
         await _mk(s, "AH-2", "common_task", "in_progress", story=story)
         agent_id = await _agent_id(s)
+        await s.execute(sa.text("UPDATE project SET next_number = 10 WHERE mnemonic = 'AH'"))
         await s.commit()
     cb = await _request_cb(maker, "AH-2", agent_id)
     item = {"title": "Новая фича", "description_md": FULL_SPEC, "tags": ["ui"]}
-    try:
-        await cb([item])
-    except ValueError as err:
-        assert "только заявку на исправление проверок приёмки" in str(err)
-    else:
-        raise AssertionError("ребёнок истории не создаёт произвольные задачи")
+    # 30.12: ребёнок заводит связанную задачу (не заявку на проверки) и ждёт её
+    out = await cb([item])
+    assert [c["title"] for c in out["created"]] == ["Новая фича"] and out["failed"] == []
+    async with maker() as s:
+        linked = (
+            (
+                await s.execute(
+                    sa.text(
+                        "SELECT t.code FROM task_relation r JOIN task f ON f.id = r.from_task "
+                        "JOIN task t ON t.id = r.to_task "
+                        "WHERE f.code = 'AH-2' AND r.kind = 'blocked_by'"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert linked == [out["created"][0]["code"]]
 
 
 async def test_agent_self_block_is_not_lifted_by_closed_links(_test_db):

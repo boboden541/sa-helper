@@ -213,6 +213,12 @@ async def build_resume_delta_prompt(
                 parts.append(f"Причина обрыва: {detail.strip()[:300]}")
             parts.append(INTERRUPTED_CALL_NOTE)
 
+    from usecase.task.research_context import research_directive_md
+
+    directive = await research_directive_md(session, task)
+    if directive:
+        parts.append(directive.strip())
+
     if sync_conflict:
         from daemon.scheduler.base_sync import sync_conflict_resume
 

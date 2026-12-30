@@ -55,6 +55,8 @@ SETTINGS_AUDIT_KEYS = (
     "daemon.check_fail_limit",
     "daemon.self_check_budget_seconds",
     "daemon.idle_timeout_limit",
+    "daemon.notes_streak_directive",
+    "daemon.notes_streak_block",
 )
 
 

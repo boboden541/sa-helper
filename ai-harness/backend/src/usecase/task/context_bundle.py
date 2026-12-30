@@ -516,6 +516,14 @@ async def build_context_md(session: AsyncSession, task: Task, light: bool = Fals
     if relations:
         lines = [f"- {kind} {code} «{title}»" for kind, code, title in relations]
         parts.append("\n## Связи\n" + "\n".join(lines))
+    from usecase.task.research_context import awaited_results_md, research_directive_md
+
+    for extra in (
+        await awaited_results_md(session, task),
+        await research_directive_md(session, task),
+    ):
+        if extra:
+            parts.append(extra)
 
     # индекс задач проекта: коды соседей для declarations связей (relations_updates)
     siblings = (

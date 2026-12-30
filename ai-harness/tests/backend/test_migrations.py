@@ -172,9 +172,9 @@ async def test_upgrade_downgrade_reupgrade():
     assert up1.returncode == 0, up1.stderr
     # AC-4.1.1.4: после подъёма столбцы состояния и новые ограничения на месте
     state = await _conveyor_state()
-    # голова цепочки — 0038 (FNR-22 волны 2–6: вложения, артефакты проверок,
-    # охват файлов; до неё — 0037, статус not_done и причина пункта)
-    assert state.version == "0038", state.version
+    # голова цепочки — 0039 (изыскание: заметки досье); до неё 0038 — FNR-22 волны 2–6:
+    # вложения, артефакты проверок, охват файлов; 0037 — статус not_done и причина пункта
+    assert state.version == "0039", state.version
     assert await _pg_column_default("task_run", "last_context_tokens") is not None
     assert await _pg_column_default("connection", "context_window_tokens") is not None
     assert state.missing_columns == [], state.missing_columns
@@ -221,7 +221,7 @@ async def test_upgrade_downgrade_reupgrade():
     up3 = run("upgrade", "head")
     assert up3.returncode == 0, up3.stderr
     state = await _conveyor_state()
-    assert state.version == "0038" and state.missing_columns == []
+    assert state.version == "0039" and state.missing_columns == []
     actions = await _fk_deletion_actions()
     assert all(actions[name] == "c" for name in CASCADE_FKS), actions
     assert all(actions[name] == "n" for name in SET_NULL_FKS), actions

@@ -136,33 +136,58 @@ class VerificationMixin:
         session.add_all(rows)
         return rows
 
-    async def _record_stall(self, session, task, fingerprint: str | None, report, outcomes) -> bool:
-        """True — прогон не изменил ни код, ни состояние задачи (стагнация)."""
+    async def _record_stall(
+        self, session, task, fingerprint: str | None, report, outcomes, notes_fp: str | None = None
+    ) -> bool:
+        """True — прогон не изменил ничего (стагнация). Работа — код, чеклист,
+        связи, переход: счёт изыскания с нуля. Изыскание — заметки досье или
+        отчёт без работы: не застой, но notes_streak растёт (research.py)."""
         # обрывы среды/плановые смены сессии не считаются «без изменений»:
         # сессию убили (таймаут, свип по heartbeat, лимит ходов) — агент не
         # успел показать прогресс; раньше два таких обрыва блокировали
         # тестировщика «2 прогона без изменений» (AH-287/AH-296, 11.12.2026)
         if (report.outcome_code or "") in STALL_EXEMPT_OUTCOMES:
             return False
-        state_changed = bool(
+        work_changed = bool(
             report.checklist_updates
-            or report.artifact_md
             or report.relations_updates
             or (report.status == "success" and report.proposed_transition)
         )
         code_changed = bool(fingerprint) and fingerprint != (task.progress_fingerprint or "")
+        notes_changed = bool(notes_fp) and notes_fp != (task.notes_fingerprint or "")
         if fingerprint:
             task.progress_fingerprint = fingerprint
-        if state_changed or code_changed:
+        if notes_fp:
+            task.notes_fingerprint = notes_fp
+        if work_changed or code_changed:
             task.stall_count = 0
+            task.notes_streak = 0
+            return False
+        if notes_changed or report.artifact_md:
+            task.stall_count = 0
+            task.notes_streak = (task.notes_streak or 0) + 1
             return False
         task.stall_count = (task.stall_count or 0) + 1
         return True
 
     async def _maybe_block_stalled(self, session, task, cfg, commit: bool = False) -> bool:
-        """N прогонов подряд без изменений — блокировка «нет прогресса»."""
+        """N прогонов подряд без изменений или затянувшееся изыскание — блокировка
+        «нет прогресса»."""
+        from daemon.scheduler.research import notes_limits, research_block_reason
+
         limit = max(1, int(cfg.get("daemon.stall_runs") or 2))
-        if (task.stall_count or 0) < limit:
+        _directive, research_limit = notes_limits(cfg)
+        if research_limit and (task.notes_streak or 0) >= research_limit:
+            reason = research_block_reason(task.notes_streak)
+        elif (task.stall_count or 0) >= limit:
+            runs = plural_ru(task.stall_count, "прогон", "прогона", "прогонов")
+            reason = (
+                f"Агент застрял: {runs} подряд он не изменил ничего — ни кода, ни чеклиста, "
+                "ни заметок, ни отчёта. Посмотрите ленту прогонов: если агент упирается в "
+                "неясную постановку — уточните её; если сбоит среда или модель — устраните "
+                "и верните задачу в работу."
+            )
+        else:
             return False
         from usecase.task.transition import apply_blocked
 
@@ -170,11 +195,7 @@ class VerificationMixin:
             session,
             task,
             None,
-            f"Агент застрял: {plural_ru(task.stall_count, 'прогон', 'прогона', 'прогонов')} "
-            "подряд он не изменил ни кода, ни чеклиста, ни отчёта. Часто это значит, что он "
-            "изучает задачу и пишет заметки, но не переходит к работе. Посмотрите его "
-            "последний отчёт: если план есть — верните задачу в работу с комментарием, с "
-            "чего начать; если задача неясна — уточните постановку.",
+            reason,
             subject_kind="auto",
             rule_code="NO_PROGRESS",
             commit=commit,
@@ -343,6 +364,9 @@ class VerificationMixin:
                     self, task, outcomes, project_root, cfg
                 )
             fp = await worktree_fingerprint(Path(cwd) if cwd else None)
+            from daemon.scheduler.research import dossier_fingerprint
+
+            notes_fp = await dossier_fingerprint(project_root, task)
             async with maker() as s:
                 fresh = (
                     await s.execute(sa.select(type(task)).where(type(task).id == task.id))
@@ -382,7 +406,7 @@ class VerificationMixin:
                     await self._record_claims(s, fresh, run_id, report, cwd, stage_kind=kind)
                 await self._record_unknowns(s, fresh, run_id, report)
                 if not status_left:
-                    await self._record_stall(s, fresh, fp, report, outcomes)
+                    await self._record_stall(s, fresh, fp, report, outcomes, notes_fp)
                 from daemon.scheduler.file_scope import note_zone_hits  # FNR-22 4.6.4
 
                 await note_zone_hits(s, fresh)
