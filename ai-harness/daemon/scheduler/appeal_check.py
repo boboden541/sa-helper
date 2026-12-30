@@ -124,6 +124,17 @@ async def _unlinked_open_tasks(maker, task_id, codes: set[str], payload: dict) -
     )
 
 
+def agent_decision(report, reason: str):
+    """Решение для человека из блока агента (0040): обращение + варианты; без
+    вариантов — None (блок «жду связанную задачу» или каталог системы)."""
+    if len(report.choices) < 2:
+        return None
+    from usecase.task.decision import choice_decision
+
+    appeal, _bad = _appeal_comment(report.comments)
+    return choice_decision(appeal or reason, report.choices, report.recommended)
+
+
 def _choice_problems(payload: dict) -> list[str]:
     raw = payload.get("choices")
     if isinstance(raw, str):

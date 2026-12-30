@@ -375,3 +375,19 @@ async def test_answered_question_reaches_agent_context(session):
     await session.commit()
     md = await build_context_md(session, await _fresh(session, "AH-9322"))
     assert "ОТВЕТ ЧЕЛОВЕКА: Да, как в прототипе" in md
+
+
+def test_agent_report_becomes_decision_only_with_choices():
+    from daemon.runner.report_contract import RunReport
+    from daemon.scheduler.appeal_check import agent_decision
+
+    report = RunReport(
+        status="blocked",
+        comments=[APPEAL],
+        choices=["Выдать доступ", "Проверять без стенда"],
+        recommended="2",
+    )
+    d = agent_decision(report, "Нет доступа к стенду.")
+    assert d.question == APPEAL and d.recommended == 1
+    assert [o.label for o in d.options] == ["Выдать доступ", "Проверять без стенда"]
+    assert agent_decision(RunReport(status="blocked", comments=[APPEAL]), "r") is None
