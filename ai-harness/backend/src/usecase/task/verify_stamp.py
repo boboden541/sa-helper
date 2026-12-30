@@ -98,7 +98,10 @@ def is_infra_path(path: str) -> bool:
 
 def _checks_mask(path: str) -> bool:
     """Маска дельты проверок: документация не перезапускает проверки, а правка
-    декларации (.harness/checks.json) — продукт (новый состав проверок)."""
+    декларации (.harness/checks.json) — продукт (новый состав проверок). Отчёты
+    проверок (.harness/reports: log.txt, случаи, снимки) — выход демона, не продукт."""
+    if (path or "").strip().lower().removeprefix("./").startswith(".harness/reports/"):
+        return True
     if (path or "").strip().lower().lstrip("./").startswith(".harness/"):
         return False
     return is_infra_path(path)

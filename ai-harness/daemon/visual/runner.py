@@ -21,13 +21,12 @@ from pathlib import Path
 
 from usecase.attachment.refs import AttRef, att_names, substitute_att, used_versions
 
+from daemon.check_cases import run_dir
 from daemon.checks import MIN_SLOT_SEC, CheckDef, CheckOutcome, kill_group, spawn_group
 
 log = logging.getLogger("daemon.visual")
 
 SCRIPT = Path(__file__).with_name("visual_check.mjs")
-REPORTS_DIR = ".harness/reports"
-KEEP_RUNS = 5
 SPEC_KEYS = (
     "reference",
     "reference_data",
@@ -163,18 +162,7 @@ def _resolve(path: str, cwd: Path) -> str:
 
 
 def _run_dir(ctx: KindContext, check_id: str) -> Path:
-    base = Path(ctx.project_root) / REPORTS_DIR / ctx.task_code / check_id
-    base.mkdir(parents=True, exist_ok=True)
-    runs = sorted(d for d in base.iterdir() if d.is_dir())
-    for old in runs[: max(0, len(runs) - KEEP_RUNS + 1)]:
-        shutil.rmtree(old, ignore_errors=True)
-    run = base / time.strftime("%Y%m%dT%H%M%S")
-    n = 1
-    while run.exists():
-        n += 1
-        run = base / f"{time.strftime('%Y%m%dT%H%M%S')}-{n}"
-    run.mkdir(parents=True)
-    return run
+    return run_dir(ctx.project_root, ctx.task_code, check_id)
 
 
 def _service(spec: dict, ctx: KindContext, cwd: Path) -> tuple[dict, str | None]:

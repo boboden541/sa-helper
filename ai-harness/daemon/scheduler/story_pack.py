@@ -513,7 +513,7 @@ class StoryPackMixin:
             from daemon.visual.runner import run_visual_check
 
             return await run_visual_check(defn, cwd, timeout, vctx)
-        return await run_check(defn, cwd, timeout, att_refs=vctx.att_refs)
+        return await run_check(defn, cwd, timeout, att_refs=vctx.att_refs, kind_ctx=vctx)
 
     def _record_pack(
         self, session, story, outcomes, label: str, meta: dict, defs, criteria=None
