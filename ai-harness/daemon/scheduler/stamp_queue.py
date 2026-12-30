@@ -73,6 +73,8 @@ class StampQueueMixin:
             if to is None:
                 continue
             if to == "done":
+                if await self._done_refusal(session, task, agent):
+                    continue  # этап доделает агент — вливать без перехода нельзя
                 try:
                     await self._merge_before_done(session, task)
                 except MergeConflict as conflict:
@@ -130,6 +132,25 @@ class StampQueueMixin:
         ).scalar_one_or_none()
         if task is None:
             return 0
+        agent = await self._assigned_agent(session, task)
+        if agent is None:
+            return 0
+        refusal = await self._done_refusal(session, task, agent)
+        if refusal:
+            # после VERIFIED что-то изменилось (план, чеклист, связи) — ждать
+            # нечего: очередь снимается, этап продолжает агент
+            task.merge_pending_since = None
+            session.add(
+                _chronicle(
+                    task.id,
+                    "STAMP",
+                    "Вливание из очереди отменено: переход в «Готово» сейчас не разрешён "
+                    f"({refusal[:300]}) — этап продолжит агент",
+                )
+            )
+            await resolve(session, task.code, ["merge_deferred"])
+            await session.commit()
+            return 0
         try:
             await self._merge_before_done(session, task)
         except MergeConflict as conflict:
@@ -176,9 +197,6 @@ class StampQueueMixin:
                     str(err)[:500],
                 )
             await session.commit()
-            return 0
-        agent = await self._assigned_agent(session, task)
-        if agent is None:
             return 0
         task.merge_pending_since = None
         await apply_transition(
@@ -337,6 +355,22 @@ class StampQueueMixin:
                 .limit(1)
             )
         ).scalar_one_or_none()
+
+    @staticmethod
+    async def _done_refusal(session: AsyncSession, task, agent) -> str | None:
+        """Почему агент этапа сейчас не может перевести задачу в «Готово». Проверка
+        ДО вливания, как в отчётном пути: иначе код уходил в ветку истории, а
+        задача оставалась на этапе (AH-498, 30.12)."""
+        from domain.transition.engine import check_edge
+        from domain.transition.graph import load_graph
+        from usecase.task.gates import load_gate_data
+        from usecase.task.transition import _subject_for, task_flow_version_id
+
+        graph = await load_graph(session, await task_flow_version_id(session, task))
+        subject = await _subject_for(session, agent, task)
+        gates = await load_gate_data(session, task)
+        decision = check_edge(graph, task.status_key, "done", subject, gates)
+        return None if decision.allowed else decision.reason
 
     async def _defer_merge(self, session: AsyncSession, task, reason: str) -> None:
         """Отложить слияние: прогон не сгорает, задача ждёт очередь (тик не

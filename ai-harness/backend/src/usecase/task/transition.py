@@ -97,7 +97,9 @@ async def apply_transition(
     gates = await load_gate_data(session, task)
     decision = check_edge(graph, task.status_key, to, subject, gates)
     if not decision.allowed:
-        if subject.kind == "agent":
+        # rule_code задан — переход затеял демон (печать, очередь вливаний,
+        # автоправила) от имени агента этапа: это не нарушение агента
+        if subject.kind == "agent" and rule_code is None:
             await _record_denial(session, task, actor, decision.reason)
         raise TransitionDenied(
             decision.reason, status_code=403 if subject.kind == "agent" else 200, code=decision.code
@@ -401,7 +403,7 @@ async def apply_force(session: AsyncSession, actor: User, code: str, to: str, re
 async def _record_denial(
     session: AsyncSession, task: Task, actor: User | None, reason: str
 ) -> None:
-    """Событие «запрет»; повторное нарушение → blocked (ФТ-ah-27)."""
+    """Событие «запрет»; повторное нарушение на том же этапе → blocked (ФТ-ah-27)."""
     session.add(
         Chronicle(
             task_id=task.id,
@@ -411,16 +413,30 @@ async def _record_denial(
             message=f"Попытка агента отклонена: {reason}",
         )
     )
-    denials = (
+    # счёт — с последней смены статуса: отказы прошлых этапов уже разобраны
+    stage_start = (
         await session.execute(
-            sa.select(sa.func.count())
-            .select_from(Chronicle)
-            .where(Chronicle.task_id == task.id, Chronicle.event_type == "denied")
+            sa.select(sa.func.max(Chronicle.created_at)).where(
+                Chronicle.task_id == task.id,
+                Chronicle.event_type.in_(("transition", "force")),
+            )
         )
-    ).scalar_one()
+    ).scalar_one_or_none()
+    count = (
+        sa.select(sa.func.count())
+        .select_from(Chronicle)
+        .where(Chronicle.task_id == task.id, Chronicle.event_type == "denied")
+    )
+    if stage_start is not None:
+        count = count.where(Chronicle.created_at >= stage_start)
+    denials = (await session.execute(count)).scalar_one()
     if denials >= 2:
         task.status_key = "blocked"
-        task.blocked_reason = "Повторные нарушения прав агента"
+        task.blocked_reason = (
+            "Агент дважды на этом этапе пытался перевести задачу так, как процесс "
+            f"не разрешает. Последний отказ: {reason}. Проверьте отказ и верните "
+            "задачу на нужный статус."
+        )[:500]
         task.blocked_rule = "DENY"
         _clear_auto_latches(task)
         session.add(

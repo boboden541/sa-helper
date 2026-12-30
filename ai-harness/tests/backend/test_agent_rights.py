@@ -111,7 +111,8 @@ async def test_repeat_violation_blocks_task(session, actor_id):
 
     task = (await session.execute(sa.select(Task).where(Task.code == t.code))).scalar_one()
     assert task.status_key == "blocked"
-    assert "нарушени" in (task.blocked_reason or "")
+    assert "дважды" in (task.blocked_reason or "")
+    assert "не назначен" in (task.blocked_reason or ""), "причина отказа видна человеку"
     auto_event = (
         await session.execute(
             sa.select(Chronicle).where(
@@ -122,6 +123,56 @@ async def test_repeat_violation_blocks_task(session, actor_id):
         )
     ).scalar_one()
     assert "Автоблокировка" in auto_event.message
+
+
+async def test_daemon_transition_refusal_is_not_agent_violation(session, actor_id):
+    """Переход, затеянный демоном от имени агента (rule_code задан — печать,
+    очередь вливаний), при отказе не пишет «запрет» и не блокирует задачу."""
+    actor = await session.get(User, actor_id)
+    t = await create_task(session, actor, _inp())
+    await _status(session, t.code, "todo")
+    agent = await _system_agent(session)
+
+    for _ in range(3):
+        with pytest_raises_denied():
+            await apply_transition(session, agent, t.code, "in_progress", rule_code="STAMP")
+
+    task = (await session.execute(sa.select(Task).where(Task.code == t.code))).scalar_one()
+    assert task.status_key == "todo"
+    assert await _denials(session, task.id) == 0
+
+
+async def test_denials_count_within_current_stage(session, actor_id):
+    """Отказ прошлого этапа не складывается с отказом нового: после смены
+    статуса один отказ — ещё не «повторное нарушение»."""
+    actor = await session.get(User, actor_id)
+    t = await create_task(session, actor, _inp())
+    await _status(session, t.code, "todo")
+    agent = await _system_agent(session)
+    tid = await _tid(session, t.code)
+
+    with pytest_raises_denied():
+        await apply_transition(session, agent, t.code, "in_progress")
+    session.add(
+        Chronicle(task_id=tid, event_type="transition", author_kind="human", message="смена этапа")
+    )
+    await session.commit()
+    with pytest_raises_denied():
+        await apply_transition(session, agent, t.code, "in_progress")
+
+    task = (await session.execute(sa.select(Task).where(Task.code == t.code))).scalar_one()
+    assert task.status_key == "todo"
+    assert await _denials(session, tid) == 2
+
+
+async def _denials(session, tid) -> int:
+    return (
+        await session.execute(
+            sa.select(sa.func.count())
+            .select_from(Chronicle)
+            .where(Chronicle.task_id == tid, Chronicle.event_type == "denied")
+        )
+    ).scalar_one()
 
 
 async def _tid(session, code):

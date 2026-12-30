@@ -393,6 +393,87 @@ async def test_story_child_merge_deferred_then_queue_applies_done(_test_db, repo
     assert (swt / "feature.py").exists(), "задача влита в ветку истории"
 
 
+async def _story_child_with_stale_plan(_test_db, repo, *, pending: bool):
+    """Ребёнок истории с печатью QA, но постановку правили после заверки плана —
+    гейт «Готово» отказывает (AH-498, 30.12: «заверен v1, эталон v2»)."""
+    import datetime as dt
+
+    from infrastructure.git.worktree import ensure_task_worktree
+
+    _branch_commit(repo, "AH-ST", "feature.py", "x = 1", "work")
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=repo, check=True, capture_output=True)
+    maker, _task_id, _agent, _code = await _stamp_task(_test_db, repo, "in_testing")
+    async with maker() as s:
+        await s.execute(
+            sa.text(
+                "INSERT INTO task (id, project_id, code, task_type_id, title, description_md, "
+                "status_key, flow_version_id, priority, author_id) "
+                "SELECT gen_random_uuid(), p.id, 'AH-SS', t.id, 'Т', '', 'in_progress', fv.id, "
+                "'medium', u.id FROM project p, task_type t, flow_version fv, \"user\" u "
+                "WHERE p.mnemonic='AH' AND t.key='story' AND fv.task_type_id = t.id "
+                "AND fv.is_current AND u.name = 'Алексей' LIMIT 1"
+            )
+        )
+        story = await _task_by_code(s, "AH-SS")
+        task = await _task_by_code(s, "AH-ST")
+        task.story_id = story.id
+        await mint_stamp(s, task, "qa")
+        if pending:
+            task.merge_pending_since = dt.datetime.now(dt.timezone.utc)
+        task.ref_version = 2
+        await s.execute(
+            sa.text(
+                "UPDATE checklist SET source_ref_version = 1 "
+                "WHERE kind = 'developer' AND task_id = :t"
+            ),
+            {"t": task.id},
+        )
+        await s.commit()
+    swt = await ensure_task_worktree(str(repo), "AH-SS", "main", branch="story/AH-SS")
+    return maker, swt
+
+
+async def _denials(s, code: str) -> int:
+    return (
+        await s.execute(
+            sa.text(
+                "SELECT count(*) FROM chronicle c JOIN task t ON t.id = c.task_id "
+                "WHERE t.code = :c AND c.event_type = 'denied'"
+            ),
+            {"c": code},
+        )
+    ).scalar_one()
+
+
+async def test_queue_does_not_merge_when_done_is_refused(_test_db, repo):
+    """Очередь вливаний сверяет гейт «Готово» до вливания: код не уходит в
+    историю без перехода, очередь снимается, отказ не засчитан агенту."""
+    maker, swt = await _story_child_with_stale_plan(_test_db, repo, pending=True)
+    daemon = Daemon(maker, runner=None)
+    async with maker() as s:
+        assert await daemon._tick_merge_queue(s) == 0
+        refreshed = await _task_by_code(s, "AH-ST")
+        assert refreshed.status_key == "in_testing"
+        assert refreshed.merge_pending_since is None
+        assert await _denials(s, "AH-ST") == 0
+    assert not (swt / "feature.py").exists(), "без перехода в «Готово» вливания нет"
+
+
+async def test_stamp_does_not_merge_or_block_when_done_is_refused(_test_db, repo):
+    """Печать QA при отказе гейта «Готово» не вливает и не копит «нарушения»:
+    раньше два тика подряд давали автоблок «Повторные нарушения прав агента»."""
+    maker, swt = await _story_child_with_stale_plan(_test_db, repo, pending=False)
+    daemon = Daemon(maker, runner=None)
+    for _ in range(2):
+        async with maker() as s:
+            assert await daemon._tick_stamp_fast_path(s) == 0
+    async with maker() as s:
+        refreshed = await _task_by_code(s, "AH-ST")
+        assert refreshed.status_key == "in_testing", refreshed.blocked_reason
+        assert await _denials(s, "AH-ST") == 0
+    assert not (swt / "feature.py").exists()
+
+
 async def _task_by_code(s, code: str):
     from repository.models import Task
 
