@@ -393,9 +393,9 @@ async def test_story_child_merge_deferred_then_queue_applies_done(_test_db, repo
     assert (swt / "feature.py").exists(), "задача влита в ветку истории"
 
 
-async def _story_child_with_open_tester_item(_test_db, repo, *, pending: bool):
-    """Ребёнок истории с печатью QA, но тестировщик начал новый круг: пункт его
-    чек-листа снова открыт — гейт «Готово» отказывает (AH-498, 30.12)."""
+async def _story_child_with_stale_plan(_test_db, repo, *, pending: bool):
+    """Ребёнок истории с печатью QA, но постановку правили после заверки плана —
+    гейт «Готово» отказывает (AH-498, 30.12: «заверен v1, эталон v2»)."""
     import datetime as dt
 
     from infrastructure.git.worktree import ensure_task_worktree
@@ -420,11 +420,11 @@ async def _story_child_with_open_tester_item(_test_db, repo, *, pending: bool):
         await mint_stamp(s, task, "qa")
         if pending:
             task.merge_pending_since = dt.datetime.now(dt.timezone.utc)
+        task.ref_version = 2
         await s.execute(
             sa.text(
-                "UPDATE checklist_item SET status = 'todo' FROM checklist c "
-                "WHERE c.id = checklist_item.checklist_id AND c.kind = 'tester' "
-                "AND c.task_id = :t"
+                "UPDATE checklist SET source_ref_version = 1 "
+                "WHERE kind = 'developer' AND task_id = :t"
             ),
             {"t": task.id},
         )
@@ -448,7 +448,7 @@ async def _denials(s, code: str) -> int:
 async def test_queue_does_not_merge_when_done_is_refused(_test_db, repo):
     """Очередь вливаний сверяет гейт «Готово» до вливания: код не уходит в
     историю без перехода, очередь снимается, отказ не засчитан агенту."""
-    maker, swt = await _story_child_with_open_tester_item(_test_db, repo, pending=True)
+    maker, swt = await _story_child_with_stale_plan(_test_db, repo, pending=True)
     daemon = Daemon(maker, runner=None)
     async with maker() as s:
         assert await daemon._tick_merge_queue(s) == 0
@@ -462,7 +462,7 @@ async def test_queue_does_not_merge_when_done_is_refused(_test_db, repo):
 async def test_stamp_does_not_merge_or_block_when_done_is_refused(_test_db, repo):
     """Печать QA при отказе гейта «Готово» не вливает и не копит «нарушения»:
     раньше два тика подряд давали автоблок «Повторные нарушения прав агента»."""
-    maker, swt = await _story_child_with_open_tester_item(_test_db, repo, pending=False)
+    maker, swt = await _story_child_with_stale_plan(_test_db, repo, pending=False)
     daemon = Daemon(maker, runner=None)
     for _ in range(2):
         async with maker() as s:
